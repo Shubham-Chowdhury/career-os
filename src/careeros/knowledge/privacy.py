@@ -119,6 +119,7 @@ def project_public_knowledge(
     snapshot: KnowledgeSnapshot,
     *,
     destination: PublicationDestination = PublicationDestination.PUBLIC_PORTFOLIO,
+    blocked_repository_node_ids: frozenset[str] = frozenset(),
 ) -> PublicProjection:
     """Build an allowlisted public projection from an empty object.
 
@@ -131,6 +132,26 @@ def project_public_knowledge(
 
     repos_by_id = {r.id: r for r in snapshot.repositories}
     skills_by_id = {s.id: s for s in snapshot.skills}
+    blocked_repos = {
+        repo.id
+        for repo in snapshot.repositories
+        if repo.archived
+        or repo.visibility != "public"
+        or repo.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+        or repo.github_node_id in blocked_repository_node_ids
+    }
+    blocked_sources = blocked_repository_node_ids | {
+        repo.github_node_id for repo in snapshot.repositories if repo.id in blocked_repos
+    } | blocked_repos
+    blocked_evidence = {
+        evidence.id for evidence in snapshot.evidence if evidence.stable_source_id in blocked_sources
+    }
+    blocked_projects = {
+        project.id for project in snapshot.projects if blocked_repos.intersection(project.repo_ids)
+    }
+    blocked_skills = {
+        skill.id for skill in snapshot.skills if blocked_evidence.intersection(skill.evidence_ids)
+    }
 
     headline: str | None = None
     public_links: dict[str, str] = {}
@@ -156,6 +177,8 @@ def project_public_knowledge(
             raise PrivacyViolationError(
                 f"Privacy conflict: Project '{proj.id}' is both PUBLIC_APPROVED and excluded."
             )
+        if proj.id in blocked_projects:
+            continue
         if not _is_public_eligible(proj.privacy_tier, proj.archived) or proj.excluded:
             continue
         if not _has_valid_approval(
@@ -181,7 +204,8 @@ def project_public_knowledge(
             skills_by_id[sid].name
             for sid in proj.skill_ids
             if (
-                _is_public_eligible(skills_by_id[sid].privacy_tier, skills_by_id[sid].archived)
+                sid not in blocked_skills
+                and _is_public_eligible(skills_by_id[sid].privacy_tier, skills_by_id[sid].archived)
                 and _has_valid_approval(
                     snapshot,
                     target_id=sid,
@@ -206,7 +230,8 @@ def project_public_knowledge(
         PublicSkillView(id=s.id, name=s.name, category=s.category)
         for s in sorted(snapshot.skills, key=lambda item: item.id)
         if (
-            _is_public_eligible(s.privacy_tier, s.archived)
+            s.id not in blocked_skills
+            and _is_public_eligible(s.privacy_tier, s.archived)
             and _has_valid_approval(
                 snapshot,
                 target_id=s.id,
@@ -262,6 +287,11 @@ def project_public_knowledge(
 
     public_claims: list[PublicClaimView] = []
     for claim in sorted(snapshot.claims, key=lambda item: item.id):
+        if (
+            claim.entity_id in blocked_projects | blocked_repos | blocked_skills
+            or blocked_evidence.intersection(claim.evidence_ids)
+        ):
+            continue
         if not _is_public_eligible(claim.privacy_tier, claim.archived):
             continue
         if claim.verification_state in _DISALLOWED_CLAIM_STATES:
