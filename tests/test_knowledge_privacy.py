@@ -8,7 +8,6 @@ from careeros.errors import PrivacyViolationError
 from careeros.knowledge import (
     ApprovalRecord,
     PrivacyClassification,
-    ProvenanceSource,
     PublicationDestination,
     VerificationState,
     project_public_knowledge,
