@@ -1,0 +1,123 @@
+# Security & Privacy Architecture — CareerOS (`docs/SECURITY.md`)
+
+**Authoritative For:** Threat model, AI sanitisation & privacy boundary, trust-boundary controls, and least-privilege credentials.  
+**Last Verified:** `2026-12-17` | **Related:** [ARCHITECTURE.md](ARCHITECTURE.md) | [DATA_MODEL.md](DATA_MODEL.md) | [AI_ML_STRATEGY.md](AI_ML_STRATEGY.md)
+
+---
+
+## 1. Privacy Classifications & Default-Deny Policy (`REQ-SEC-001`)
+
+Every record and field in `career-vault` carries one of five mandatory classifications:
+
+| Classification | Meaning | External Unpaid AI Allowed? | Public Portfolio / Public CV Allowed? |
+| :--- | :--- | :---: | :---: |
+| `PUBLIC_APPROVED` | Explicitly owner-approved for public-facing outputs (**does not** automatically authorise external AI transfer) | **Only if `ai_disclosure_allowed=true` & provider eligible** | **Yes** |
+| `PRIVATE` | Personal contact details, private CV variants, private repo metadata | **No** | **No** |
+| `CONFIDENTIAL` | Employment terms, salary/grades, academic IDs, private recommendations | **No** | **No** |
+| `RESTRICTED` | Credentials, tokens, raw certificates, OCR dumps, feedback logs | **No** | **No** |
+| `UNKNOWN` | Unclassified or newly ingested data | **No** (defaults to `RESTRICTED`) | **No** |
+
+---
+
+## 2. Dedicated AI Sanitisation Component (`AISanitiser` in `MOD-04`)
+
+### 2.1 Official Provider Terms Verification
+* **Verified Date:** `2026-12-17`
+* **Source:** Gemini API Additional Terms of Service (`https://ai.google.dev/gemini-api/terms`)
+* **Key Finding:** On Unpaid Services (Google AI Studio / Gemini API without linked Cloud Billing), Google uses submitted prompts, files, and responses to improve products and ML technologies, and human reviewers may read/annotate de-identified inputs. Google explicitly warns: *"Do not submit sensitive, confidential, or personal information to the Unpaid Services."*
+
+### 2.2 Explicit Allowlisting & 9-Step Sanitisation Sequence
+`AISanitiser` **never** serialises a complete private object and attempts to strip fields afterwards. Instead, it checks both `classification == PUBLIC_APPROVED` **and** a separate `ai_disclosure_allowed == true` + provider eligibility gate, constructs an empty payload `{}`, and populates only individually allowlisted fields. Personal, sensitive, and confidential information remain prohibited from unpaid Gemini inputs even when some of it is publicly visible (e.g., on a public website).
+
+```text
+Private source
+  → Classification (UNKNOWN → RESTRICTED)
+  → Evidence extraction (structured facts + evidence_ids)
+  → Approved field selection (build from empty {} using PUBLIC_APPROVED allowlist)
+  → Sanitisation (strip URLs/emails/IDs/paths/injection delimiters)
+  → Disclosure validation (schema + regex/entropy PII gate)
+  → Optional external inference (Gemini free-tier)
+  → Response validation (JSON Schema + evidence_id grounding)
+  → Private final assembly (re-inject PRIVATE fields deterministically)
+```
+
+### 2.3 Prohibited Raw Information (Never Submitted to Unpaid External AI)
+1. Raw certificates (PDFs/images).
+2. Raw CVs.
+3. Credential identifiers / license numbers.
+4. Private source code.
+5. Personal identification information (full legal name, DOB, government IDs).
+6. Private repository URLs or slugs.
+7. Contact details (emails, phone numbers, handles).
+8. Academic identifiers (student IDs, transcripts).
+9. Private photographs.
+10. Authentication material (tokens, keys, cookies).
+11. Confidential employment information (NDAs, internal tools, compensation).
+12. Personal addresses.
+13. Raw GitHub repository text (unfiltered READMEs/commits).
+14. Personal recommendations / reference letters.
+15. Private career database records.
+
+### 2.4 Synthetic Allowed Inference Payload & Rejection Conditions
+```json
+{
+  "schema_version": "1.0.0",
+  "project_ref": "anon_proj_042",
+  "classification": "PUBLIC_APPROVED",
+  "languages": ["Python", "SQL"],
+  "frameworks": ["FastAPI", "SQLite"],
+  "verified_metrics": ["92% unit test coverage", "CLI + REST interface"],
+  "evidence_ids": ["ev_011", "ev_012"],
+  "task": "summarise_technical_architecture"
+}
+```
+**Rejection Conditions (Immediate Fallback to `DeterministicProvider`):**
+* Any field has classification $\ne$ `PUBLIC_APPROVED`.
+* Disclosure validator detects email, phone, path (`C:\`, `G:\`, `/Users/`), token pattern, or private repo slug.
+* Any `evidence_id` is missing or invalid.
+* Sanitisation cannot be mathematically/deterministically guaranteed.
+
+---
+
+## 3. Cloud Trust Boundaries & Threat Protections (`REQ-SEC-002`)
+
+```mermaid
+flowchart TB
+    subgraph Untrusted["Untrusted / External Zone"]
+        EXT_REPO["Monitored GitHub Repos (READMEs, Code)"]
+        EXT_PDF["Raw Certificate PDFs / Images"]
+        EXT_AI["External Gemini Free-Tier API"]
+    end
+
+    subgraph SemiTrusted["Isolated Processing Runners (No Write Secrets)"]
+        JOB_COL["Job 2: Read-Only Collector"]
+        JOB_DOC["Job 3: Private Doc Processor (No Net)"]
+        JOB_INF["Job 4: Sanitised Inference (Gemini Key Only)"]
+    end
+
+    subgraph Trusted["Trusted Core Runners (Scoped Write Secrets)"]
+        JOB_DEC["Job 5-8: Decision, Render, Build, QA"]
+        JOB_PUB["Job 9-11: Privileged Publisher, State Writer, Recovery"]
+    end
+
+    EXT_REPO -->|Read-only PAT| JOB_COL
+    EXT_PDF -->|Local checkout, offline| JOB_DOC
+    JOB_COL -->|Sanitised facts| JOB_INF
+    JOB_INF <-->|PUBLIC_APPROVED only| EXT_AI
+    JOB_DOC -->|Extracted records| JOB_DEC
+    JOB_INF -->|Validated proposals| JOB_DEC
+    JOB_DEC -->|QA Passed| JOB_PUB
+```
+
+| Threat | Concrete Protection |
+| :--- | :--- |
+| **Prompt Injection** | Untrusted README/OCR text wrapped in XML fences, stripped of role/instruction markers, and never concatenated into system prompts. |
+| **Malicious README Content** | Never execute or eval README/code; extract AST/manifest metadata statically only. |
+| **Malicious PDF Documents** | Process in ephemeral `ubuntu-latest` container with `Job 3` (no network, no write secrets), 20 MB file-size cap, and magic-byte MIME check. |
+| **Untrusted Repository Code** | Strict ban on `exec`/`eval`/`pip install` of collected repos; static AST/TOML/JSON parsing only. |
+| **Dependency Compromise** | Pin `career-os` dependencies with hashes (`pip` hash-checking / lockfile) and Dependabot/audit in CI. |
+| **Credential Leakage** | Job-level secret scoping (e.g., `Job 2` never sees Gemini/Deploy keys); `MOD-07` entropy/regex secret scan before any commit. |
+| **Untrusted Workflow Artifacts** | Verify SHA-256 digests against `release_manifest.json` before `Job 9` consumes artifacts from earlier jobs. |
+| **Insecure Pull Request Execution** | Never use `pull_request_target` with untrusted forks; workflows run on `pull_request` without secrets or via `workflow_dispatch` on `main`. |
+| **Excessive Write Permissions** | `permissions: contents: read` default at workflow top-level; grant `contents: write` only to `Job 9`, `Job 10`, and `Job 11`. |
+| **Unapproved Public Disclosure** | `MOD-07` privacy gate blocks any `PRIVATE`/`CONFIDENTIAL`/`RESTRICTED`/`UNKNOWN` field or portfolio layout diff from reaching `Job 9`. |

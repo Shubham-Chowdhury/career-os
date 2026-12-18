@@ -1,0 +1,61 @@
+# TASKS.md — CareerOS Hierarchical Development Roadmap
+
+**Workspace Root:** `G:\My Drive\ShadeProjects\CareerOS`  
+**Status Legend:** `[x]` Done | `[ ]` Pending | `[-]` Blocked on Owner Input
+
+---
+
+## Phase 0 — Environment & Capability Audit
+- [x] `T-001`: Audit Windows 11, PowerShell 5.1, Google Drive mount, toolchain, MCPs, skills, and cloud feasibility.
+
+## Phase 1 — Project Constitution & Architecture
+- [x] `T-101`: Create root constitution, product spec, status ledger, roadmap, and README.
+- [x] `T-102`: Create 16 technical architecture, data, AI/ML, integration, security, cost, testing, and ops docs in `docs/`.
+- [x] `T-103`: Validate cross-document consistency, links, scoring math (100%), and Phase 1 boundary compliance.
+- [x] `T-104`: Execute `Prompt 002-A` architectural hardening (privacy allowlisting, 11 isolated CI jobs, 21 data contracts, ML pipeline, 3-way portfolio merge, 13-state release lifecycle, 30-scenario recovery matrix, traceable `TEST-*` suite, and `docs/REQUIREMENTS_TRACEABILITY.md`).
+
+## Phase 2 — Repository Scaffolding, Schemas & CI Baseline
+*Dependencies: Phase 1 approval.*
+- [ ] `T-201`: Initialise `pyproject.toml` (Python 3.12), package layout (`src/careeros/`), `.gitignore`, and `.editorconfig` *(Authored locally; awaiting hosted CI verification)*.
+- [ ] `T-202`: Implement foundation contracts (`models/common.py`, `models/checkpoint.py`, `models/run.py`, `config.py`, `errors.py`) and JSON Schema contracts (`schemas/`) for `career-vault` entities (`MOD-03`) *(Foundation contracts authored; full vault schemas pending)*.
+- [ ] `T-203`: Configure GitHub Actions CI baseline (`ruff`, `mypy`, `pytest` on `ubuntu-latest`) and foundation scheduling/CLI tests *(Workflow & tests authored; awaiting first hosted CI run)*.
+- **Checkpoint `CP-2`:** CI passes schema validation, linter, type check, and foundation tests in hosted `ubuntu-latest` runner.
+
+## Phase 3 — Knowledge Base, Change Detection & GitHub Collection (`MOD-01`, `MOD-02`, `MOD-03`)
+*Dependencies: `CP-2`, owner GitHub handle & repo scope (`OPEN_QUESTIONS.md` `OQ-01`, `OQ-02`).*
+- [ ] `T-301`: Implement `MOD-03` JSON loader/writer, schema validator, privacy filter, and ephemeral SQLite indexer.
+- [ ] `T-302`: Implement `MOD-02` incremental hashing, rename/delete detection, and cache invalidation.
+- [ ] `T-303`: Implement `MOD-01` GitHub REST/GraphQL collector with rate-limit backoff and private repo auth.
+- **Checkpoint `CP-3`:** Unit + mocked integration tests pass with $\ge 90\%$ coverage on `MOD-01`–`MOD-03`.
+
+## Phase 4 — Certificate Engine (`MOD-01`)
+*Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*
+- [ ] `T-401`: Implement PDF text extraction (`pypdf`/`pdfplumber`) and Tesseract OCR pipeline.
+- [ ] `T-402`: Implement certificate field extraction, confidence scoring, duplicate detection, and expiry tracking.
+- **Checkpoint `CP-4`:** Synthetic certificate fixture tests pass in Linux CI with Tesseract installed.
+
+## Phase 5 — AI/ML Intelligence & Decision Engine (`MOD-04`, `MOD-05`)
+*Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*
+- [ ] `T-501`: Implement provider-independent inference interface + Gemini free-tier adapter + PII redaction.
+- [ ] `T-502`: Implement deterministic fallback analyser and template-based bullet generator.
+- [ ] `T-503`: Implement `MOD-05` configurable weighted scorer (100% total), 5-pp replacement threshold, diversity, and explainability.
+- [ ] `T-504`: Implement preference learning & evaluation harness (`scikit-learn` CPU baseline).
+- **Checkpoint `CP-5`:** AI eval suite verifies zero hallucinated claims and deterministic fallback parity.
+
+## Phase 6 — Content Generation (`MOD-06`: CV & Portfolio)
+*Dependencies: `CP-5`, owner portfolio & CV inputs (`OPEN_QUESTIONS.md` `OQ-03`, `OQ-04`, `OQ-05`).*
+- [ ] `T-601`: Implement CV Generator (`Typst` PDF + `python-docx` DOCX) with page-budget and ATS validation.
+- [ ] `T-602`: Inspect existing portfolio repository and implement content-only Portfolio Adapter.
+- **Checkpoint `CP-6`:** Generated PDF/DOCX pass text/link extraction; portfolio builds cleanly with zero visual-design rewrites.
+
+## Phase 7 — Quality Assurance, Automation & Release Recovery (`MOD-07`, `MOD-08`)
+*Dependencies: `CP-4`, `CP-6`.*
+- [ ] `T-701`: Implement `MOD-07` QA gates (privacy scan, hallucination check, PDF/DOCX check, Playwright responsive/a11y/link suite).
+- [ ] `T-702`: Implement `MOD-08` release manifests, candidate preview, atomic deploy, and rollback manager.
+- [ ] `T-703`: Implement daily lightweight GitHub Actions check + 240-hour reconciliation + `workflow_dispatch` controls.
+- **Checkpoint `CP-7`:** Full end-to-end dry run (`preview` + simulated `publish` + simulated `rollback`) passes in CI.
+
+## Phase 8 — Production Cutover & Verification
+*Dependencies: `CP-7`, owner approval.*
+- [ ] `T-801`: Provision `career-vault` private repo, configure least-privilege secrets, and run initial full reconciliation.
+- [ ] `T-802`: Verify live portfolio + downloadable CV + 240-hour automation schedule.

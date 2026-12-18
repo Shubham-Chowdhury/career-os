@@ -1,0 +1,31 @@
+# Automation & Scheduling — CareerOS (`docs/AUTOMATION.md`)
+
+**Authoritative For:** Daily lightweight eligibility check, 240-hour elapsed-time reconciliation, concurrency, and retry orchestration.  
+**Related:** [DECISIONS.md](DECISIONS.md) | [DEPLOYMENT.md](DEPLOYMENT.md) | [RECOVERY.md](RECOVERY.md)
+
+---
+
+## 1. Scheduling Architecture (`ADR-005`)
+
+- **Daily Lightweight Check:** GitHub Actions `schedule` (`0 2 * * *` UTC) runs `Job 1` (Controller), reading `career-vault/state/execution_state.json`:
+  $$\Delta t = t_{\text{now}} - \text{last\_successful\_full\_reconciliation}$$
+  If $\Delta t < 240\text{ hours}$ and no pending retry/catch-up flag is set, `Job 1` exits `0` in ~15 seconds.
+- **Manual Execution:** `workflow_dispatch` supports `mode`: `preview`, `publish`, `reconcile_only`, `approve`, or `rollback`.
+- **GitHub Policy Note (verified `2026-12-17`):** GitHub disables scheduled workflows on **public** repos after 60 days of inactivity (`https://docs.github.com/en/actions/using-workflows/disabling-and-enabling-a-workflow`). CareerOS avoids artificial heartbeat commits; regular 10-day `career-vault` commits keep activity current, and `workflow_dispatch` guarantees manual recovery.
+
+---
+
+## 2. State Tracking & Concurrency
+
+`execution_state.json` tracks five independent fields:
+1. `last_attempted_execution`
+2. `last_successful_full_reconciliation`
+3. `last_successful_publication`
+4. `pending_candidate_release`
+5. `last_verified_working_release`
+
+* **Concurrency:** `concurrency: { group: careeros-pipeline, cancel-in-progress: false }` prevents simultaneous scheduled and manual runs from racing.
+* **Eligibility vs. Execution Semantics:** `evaluate_reconciliation_due()` determines eligibility (`A`: automatic due, `B`: manual preview permitted) purely and deterministically without executing reconciliation (`C`) or persisting checkpoints (`D`). Manual previews never advance `last_successful_full_reconciliation`.
+* **Execution Identifiers:** Deterministic `run_YYYYMMDDTHHMMSSZ` IDs are for synthetic evaluation tests only; production runs must pass an explicit unique controller ID (e.g., `run_gh_<workflow_run_id>_<attempt>`).
+* **Missed / Delayed Runs:** $\Delta t \ge 240\text{h}$ automatically triggers catch-up on the next daily check.
+* **Release State Transitions:** Governed by the 13-state machine in [DEPLOYMENT.md](DEPLOYMENT.md).

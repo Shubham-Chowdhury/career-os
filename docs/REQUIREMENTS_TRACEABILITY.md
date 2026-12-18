@@ -1,0 +1,30 @@
+# Requirements Traceability Matrix — CareerOS (`docs/REQUIREMENTS_TRACEABILITY.md`)
+
+**Authoritative For:** End-to-end mapping from requirements (`REQ-*`) to modules, authoritative specs, planned tasks (`TASKS.md`), test IDs (`TEST-*`), security constraints, and verification status.  
+**Related:** [../content.md](../content.md) | [../TASKS.md](../TASKS.md) | [TESTING.md](TESTING.md)
+
+---
+
+| Req ID | Requirement Description | Module(s) | Authoritative Spec | Planned Task(s) | Test ID(s) | Security / Privacy Constraint | Impl Status | Verification Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `REQ-CON-001` | Production-grade modular monolith, Python 3.12, full testing | All (`MOD-01`–`08`) | [content.md](../content.md) | `T-201`–`T-802` | `TEST-001`, `TEST-011`–`013`, `TEST-016`–`017`, `TEST-032` | Strict type hints, no untrusted code exec | Partial (Foundation Authored) | Awaiting Hosted CI |
+| `REQ-CON-002` | Zero additional recurring operating cost ($0 budget) | All | [COST_CONTROL.md](COST_CONTROL.md) | `T-203`, `T-801` | `TEST-019` | `$0` spending limit & unlinked AI billing (`OQ-08`) | Not Started | Spec Verified (Phase 1) |
+| `REQ-CON-003` | 100% cloud-based execution on GitHub Actions Linux runners | All | [ARCHITECTURE.md](ARCHITECTURE.md) | `T-203`, `T-703` | `TEST-001`, `TEST-015`, `TEST-028` | Isolated 11-job runner boundaries | Not Started | Spec Verified (Phase 1) |
+| `REQ-CON-004` | No laptop runtime dependency after deployment | `MOD-08` | [AUTOMATION.md](AUTOMATION.md) | `T-703`, `T-802` | `TEST-028`, `TEST-032` | Secrets stored in GitHub Actions only | Not Started | Spec Verified (Phase 1) |
+| `REQ-CON-005` | No local AI, Docker, or permanent DB/API server | `MOD-03`, `MOD-04` | [DECISIONS.md](DECISIONS.md) | `T-301`, `T-501` | `TEST-005` | Ephemeral SQLite discarded on runner exit | Not Started | Spec Verified (Phase 1) |
+| `REQ-CON-006` | Existing portfolio integration & visual design preservation | `MOD-06B` | [PORTFOLIO_INTEGRATION.md](PORTFOLIO_INTEGRATION.md) | `T-602` | `TEST-014`, `TEST-015` | `IMMUTABLE` presentation code; 3-way merge | Not Started | Spec Verified (Phase 1) |
+| `REQ-CON-007` | Automatic reconciliation every 240 elapsed hours | `MOD-08` | [AUTOMATION.md](AUTOMATION.md) | `T-703`, `T-802` | `TEST-022`–`026`, `TEST-030` | Concurrency lock prevents race | Partial (`scheduling.py` Authored) | Awaiting Hosted CI |
+| `REQ-CON-008` | Deterministic fallback when AI/quotas unavailable | `MOD-04` | [AI_ML_STRATEGY.md](AI_ML_STRATEGY.md) | `T-501`, `T-502` | `TEST-009`, `TEST-018` | Never silently upgrade to paid tier | Not Started | Spec Verified (Phase 1) |
+| `REQ-CON-009` | Privacy by design & PII boundary for free-tier AI | `MOD-03`, `MOD-04`, `MOD-07` | [SECURITY.md](SECURITY.md) | `T-301`, `T-501`, `T-701` | `TEST-007`, `TEST-008` | `UNKNOWN` $\rightarrow$ `RESTRICTED`; allowlist from `{}` | Not Started | Spec Verified (Phase 1) |
+| `REQ-CON-010` | Auditability, version history, QA gates, and rollback | `MOD-07`, `MOD-08` | [DEPLOYMENT.md](DEPLOYMENT.md), [RECOVERY.md](RECOVERY.md) | `T-701`, `T-702` | `TEST-020`, `TEST-021`, `TEST-032` | 12-field manifest + `VERIFYING` gate | Not Started | Spec Verified (Phase 1) |
+| `REQ-ARC-001` | 11 isolated logical cloud jobs with scoped permissions | All | [ARCHITECTURE.md](ARCHITECTURE.md) | `T-203`, `T-703` | `TEST-006`, `TEST-028` | Least-privilege tokens per job | Not Started | Spec Verified (Phase 1) |
+| `REQ-DAT-001` | 21 canonical JSON entities + privacy tiers + migrations | `MOD-03` | [DATA_MODEL.md](DATA_MODEL.md) | `T-202`, `T-301` | `TEST-004`, `TEST-005`, `TEST-020` | Soft-archival; pre-migration Git snapshot | Partial (Checkpoint & Run Models Authored) | Awaiting Hosted CI |
+| `REQ-DEC-001` | 100% weighted scoring + 5-pp replacement threshold | `MOD-05` | [AI_ML_STRATEGY.md](AI_ML_STRATEGY.md) | `T-503` | `TEST-002`, `TEST-003` | Privacy/excluded rules override rank | Not Started | Spec Verified (Phase 1) |
+| `REQ-PRT-001` | 3-way portfolio merge & 5 field ownership policies | `MOD-06B` | [PORTFOLIO_INTEGRATION.md](PORTFOLIO_INTEGRATION.md) | `T-602` | `TEST-014`, `TEST-015` | Never overwrite human edits silently | Not Started | Spec Verified (Phase 1) |
+| `REQ-SEC-001` | 5 privacy tiers & 9-step `AISanitiser` allowlist | `MOD-04`, `MOD-07` | [SECURITY.md](SECURITY.md) | `T-501`, `T-701` | `TEST-007`, `TEST-008` | 15 raw categories banned from unpaid AI | Not Started | Spec Verified (Phase 1) |
+| `REQ-SEC-002` | Prompt-injection, malicious PDF, untrusted code defence | `MOD-01`, `MOD-04`, `MOD-07` | [SECURITY.md](SECURITY.md) | `T-303`, `T-401`, `T-701` | `TEST-006`, `TEST-010`, `TEST-011` | Offline `Job 3`; static AST only | Not Started | Spec Verified (Phase 1) |
+| `REQ-NFR-001` | Idempotent execution & interrupted run recovery | `MOD-02`, `MOD-08` | [AUTOMATION.md](AUTOMATION.md), [RECOVERY.md](RECOVERY.md) | `T-302`, `T-702`, `T-703` | `TEST-027`, `TEST-028`, `TEST-031` | Checkpoint commits in `career-vault` | Not Started | Spec Verified (Phase 1) |
+| `REQ-NFR-002` | Least-privilege auth & zero secrets in `career-os` | All | [SECURITY.md](SECURITY.md) | `T-203`, `T-701`, `T-801` | `TEST-006` | `Job 9`/`10`/`11` isolated write tokens | Not Started | Spec Verified (Phase 1) |
+| `REQ-NFR-003` | Incremental change detection avoids redundant AI calls | `MOD-02` | [GITHUB_INTEGRATION.md](GITHUB_INTEGRATION.md) | `T-302` | `TEST-029` | Keyed by immutable GitHub `node_id` | Not Started | Spec Verified (Phase 1) |
+| `REQ-NFR-004` | Structured JSON audit logs, manifests & explanations | `MOD-03`, `MOD-08` | [content.md](../content.md), [DEPLOYMENT.md](DEPLOYMENT.md) | `T-702` | `TEST-021` | Audit logs classified `RESTRICTED` | Not Started | Spec Verified (Phase 1) |
+| `REQ-TST-001` | Synthetic vs. Hosted CI vs. Production evidence separation | `MOD-07` | [TESTING.md](TESTING.md) | `T-701`, `T-802` | `TEST-001`–`032` | Synthetic tests never claim prod proof | Not Started | Spec Verified (Phase 1) |

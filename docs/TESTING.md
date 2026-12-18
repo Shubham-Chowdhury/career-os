@@ -1,0 +1,62 @@
+# Testing & Acceptance Strategy — CareerOS (`docs/TESTING.md`)
+
+**Authoritative For:** Traceable test requirements (`TEST-*`), scheduling edge tests, and evidence classification (`MOD-07`).  
+**Related:** [REQUIREMENTS_TRACEABILITY.md](REQUIREMENTS_TRACEABILITY.md) | [COST_CONTROL.md](COST_CONTROL.md) | [RECOVERY.md](RECOVERY.md)
+
+---
+
+## 1. Evidence Classification Rule (`REQ-TST-001`)
+
+> **Mandatory Rule:** No synthetic test may ever be presented as proof of successful real-world integration.
+
+| Evidence Type | Meaning | Allowed Scope |
+| :--- | :--- | :--- |
+| `SYNTHETIC` | Deterministic fixtures, mocked APIs, synthetic PDFs/JSON | Unit, contract, property-based, security, failure simulations |
+| `HOSTED_CI` | Real toolchains running in GitHub Actions `ubuntu-latest` (Typst, Tesseract, Playwright) | Rendering, OCR, visual/a11y/mobile E2E, CI workflow checks |
+| `PRODUCTION_AUTH` | Live authorised owner repos, `career-vault`, and live portfolio URL | Phase 8 qualification & post-deploy `VERIFYING` gates |
+
+---
+
+## 2. Traceable Test Suite (`TEST-001` – `TEST-032`)
+
+| Test ID | Category | Scope & Assertion | Evidence Type | Linked Req |
+| :--- | :--- | :--- | :--- | :--- |
+| `TEST-001` | Static / Unit | `ruff` lint + `mypy` strict type check | `HOSTED_CI` | `REQ-CON-001` |
+| `TEST-002` | Property-Based | `hypothesis` scoring weights always sum to `100%`, 5-pp threshold invariants | `SYNTHETIC` | `REQ-DEC-001` |
+| `TEST-003` | Unit | Ranking tie-breakers, diversity cap, duplicate suppression, tutorial/fork cap | `SYNTHETIC` | `REQ-DEC-001` |
+| `TEST-004` | Contract | JSON Schema Draft 2020-12 validation for all 21 `career-vault` entities | `SYNTHETIC` | `REQ-DAT-001` |
+| `TEST-005` | Integration | Ephemeral SQLite load, FTS query, and clean teardown | `HOSTED_CI` | `REQ-DAT-001` |
+| `TEST-006` | Security | Secret-scanner catches synthetic tokens/keys in candidate diffs | `SYNTHETIC` | `REQ-NFR-002` |
+| `TEST-007` | Privacy | `AISanitiser` rejects `PRIVATE`/`CONFIDENTIAL`/`RESTRICTED`/`UNKNOWN` fields; allowlist builds from `{}` | `SYNTHETIC` | `REQ-SEC-001` |
+| `TEST-008` | Privacy | Zero `PRIVATE` fields in public CV PDF or portfolio JSON output | `SYNTHETIC` | `REQ-CON-009` |
+| `TEST-009` | AI Evaluation | `Unsupported claim rate == 0` (`evidence_id` grounding check), deterministic fallback parity | `SYNTHETIC` | `REQ-CON-008` |
+| `TEST-010` | Prompt Injection | Malicious README/OCR instructions ignored and stripped before `AISanitiser` | `SYNTHETIC` | `REQ-SEC-002` |
+| `TEST-011` | Doc Extraction | Tesseract OCR + `pypdf` field extraction, confidence `<0.85` $\rightarrow$ `needs_review`, corrupt PDF quarantine | `HOSTED_CI` | `REQ-CON-001` |
+| `TEST-012` | CV Rendering | Typst PDF compile, `pypdf` text extraction, page-budget auto-trim | `HOSTED_CI` | `REQ-CON-001` |
+| `TEST-013` | DOCX Package | `python-docx` XML integrity, heading styles, clickable hyperlink verification | `HOSTED_CI` | `REQ-CON-001` |
+| `TEST-014` | Portfolio Conflict | 3-way merge (`A`, `B`, `C`) across all 13 conflict/deletion/move/redesign scenarios | `SYNTHETIC` | `REQ-CON-006` |
+| `TEST-015` | Portfolio Visual | Playwright screenshot/layout integrity + diff-scope check (zero CSS/component edits) | `HOSTED_CI` | `REQ-CON-006` |
+| `TEST-016` | Accessibility | Playwright axe/WCAG contrast, headings, landmarks, keyboard nav on built site | `HOSTED_CI` | `REQ-CON-001` |
+| `TEST-017` | Mobile Layout | Playwright mobile viewport (`375x812`) overflow & tap-target checks | `HOSTED_CI` | `REQ-CON-001` |
+| `TEST-018` | Failure Sim | Gemini `429`/outage/malformed JSON triggers `DeterministicProvider` cleanly | `SYNTHETIC` | `REQ-CON-008` |
+| `TEST-019` | Cost Guard | Token/request cap enforced; workflow duration & artifact size within budget | `SYNTHETIC` | `REQ-CON-002` |
+| `TEST-020` | Migration | `v1` $\rightarrow$ `v2` schema migration + pre-migration Git rollback verification | `SYNTHETIC` | `REQ-CON-010` |
+| `TEST-021` | Deployment & Rollback | `DRAFT` $\rightarrow$ `PUBLISHED` $\rightarrow$ `ROLLING_BACK` $\rightarrow$ `RESTORED` state transitions + stale-approval `SUPERSEDED` | `SYNTHETIC` | `REQ-CON-010` |
+
+---
+
+## 3. Mandatory Scheduling & Edge-Case Tests (`TEST-022` – `TEST-032`)
+
+| Test ID | Scenario | Expected Behaviour | Evidence Type | Linked Req |
+| :--- | :--- | :--- | :--- | :--- |
+| `TEST-022` | `239 hours and 59 minutes` elapsed | `Job 1` exits `0` (no-op); `last_successful_full_reconciliation` unchanged | `SYNTHETIC` | `REQ-CON-007` |
+| `TEST-023` | `Exactly 240 hours` elapsed | `Job 1` triggers full reconciliation | `SYNTHETIC` | `REQ-CON-007` |
+| `TEST-024` | `Delayed execution` (e.g., 265h elapsed) | Catch-up reconciliation executes; updates timestamp to current completion | `SYNTHETIC` | `REQ-CON-007` |
+| `TEST-025` | `Month boundaries` (Jan 28 $\rightarrow$ Feb 7, 30/31-day months) | UTC timedelta `>= 240h` triggers accurately without calendar-day drift | `SYNTHETIC` | `REQ-CON-007` |
+| `TEST-026` | `Leap-year boundaries` (Feb 24, 2028 $\rightarrow$ Mar 5, 2028) | Exact 240h UTC delta respected across Feb 29 | `SYNTHETIC` | `REQ-CON-007` |
+| `TEST-027` | `Future timestamps` (clock skew / corrupt state) | Clamp/reject negative $\Delta t$; log `RECOVERY_REQUIRED` or alert without crash | `SYNTHETIC` | `REQ-NFR-001` |
+| `TEST-028` | `Simultaneous manual & automatic execution` | GitHub Actions `concurrency` serialises runs; second run sees updated state | `HOSTED_CI` | `REQ-NFR-001` |
+| `TEST-029` | `No meaningful changes` | `MOD-02` skips AI & rendering; updates `last_successful_full_reconciliation` only | `SYNTHETIC` | `REQ-NFR-003` |
+| `TEST-030` | `First-ever execution` (`last_successful == null`) | Treated as due immediately; full baseline created | `SYNTHETIC` | `REQ-CON-007` |
+| `TEST-031` | `Interrupted execution` (crash mid-run) | `last_attempted` set, `last_successful` unchanged; next check retries cleanly | `SYNTHETIC` | `REQ-NFR-001` |
+| `TEST-032` | `Repeated identical execution` + **End-to-End Prod Qualification** | Idempotent no-op on identical inputs (`SYNTHETIC`); full live `preview` $\rightarrow$ `publish` $\rightarrow$ `rollback` on authorised repos (`PRODUCTION_AUTH`) | `SYNTHETIC` / `PRODUCTION_AUTH` | `REQ-CON-001`, `REQ-CON-010` |

@@ -1,0 +1,46 @@
+# Note: .gitignore controls Git tracking only; it does NOT prevent Google Drive synchronisation.
+# Never generate virtual environments, caches, or build artifacts inside G:\My Drive\ShadeProjects\CareerOS.
+
+# Credentials & environment files
+.env
+.env.*
+*.pem
+*.key
+secrets/
+
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Test, lint & type-check caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local databases & generated outputs
+*.sqlite
+*.sqlite3
+*.db
+*.pdf
+*.docx
+
+# IDE & OS artifacts
+.gemini/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.tmp
+*.log
