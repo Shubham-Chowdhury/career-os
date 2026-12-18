@@ -113,3 +113,23 @@ def test_synthetic_privacy_canary_excluded_from_public_projection() -> None:
     proj = project_public_knowledge(snap.model_copy(update={"projects": updated_projects}))
     assert canary not in proj.model_dump_json()
     assert record_content_digest(snap.projects[0]).startswith("sha256:")
+
+
+def test_repository_visibility_downgrade_suppresses_linked_public_claims() -> None:
+    snap = build_synthetic_demo_snapshot()
+    private = snap.repositories[0].model_copy(update={"visibility": "private"})
+    updated = snap.model_copy(update={"repositories": [private, snap.repositories[1]]})
+    result = project_public_knowledge(updated)
+    assert result.projects == []
+    assert result.claims == []
+    assert result.skills == []
+
+
+def test_unconfirmed_repository_blocks_projection_before_snapshot_update() -> None:
+    snap = build_synthetic_demo_snapshot()
+    blocked = frozenset({snap.repositories[0].github_node_id})
+    result = project_public_knowledge(snap, blocked_repository_node_ids=blocked)
+    assert result.projects == []
+    assert result.claims == []
+    assert result.skills == []
+    assert result.headline is not None
