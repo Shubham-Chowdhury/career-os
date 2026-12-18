@@ -23,7 +23,7 @@
 
 ## Phase 3 — Knowledge Base, Change Detection & GitHub Collection (`MOD-01`, `MOD-02`, `MOD-03`)
 *Dependencies: `CP-2`, owner GitHub handle & repo scope (`OPEN_QUESTIONS.md` `OQ-01`, `OQ-02`).*
-- [ ] `T-301`: Implement `MOD-03` 21-entity contracts, JSON loader/writer, schema export, privacy projection, and diff *(Authored locally in `Prompt 004`; awaiting hosted CI verification; ephemeral SQLite & real `career-vault` pending)*.
+- [ ] `T-301`: Implement `MOD-03` 21-entity contracts, JSON loader/writer, schema export, privacy projection, and diff *(Knowledge Base foundation verified in hosted CI #9 (`5822248`, 80 tests passed); ephemeral SQLite & real `career-vault` pending)*.
 - [ ] `T-302`: Implement `MOD-02` incremental hashing, rename/delete detection, and cache invalidation.
 - [ ] `T-303`: Implement `MOD-01` GitHub REST/GraphQL collector with rate-limit backoff and private repo auth.
 - **Checkpoint `CP-3`:** Unit + mocked integration tests pass with $\ge 90\%$ coverage on `MOD-01`–`MOD-03`.
