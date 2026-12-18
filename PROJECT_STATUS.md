@@ -2,7 +2,7 @@
 
 **Last Updated:** 2026-12-18
 **Last Reviewed Prompt:** `PROMPT 004 — CAREER KNOWLEDGE BASE IMPLEMENTATION`
-**Current Phase:** `Phase 3 — Career Knowledge Base` (**Knowledge Base Foundation Cloud-Verified; Remaining Phase 3 Tasks Pending**)
+**Current Phase:** `Phase 3 — Career Knowledge Base` (**Knowledge Base and Repository Change Detection Cloud-Verified; Integration Pending**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -31,6 +31,16 @@
 
 ---
 
+## 2A. Repository Change Detection (`T-302`)
+
+- `src/careeros/change_detection.py` implements private, versioned sync checkpoints keyed by immutable node ID; deterministic path-and-byte SHA-256; planned content fetches based on head, branch and pushed timestamp; rename/transfer, archival, visibility, partial/missing inventory, restoration, and cache invalidation decisions.
+- Public projection accepts blocked node IDs and suppresses linked projects, skills and claims when repositories become private, archived or unconfirmed. No automatic public approval is granted.
+- **Verified application revision:** `0a47884847d6284e8eeb2df36eebb38f8255dd72`.
+- **Hosted CI #11:** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50307395851 — all quality gates successful; 95 tests passed in 0.48s, 28 files linted/formatted/type-checked, 19 locked packages verified, CLI smoke checks passed.
+- **Remaining:** live collector integration, durable vault sync-state persistence, certificate expiry and portfolio/CV change detection in their integration stages, and CP-3 coverage gate. No real private records or provider credentials were used.
+
+---
+
 ## 3. Pending Work & Blockers
 
 | ID | Type | Summary | Impact |
@@ -42,4 +52,4 @@
 
 ## 4. Next Permitted Task
 
-**Await owner authorization for remaining Phase 3 work (T-301 outstanding integration, T-302 change detection, T-303 GitHub collection). Do not begin Phase 4 until CP-3 is satisfied.**
+**Next: T-303 GitHub collector implementation with mocked API tests and explicit repository scope, followed by outstanding T-301 persistence integration and CP-3 verification. Do not begin Phase 4 until CP-3 is satisfied.**
