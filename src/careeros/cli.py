@@ -1,4 +1,4 @@
-"""Command-line entry point for CareerOS foundation.
+"""Command-line entry point for CareerOS.
 
 Security note: Real private records, personal contact details, and secrets
 must NEVER be passed as command-line arguments. Future private data ingestion
@@ -12,15 +12,25 @@ import logging
 import sys
 from collections.abc import Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import TextIO
 
 from pydantic import ValidationError
 
 from careeros import __version__
-from careeros.config import ExecutionMode, load_runtime_config
+from careeros.config import (
+    DEFAULT_RECONCILIATION_INTERVAL_HOURS,
+    ExecutionMode,
+    load_runtime_config,
+)
 from careeros.errors import CareerOSError, InputValidationError
+from careeros.knowledge.demo import build_synthetic_demo_snapshot
+from careeros.knowledge.diff import compare_snapshots
+from careeros.knowledge.enums import PrivacyClassification, PublicationDestination
+from careeros.knowledge.privacy import project_public_knowledge
+from careeros.knowledge.snapshot import KnowledgeSnapshot, export_json_schemas
+from careeros.knowledge.storage import JsonFileKnowledgeStorage
 from careeros.models.checkpoint import SynchronisationCheckpoint
-from careeros.models.common import DEFAULT_RECONCILIATION_INTERVAL_HOURS
 from careeros.models.run import TriggerType
 from careeros.scheduling import evaluate_reconciliation_due
 
@@ -57,7 +67,7 @@ def _redacted_validation_detail(exc: ValidationError, context: str) -> str:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="careeros",
-        description="CareerOS cloud-native career intelligence CLI (Phase 2 foundation).",
+        description="CareerOS cloud-native career intelligence CLI.",
     )
     parser.add_argument(
         "--version",
@@ -99,13 +109,29 @@ def _build_parser() -> argparse.ArgumentParser:
     check_due.add_argument(
         "--mode",
         default=ExecutionMode.CHECK_DUE.value,
-        help="Execution mode (Phase 2 supports 'check_due' and 'preview').",
+        help="Execution mode (supports 'check_due' and 'preview').",
     )
     check_due.add_argument(
         "--run-id",
         default=None,
         help="Optional explicit run identifier (e.g. run_ci_smoke_001).",
     )
+
+    knowledge = subparsers.add_parser(
+        "knowledge",
+        help="Career Knowledge Base validation, inspection, schema export, and synthetic demo.",
+    )
+    kb_sub = knowledge.add_subparsers(dest="knowledge_command")
+
+    kb_val = kb_sub.add_parser("validate", help="Validate a knowledge snapshot JSON file.")
+    kb_val.add_argument("--input", required=True, help="Path to snapshot JSON file.")
+
+    kb_insp = kb_sub.add_parser("inspect", help="Inspect privacy-safe snapshot summary.")
+    kb_insp.add_argument("--input", required=True, help="Path to snapshot JSON file.")
+
+    kb_sub.add_parser("demo", help="Run a synthetic knowledge-base lifecycle demonstration.")
+    kb_sub.add_parser("export-schemas", help="Export JSON Schema definitions from models.")
+
     return parser
 
 
@@ -159,6 +185,85 @@ def _handle_check_due(args: argparse.Namespace) -> str:
     return result.model_dump_json(indent=2)
 
 
+def _handle_knowledge(args: argparse.Namespace) -> str:
+    sub = args.knowledge_command
+    if sub is None:
+        raise InputValidationError("Specify a knowledge subcommand: validate, inspect, demo.")
+
+    if sub == "export-schemas":
+        return json.dumps(export_json_schemas(), indent=2)
+
+    if sub == "demo":
+        snap = build_synthetic_demo_snapshot()
+        restored = KnowledgeSnapshot.model_validate_json(snap.canonical_json())
+        digest_before = restored.compute_digest()
+
+        modified_projects = [
+            p.model_copy(update={"privacy_tier": PrivacyClassification.PRIVATE})
+            if p.id == "proj_telemetry"
+            else p
+            for p in restored.projects
+        ]
+        modified = restored.model_copy(update={"projects": modified_projects})
+        digest_after = modified.compute_digest()
+        diff = compare_snapshots(restored, modified, complete_inventory=True)
+        public_proj = project_public_knowledge(
+            restored,
+            destination=PublicationDestination.PUBLIC_PORTFOLIO,
+        )
+
+        payload = {
+            "status": "ok",
+            "synthetic_demo": True,
+            "entity_count": len(restored.all_entities_by_id()),
+            "digest_before": digest_before,
+            "digest_after": digest_after,
+            "digest_changed": digest_before != digest_after,
+            "visibility_changes": diff.visibility_changes,
+            "public_projection": public_proj.model_dump(mode="json"),
+        }
+        return json.dumps(payload, indent=2)
+
+    storage = JsonFileKnowledgeStorage(Path(args.input))
+    snap = storage.load()
+    if sub == "validate":
+        return json.dumps(
+            {
+                "status": "valid",
+                "schema_version": snap.schema_version,
+                "revision": snap.revision,
+                "digest": snap.compute_digest(),
+                "entity_count": len(snap.all_entities_by_id()),
+            },
+            indent=2,
+        )
+
+    if sub == "inspect":
+        counts = {
+            "profiles": len(snap.profiles),
+            "repositories": len(snap.repositories),
+            "projects": len(snap.projects),
+            "skills": len(snap.skills),
+            "certifications": len(snap.certifications),
+            "educations": len(snap.educations),
+            "evidence": len(snap.evidence),
+            "claims": len(snap.claims),
+            "approvals": len(snap.approvals),
+        }
+        return json.dumps(
+            {
+                "status": "ok",
+                "schema_version": snap.schema_version,
+                "revision": snap.revision,
+                "digest": snap.compute_digest(),
+                "entity_counts": counts,
+            },
+            indent=2,
+        )
+
+    raise InputValidationError(f"Unknown knowledge subcommand: '{sub}'.")
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -184,6 +289,10 @@ def main(
     try:
         if args.command == "check-due":
             payload = _handle_check_due(args)
+            out.write(f"{payload}\n")
+            return 0
+        if args.command == "knowledge":
+            payload = _handle_knowledge(args)
             out.write(f"{payload}\n")
             return 0
     except CareerOSError as exc:

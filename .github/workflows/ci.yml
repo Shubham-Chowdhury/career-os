@@ -108,6 +108,20 @@ jobs:
           assert err["status"] == "error", err
           assert err["error_code"] == "INPUT_VALIDATION_ERROR", err
           '
+          careeros knowledge demo > /tmp/kb_demo.json
+          python -c '
+          import json
+          demo = json.load(open("/tmp/kb_demo.json", encoding="utf-8"))
+          raw = json.dumps(demo)
+          assert demo["status"] == "ok", demo
+          assert demo["digest_changed"] is True, demo
+          assert demo["visibility_changes"] == ["proj_telemetry"], demo
+          proj_ids = [p["id"] for p in demo["public_projection"]["projects"]]
+          assert proj_ids == ["proj_telemetry"], proj_ids
+          assert "proj_internal_grades" not in raw
+          assert "SYNTH-STU-999" not in raw
+          assert "alex.synth@example.invalid" not in raw
+          '
 
       - name: Write workflow summary
         if: always()

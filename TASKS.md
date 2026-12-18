@@ -16,14 +16,14 @@
 
 ## Phase 2 — Repository Scaffolding, Schemas & CI Baseline
 *Dependencies: Phase 1 approval.*
-- [ ] `T-201`: Initialise `pyproject.toml` (Python 3.12), package layout (`src/careeros/`), `.gitignore`, and `.editorconfig` *(Authored locally; awaiting hosted CI verification)*.
-- [ ] `T-202`: Implement foundation contracts (`models/common.py`, `models/checkpoint.py`, `models/run.py`, `config.py`, `errors.py`) and JSON Schema contracts (`schemas/`) for `career-vault` entities (`MOD-03`) *(Foundation contracts authored; full vault schemas pending)*.
-- [ ] `T-203`: Configure GitHub Actions CI baseline (`ruff`, `mypy`, `pytest` on `ubuntu-latest`) and foundation scheduling/CLI tests *(Workflow & tests authored; awaiting first hosted CI run)*.
-- **Checkpoint `CP-2`:** CI passes schema validation, linter, type check, and foundation tests in hosted `ubuntu-latest` runner.
+- [x] `T-201`: Initialise `pyproject.toml` (Python 3.12), package layout (`src/careeros/`), `.gitignore`, and `.editorconfig` *(Verified at `c1cae71f2c7b83a209ba61e3a6997f5791cbeec3`, CI run `50294176408`)*.
+- [x] `T-202`: Implement foundation contracts (`models/common.py`, `models/checkpoint.py`, `models/run.py`, `config.py`, `errors.py`) *(Verified in Phase 2; full 21-entity contracts & schema export implemented in Phase 3 `T-301`)*.
+- [x] `T-203`: Configure GitHub Actions CI baseline (`ruff`, `mypy`, `pytest`, hash-verified locks, standard package install on `ubuntu-latest`) *(Verified at `c1cae71f2c7b83a209ba61e3a6997f5791cbeec3`, 61 passed)*.
+- **Checkpoint `CP-2`:** **PASSED** — CI run `50294176408` passed all gates.
 
 ## Phase 3 — Knowledge Base, Change Detection & GitHub Collection (`MOD-01`, `MOD-02`, `MOD-03`)
 *Dependencies: `CP-2`, owner GitHub handle & repo scope (`OPEN_QUESTIONS.md` `OQ-01`, `OQ-02`).*
-- [ ] `T-301`: Implement `MOD-03` JSON loader/writer, schema validator, privacy filter, and ephemeral SQLite indexer.
+- [ ] `T-301`: Implement `MOD-03` 21-entity contracts, JSON loader/writer, schema export, privacy projection, and diff *(Authored locally in `Prompt 004`; awaiting hosted CI verification; ephemeral SQLite & real `career-vault` pending)*.
 - [ ] `T-302`: Implement `MOD-02` incremental hashing, rename/delete detection, and cache invalidation.
 - [ ] `T-303`: Implement `MOD-01` GitHub REST/GraphQL collector with rate-limit backoff and private repo auth.
 - **Checkpoint `CP-3`:** Unit + mocked integration tests pass with $\ge 90\%$ coverage on `MOD-01`–`MOD-03`.

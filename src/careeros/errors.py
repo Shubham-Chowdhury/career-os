@@ -40,3 +40,33 @@ class ExecutionError(CareerOSError):
     """Raised on unexpected execution failures."""
 
     default_code = "EXECUTION_ERROR"
+
+
+class KnowledgeValidationError(CareerOSError):
+    """Raised when knowledge-base entities or cross-references fail validation."""
+
+    default_code = "KNOWLEDGE_VALIDATION_ERROR"
+
+
+class PrivacyViolationError(CareerOSError):
+    """Raised when an operation attempts unapproved or unsafe data disclosure."""
+
+    default_code = "PRIVACY_VIOLATION"
+
+
+class StorageError(CareerOSError):
+    """Raised on knowledge-base storage read/write failures."""
+
+    default_code = "STORAGE_ERROR"
+
+
+class StaleRevisionError(StorageError):
+    """Raised when a conditional storage update fails due to revision mismatch."""
+
+    default_code = "STALE_REVISION"
+
+
+class SchemaMigrationError(CareerOSError):
+    """Raised when a record or snapshot schema version cannot be migrated."""
+
+    default_code = "SCHEMA_MIGRATION_ERROR"
