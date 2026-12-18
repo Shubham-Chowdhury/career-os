@@ -140,11 +140,15 @@ def project_public_knowledge(
         or repo.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
         or repo.github_node_id in blocked_repository_node_ids
     }
-    blocked_sources = blocked_repository_node_ids | {
-        repo.github_node_id for repo in snapshot.repositories if repo.id in blocked_repos
-    } | blocked_repos
+    blocked_sources = (
+        blocked_repository_node_ids
+        | {repo.github_node_id for repo in snapshot.repositories if repo.id in blocked_repos}
+        | blocked_repos
+    )
     blocked_evidence = {
-        evidence.id for evidence in snapshot.evidence if evidence.stable_source_id in blocked_sources
+        evidence.id
+        for evidence in snapshot.evidence
+        if evidence.stable_source_id in blocked_sources
     }
     blocked_projects = {
         project.id for project in snapshot.projects if blocked_repos.intersection(project.repo_ids)
