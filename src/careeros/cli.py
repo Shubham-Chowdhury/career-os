@@ -17,13 +17,10 @@ from typing import TextIO
 from pydantic import ValidationError
 
 from careeros import __version__
-from careeros.config import (
-    DEFAULT_RECONCILIATION_INTERVAL_HOURS,
-    ExecutionMode,
-    load_runtime_config,
-)
+from careeros.config import ExecutionMode, load_runtime_config
 from careeros.errors import CareerOSError, InputValidationError
 from careeros.models.checkpoint import SynchronisationCheckpoint
+from careeros.models.common import DEFAULT_RECONCILIATION_INTERVAL_HOURS
 from careeros.models.run import TriggerType
 from careeros.scheduling import evaluate_reconciliation_due
 
