@@ -2,7 +2,7 @@
 
 **Last Updated:** 2026-12-18
 **Last Reviewed Prompt:** `PROMPT 004 — CAREER KNOWLEDGE BASE IMPLEMENTATION`
-**Current Phase:** `Phase 3 — Career Knowledge Base` (**Authored Locally — Awaiting Hosted CI Verification**)
+**Current Phase:** `Phase 3 — Career Knowledge Base` (**Knowledge Base Foundation Cloud-Verified; Remaining Phase 3 Tasks Pending**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -20,12 +20,14 @@
 
 ## 2. Phase 3 (`Prompt 004`) Implementation Status
 
-- **Implemented Locally (Authored, Not Yet Cloud-Verified):**
+- **Implemented and Cloud-Verified:**
   - `src/careeros/knowledge/` (`enums.py`, `entities.py` covering all `21` canonical entities, `snapshot.py` with cross-ref validation/SHA-256 digest/schema export/migration check, `privacy.py` with allowlisted `PublicProjection` & digest-bound `ApprovalRecord`, `storage.py` with atomic `JsonFileKnowledgeStorage`, `diff.py` with privacy-safe change detection & evidence invalidation, `demo.py`).
   - Extended `src/careeros/cli.py` with `careeros knowledge validate|inspect|demo|export-schemas` and `src/careeros/errors.py` with KB/privacy/storage/migration errors.
   - Authored `19` new knowledge-base pytest functions across `tests/test_knowledge_entities.py`, `tests/test_knowledge_privacy.py`, `tests/test_knowledge_snapshot_storage.py`, and `tests/test_knowledge_cli.py` (total `80` tests).
   - Updated `.github/workflows/ci.yml` to verify `careeros knowledge demo` on the installed package.
   - **Dependencies:** No new external dependencies added; existing `requirements-build.lock` and `requirements-ci.lock` preserved unchanged.
+  - **Verified application revision:** `5822248d1f4b36d400da1c7cb0e6ae12c4e54376` (direct constant import and schema-valid synthetic approval IDs).
+  - **Hosted CI #9:** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50306022172 — all steps successful; 80 passed in 0.32s, Ruff lint/format passed, mypy strict passed on 26 files, 19 locked dependencies verified, installed-package CLI smoke passed. Non-blocking Node `punycode` deprecation message in raw logs.
 
 ---
 
@@ -33,11 +35,11 @@
 
 | ID | Type | Summary | Impact |
 | :--- | :--- | :--- | :--- |
-| `BLK-003` | Cloud CI | Phase 3 (`Prompt 004`) commit awaiting hosted `CareerOS Foundation CI` run | Phase 3 KB foundation cannot be marked cloud-verified until CI passes. |
+| `BLK-003` | Resolved | Hosted CI #9 passed on `5822248` | Knowledge Base foundation cloud-verified; full CP-3 remains pending. |
 | `BLK-004` | Integration | Real private `career-vault` repo not yet created or connected | Live vault persistence and `OQ-01`–`OQ-08` remain pending for subsequent Phase 3 tasks (`T-302`, `T-303`). |
 
 ---
 
 ## 4. Next Permitted Task
 
-**Commit & push Phase 3 (`Prompt 004`) Knowledge Base implementation to `main` and execute hosted `CareerOS Foundation CI`.**
+**Await owner authorization for remaining Phase 3 work (T-301 outstanding integration, T-302 change detection, T-303 GitHub collection). Do not begin Phase 4 until CP-3 is satisfied.**
