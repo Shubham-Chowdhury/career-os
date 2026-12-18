@@ -165,9 +165,7 @@ class KnowledgeSnapshot(StrictBaseModel):
 
         for pref in self.preferences:
             _assert_refs_exist(pref.pinned_ids, seen_ids, f"UserPreference '{pref.id}' pinned")
-            _assert_refs_exist(
-                pref.excluded_ids, seen_ids, f"UserPreference '{pref.id}' excluded"
-            )
+            _assert_refs_exist(pref.excluded_ids, seen_ids, f"UserPreference '{pref.id}' excluded")
 
         for appr in self.approvals:
             _assert_refs_exist([appr.target_id], seen_ids, f"ApprovalRecord '{appr.id}' target")

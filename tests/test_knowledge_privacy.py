@@ -89,8 +89,7 @@ def test_unresolved_privacy_conflict_raises_privacy_violation() -> None:
         project_public_knowledge(snap.model_copy(update={"projects": conflicting_projects}))
 
     disputed_claims = [
-        c.model_copy(update={"verification_state": VerificationState.DISPUTED})
-        for c in snap.claims
+        c.model_copy(update={"verification_state": VerificationState.DISPUTED}) for c in snap.claims
     ]
     with pytest.raises(PrivacyViolationError):
         project_public_knowledge(snap.model_copy(update={"claims": disputed_claims}))

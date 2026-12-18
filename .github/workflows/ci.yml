@@ -24,6 +24,7 @@ jobs:
           python-version: "3.12"
 
       - name: Verify lockfiles exist and install locked dependencies
+        id: install_deps
         run: |
           test -f requirements-build.lock
           test -f requirements-ci.lock
@@ -32,6 +33,7 @@ jobs:
           python -m pip install --no-build-isolation --no-deps .
 
       - name: Verify installation consistency and exact lock parity
+        id: verify_parity
         run: |
           python --version
           python -m pip check
@@ -66,18 +68,28 @@ jobs:
           '
 
       - name: Run Ruff lint
+        id: ruff_lint
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
         run: ruff check src tests
 
       - name: Run Ruff format check
+        id: ruff_format
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
         run: ruff format --check src tests
 
       - name: Run mypy strict type check
+        id: mypy_strict
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
         run: mypy src tests
 
       - name: Run pytest suite
+        id: pytest_suite
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
         run: pytest -v
 
       - name: Run installed package & CLI smoke tests outside src/
+        id: cli_smoke
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
         run: |
           cd /tmp
           python -c "import careeros; print('careeros version:', careeros.__version__)"
