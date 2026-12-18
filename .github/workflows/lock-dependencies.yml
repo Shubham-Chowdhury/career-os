@@ -1,0 +1,58 @@
+name: CareerOS Lock Dependencies (Bootstrap)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  generate-locks:
+    name: Generate Hash-Verified Dependency Locks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pip-tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pip-tools
+
+      - name: Compile hash-verified build and CI locks
+        run: |
+          pip-compile --generate-hashes --strip-extras --no-emit-index-url \
+            --output-file=requirements-build.lock requirements-build.in
+          pip-compile --generate-hashes --strip-extras --no-emit-index-url \
+            --extra=dev --output-file=requirements-ci.lock pyproject.toml
+
+      - name: Print generated locks to workflow log and summary
+        run: |
+          echo "=== requirements-build.lock ==="
+          cat requirements-build.lock
+          echo "=== requirements-ci.lock ==="
+          cat requirements-ci.lock
+          {
+            echo "### Generated Dependency Locks (Python 3.12 / ubuntu-latest)"
+            echo "<details><summary>requirements-build.lock</summary>"
+            echo ""
+            echo '```text'
+            cat requirements-build.lock
+            echo '```'
+            echo "</details>"
+            echo "<details><summary>requirements-ci.lock</summary>"
+            echo ""
+            echo '```text'
+            cat requirements-ci.lock
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"

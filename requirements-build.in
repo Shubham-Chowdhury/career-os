@@ -1,0 +1,2 @@
+# Build-backend requirements for CareerOS (locked via .github/workflows/lock-dependencies.yml)
+hatchling>=1.25.0

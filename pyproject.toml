@@ -46,6 +46,10 @@ plugins = ["pydantic.mypy"]
 warn_unused_configs = true
 disallow_any_generics = true
 
-# Dependency locking note:
-# A fully resolved lockfile (e.g., via uv.lock or pip-compile) must be generated
-# and verified exclusively in hosted Linux CI, never on the local Windows workspace.
+# Dependency locking & update process:
+# 1. pyproject.toml and requirements-build.in are the authoritative declarations.
+# 2. Hash-verified locks (requirements-build.lock, requirements-ci.lock) are generated
+#    exclusively on hosted Linux CI via .github/workflows/lock-dependencies.yml.
+# 3. CI installs strictly via `--require-hashes --no-deps` and `--no-build-isolation --no-deps -e .`.
+# 4. To update dependencies, edit pyproject.toml / requirements-build.in, run
+#    lock-dependencies.yml, review the diff, and commit the updated lockfiles.
