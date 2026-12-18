@@ -461,8 +461,7 @@ class GitHubCollector:
                 else:
                     unknown += 1
             elif (
-                isinstance(author_login, str)
-                and author_login.lower() == self._policy.owner.lower()
+                isinstance(author_login, str) and author_login.lower() == self._policy.owner.lower()
             ):
                 matched += 1
                 id_source = "verified_login"
