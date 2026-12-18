@@ -34,15 +34,11 @@ def observation() -> RepositoryObservation:
 
 
 def initial_state() -> SyncState:
-    return reconcile(
-        SyncState(), (observation(),), {NODE: DIGEST}, complete_inventory=True
-    ).state
+    return reconcile(SyncState(), (observation(),), {NODE: DIGEST}, complete_inventory=True).state
 
 
 def test_hash_is_order_independent_and_binds_paths_and_bytes() -> None:
-    assert content_digest({"a": b"one", "b": b"two"}) == content_digest(
-        {"b": b"two", "a": b"one"}
-    )
+    assert content_digest({"a": b"one", "b": b"two"}) == content_digest({"b": b"two", "a": b"one"})
     assert content_digest({"a": b"x"}) != content_digest({"b": b"x"})
     assert content_digest({"a": b"x"}) != content_digest({"a": b"y"})
     assert content_digest({}) != content_digest({"a": b""})
@@ -55,6 +51,7 @@ def test_initial_discovery_and_unchanged_scan_are_idempotent() -> None:
     assert first.changes[0].reasons == (ChangeReason.ADDED,)
     assert first.analysis_required
     assert not first.changes[0].suppress_publication
+    assert first.blocked_node_ids == frozenset()
     assert plan_content_fetch(first.state, (obs,)) == ()
     repeat = reconcile(first.state, (obs,), {}, complete_inventory=True)
     assert not repeat.analysis_required
@@ -104,6 +101,7 @@ def test_visibility_change_suppresses_publication(visibility: RepositoryVisibili
     new = observation().model_copy(update={"visibility": visibility})
     result = reconcile(old, (new,), {}, complete_inventory=True)
     assert result.changes[0].reasons == (ChangeReason.VISIBILITY_CHANGED,)
+    assert result.blocked_node_ids == frozenset({NODE})
     assert result.changes[0].suppress_publication
     assert result.analysis_required
 
