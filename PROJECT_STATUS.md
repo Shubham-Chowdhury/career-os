@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
-**Last Updated:** 2026-12-18  
-**Last Reviewed Prompt:** `PROMPT 003-A — FOUNDATION HARDENING AND FIRST HOSTED CI EXECUTION`  
-**Current Phase:** `Phase 2 — Core Application Foundation` (**Hardened Locally — Awaiting Owner GitHub & Billing Confirmation for First Hosted CI**)  
+**Last Updated:** 2026-12-18
+**Last Reviewed Prompt:** `PROMPT 003-E — FINAL PACKAGED INSTALLATION AND FOUNDATION VERIFICATION`
+**Current Phase:** `Phase 2 — Core Application Foundation` (**Standard Package Install Fix Pushed — Awaiting Final Hosted CI**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -23,9 +23,13 @@
 ## 2. Verification & Cloud Execution Status
 
 - **Tests Executed Locally:** `0` (local Python execution is prohibited by `AGENTS.md` §3.1).
-- **Tests Awaiting Hosted CI Execution:** All `28` authored tests + `ruff check`, `ruff format --check`, `mypy --strict`, and CLI smoke test in `.github/workflows/ci.yml`.
-- **Cloud Execution Status:** **Not executed** (Git repository not yet initialised; no remote GitHub repository connected).
-- **Dependencies Selected:** `pydantic>=2.10,<3.0`, `hatchling>=1.25.0`, `pytest>=8.3,<10.0`, `ruff>=0.8.0`, `mypy>=1.12.0` (sources: PyPI via `search_web` & Context7 `/pydantic/pydantic`, `2026-12-18`).
+- **Previous Unlocked Hosted CI (`CareerOS Foundation CI #3`, commit `5113c58`):** **Passed** (`61 passed in 0.23s`, Ruff lint/format, mypy strict, CLI smoke).
+- **Bootstrap Lock Generation (`CareerOS Lock Dependencies (Bootstrap) #1`, commit `274c06a`):** **Passed** (`requirements-build.lock` 6 pkgs / 12 SHA-256 hashes; `requirements-ci.lock` 16 pkgs / 412 SHA-256 hashes).
+- **Locked Hosted CI (`CareerOS Foundation CI #4`, commit `c1943da`):** **Failed** at `Verify lockfiles exist and install locked dependencies`:
+  - `pip install --require-hashes --no-deps -r requirements-build.lock` **succeeded**.
+  - `pip install --require-hashes --no-deps -r requirements-ci.lock` **succeeded**.
+  - `pip install --no-build-isolation --no-deps -e .` **failed** (`ModuleNotFoundError: No module named 'editables'`).
+  - **Node.js 20 deprecation warning:** **Resolved** (`0` warnings in annotations).
 
 ---
 
@@ -33,11 +37,11 @@
 
 | ID | Type | Summary | Impact |
 | :--- | :--- | :--- | :--- |
-| `BLK-002` | Cloud CI | Private GitHub repository not yet created/connected; `.github/workflows/ci.yml` has not run | Phase 2 cannot be marked complete until hosted CI passes. |
+| `BLK-002` | Cloud CI | `pip install --no-build-isolation --no-deps -e .` fails because `editables` is not in `requirements-build.lock` (or switch to non-editable `.` install) | Phase 2 cannot be marked complete until locked hosted CI passes all checks. |
 | `BLK-001` | Owner Input | Unresolved owner inputs (`OQ-01`–`OQ-08`) in [docs/OPEN_QUESTIONS.md](docs/OPEN_QUESTIONS.md) | Required for Phases 3–8 (`career-vault`, GitHub discovery, portfolio adapter). |
 
 ---
 
 ## 4. Next Permitted Task
 
-**Await external review of Phase 2 foundation code and owner authorisation to initialise the private GitHub repository and execute `.github/workflows/ci.yml` on GitHub-hosted Linux runners.**
+**Awaiting final hosted `CareerOS Foundation CI` run on the updated `main` commit (`pip install --no-build-isolation --no-deps .`, preserving existing lockfiles).**

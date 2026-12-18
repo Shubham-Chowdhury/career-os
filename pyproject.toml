@@ -50,6 +50,6 @@ disallow_any_generics = true
 # 1. pyproject.toml and requirements-build.in are the authoritative declarations.
 # 2. Hash-verified locks (requirements-build.lock, requirements-ci.lock) are generated
 #    exclusively on hosted Linux CI via .github/workflows/lock-dependencies.yml.
-# 3. CI installs strictly via `--require-hashes --no-deps` and `--no-build-isolation --no-deps -e .`.
+# 3. CI installs strictly via `--require-hashes --no-deps` and `--no-build-isolation --no-deps .`.
 # 4. To update dependencies, edit pyproject.toml / requirements-build.in, run
 #    lock-dependencies.yml, review the diff, and commit the updated lockfiles.
