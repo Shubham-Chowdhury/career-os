@@ -43,9 +43,7 @@ def _check_not_future(dt: datetime | None, field_name: str, now_utc: datetime) -
         return None
     dt_utc = _normalise_utc(dt, field_name)
     if (now_utc - dt_utc).total_seconds() < 0:
-        raise InvalidCheckpointError(
-            f"{field_name} is in the future relative to evaluation time."
-        )
+        raise InvalidCheckpointError(f"{field_name} is in the future relative to evaluation time.")
     return dt_utc
 
 

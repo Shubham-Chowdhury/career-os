@@ -100,6 +100,7 @@ def test_cli_privacy_canary_not_echoed_on_malformed_json() -> None:
 
 def test_cli_unexpected_exception_returns_generic_message(monkeypatch: pytest.MonkeyPatch) -> None:
     """REQ-NFR-002: Raw exception messages and tracebacks are never exposed to CLI user."""
+
     def _boom(**_: object) -> object:
         raise RuntimeError("INTERNAL_SENSITIVE_DETAIL_XYZ")
 
