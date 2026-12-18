@@ -27,6 +27,14 @@
 
 ---
 
+### Implemented repository reconciliation contract
+
+`careeros.change_detection` is a deterministic, private-state-only component. A collector provides authorised `RepositoryObservation` metadata with immutable `node_id`, full name, default branch, head SHA (or null for an empty repository), pushed time, visibility, archive and fork flags. `plan_content_fetch` returns only observed IDs needing fetches. Hashes bind sorted file paths and length-prefixed raw bytes; no collected code is executed. `reconcile` rejects incomplete or unexpected digest input, retains missing IDs and prior digests, and returns a versioned `SyncState` only after all required fetches succeeded.
+
+For an incomplete inventory, missing IDs are unconfirmed rather than deleted; a complete scan may mark them archived-or-missing, never permanently removed. Metadata changes are independent of content changes. Identical content after a head-only change avoids cache invalidation, while visibility, archive, rename/transfer, fork and availability changes invalidate cached proposals. The collector must include all meaningful analysis inputs in the digest; the state writer must persist the result only after successful reconciliation. `blocked_node_ids` must be passed to the public projection and respected by downstream selection. Suppression is not approval; no private data is authorised for inference by this component.
+
+Live network collection, vault writes, and integration of these decisions are not enabled by this implementation. Hosted CI #11 verified the synthetic test suite on `0a47884`.
+
 ## 3. Contribution Evidence & Rate Limiting
 
 - **Individual Contribution (7% weight):** Inspect commit author email/login ratio on non-forked and forked repos to compute owner contribution percentage.
