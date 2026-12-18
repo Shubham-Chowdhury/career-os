@@ -198,6 +198,7 @@ def test_f006_budget_exhaustion_continuation_makes_forward_progress() -> None:
 
     # Batch 2 resumes with continuation and completes without re-running discovery or R_1
     routes2: dict[str, HttpResponse | list[HttpResponse]] = {
+        "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
         f"https://api.github.com/repos/synth-owner/two/readme?ref={SHA_B}": _ok(
             _file_item("README.md", "two")
         ),
