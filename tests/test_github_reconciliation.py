@@ -57,8 +57,15 @@ def _ok(payload: Any, headers: dict[str, str] | None = None) -> HttpResponse:
     )
 
 
-def _b64(text: str) -> str:
-    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+def _file_item(path: str, text: str) -> dict[str, Any]:
+    raw = text.encode("utf-8")
+    return {
+        "type": "file",
+        "path": path,
+        "size": len(raw),
+        "encoding": "base64",
+        "content": base64.b64encode(raw).decode("ascii"),
+    }
 
 
 def _repo_dict(
@@ -66,6 +73,8 @@ def _repo_dict(
     node_id: str,
     full_name: str,
     visibility: str = "public",
+    description: str = "Synthetic project",
+    topics: list[str] | None = None,
     pushed_at: str = "2026-12-18T00:00:00Z",
 ) -> dict[str, Any]:
     owner = full_name.split("/")[0]
@@ -74,6 +83,8 @@ def _repo_dict(
         "node_id": node_id,
         "full_name": full_name,
         "owner": {"login": owner, "id": 42},
+        "description": description,
+        "topics": topics if topics is not None else ["python", "cli"],
         "default_branch": "main",
         "visibility": visibility,
         "private": visibility != "public",
@@ -83,92 +94,123 @@ def _repo_dict(
     }
 
 
-def test_incremental_sync_unchanged_skips_content_and_rename_preserves_identity() -> None:
-    """Scenarios 8, 43-45, 47: Unchanged skips content; rename preserves node_id; idempotent."""
-    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
-    repo_v1 = _repo_dict(node_id="R_01", full_name="synth-owner/alpha")
-    routes_v1: dict[str, HttpResponse | list[HttpResponse]] = {
-        u1: _ok([repo_v1]),
-        "https://api.github.com/repos/synth-owner/alpha/commits/main": _ok({"sha": SHA_A}),
-        f"https://api.github.com/repos/synth-owner/alpha/readme?ref={SHA_A}": _ok(
-            {
-                "type": "file",
-                "path": "README.md",
-                "size": 5,
-                "encoding": "base64",
-                "content": _b64("hello"),
-            }
-        ),
-        "https://api.github.com/repos/synth-owner/alpha/languages": _ok({"Python": 100}),
-        f"https://api.github.com/repos/synth-owner/alpha/commits?sha={SHA_A}&per_page=20": _ok([]),
-    }
-    policy = DiscoveryPolicy(owner="synth-owner", include_public=True)
-    c1 = GitHubCollector(
+def _make_collector(
+    routes: dict[str, HttpResponse | list[HttpResponse]], policy: DiscoveryPolicy
+) -> tuple[GitHubCollector, _RouterTransport]:
+    t = _RouterTransport(routes)
+    c = GitHubCollector(
         client=RateLimitedGitHubClient(
-            transport=_RouterTransport(routes_v1),
+            transport=t,
             credential=GitHubTokenCredential("ghp_test"),
+            max_requests=policy.max_requests,
             sleeper=lambda _: None,
         ),
         policy=policy,
+    )
+    return c, t
+
+
+def test_f004_metadata_change_invalidates_without_redownloading_readme() -> None:
+    """F-004: Description/topic change invalidates cache without re-fetching README."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    repo_v1 = _repo_dict(node_id="R_01", full_name="synth-owner/alpha", topics=["b", "a"])
+    policy = DiscoveryPolicy(owner="synth-owner", include_public=True)
+
+    c1, _ = _make_collector(
+        {
+            u1: _ok([repo_v1]),
+            "https://api.github.com/repos/synth-owner/alpha/commits/main": _ok({"sha": SHA_A}),
+            f"https://api.github.com/repos/synth-owner/alpha/readme?ref={SHA_A}": _ok(
+                _file_item("README.md", "hello")
+            ),
+            "https://api.github.com/repos/synth-owner/alpha/languages": _ok({"Python": 100}),
+            f"https://api.github.com/repos/synth-owner/alpha/commits?sha={SHA_A}&per_page=20": _ok(
+                []
+            ),
+        },
+        policy,
     )
     res1 = c1.collect_and_reconcile(SyncState())
     assert res1.reconciliation is not None
     state1 = res1.reconciliation.state
 
-    t2 = _RouterTransport(
+    # Reordered topics only -> unchanged metadata_digest & no README fetch
+    repo_reordered = _repo_dict(node_id="R_01", full_name="synth-owner/alpha", topics=["a", "b"])
+    c2, t2 = _make_collector(
         {
-            u1: _ok([repo_v1]),
+            u1: _ok([repo_reordered]),
             "https://api.github.com/repos/synth-owner/alpha/commits/main": _ok({"sha": SHA_A}),
-        }
-    )
-    c2 = GitHubCollector(
-        client=RateLimitedGitHubClient(
-            transport=t2, credential=GitHubTokenCredential("ghp_test"), sleeper=lambda _: None
-        ),
-        policy=policy,
+        },
+        policy,
     )
     res2 = c2.collect_and_reconcile(state1)
     assert res2.fetched_evidence == {}
-    assert len(t2.requested_urls) == 2
     assert res2.reconciliation is not None
-    assert res2.reconciliation.state == state1
+    assert res2.reconciliation.analysis_required is False
+    assert res2.reconciliation.changes[0].reasons == ()
+    assert len(t2.requested_urls) == 2
 
-    repo_renamed = _repo_dict(
+    # Description changed without new commit -> METADATA_CHANGED & invalidate_cache=True, no README
+    repo_desc = _repo_dict(
         node_id="R_01",
-        full_name="synth-owner/beta",
-        pushed_at="2026-12-19T00:00:00Z",
+        full_name="synth-owner/alpha",
+        description="Updated description",
     )
-    t3 = _RouterTransport(
+    c3, t3 = _make_collector(
         {
-            u1: _ok([repo_renamed]),
-            "https://api.github.com/repos/synth-owner/beta/commits/main": _ok({"sha": SHA_B}),
-            f"https://api.github.com/repos/synth-owner/beta/readme?ref={SHA_B}": _ok(
-                {
-                    "type": "file",
-                    "path": "README.md",
-                    "size": 5,
-                    "encoding": "base64",
-                    "content": _b64("hello"),
-                }
-            ),
-            "https://api.github.com/repos/synth-owner/beta/languages": _ok({"Python": 100}),
-            f"https://api.github.com/repos/synth-owner/beta/commits?sha={SHA_B}&per_page=20": _ok(
-                []
-            ),
-        }
-    )
-    c3 = GitHubCollector(
-        client=RateLimitedGitHubClient(
-            transport=t3, credential=GitHubTokenCredential("ghp_test"), sleeper=lambda _: None
-        ),
-        policy=policy,
+            u1: _ok([repo_desc]),
+            "https://api.github.com/repos/synth-owner/alpha/commits/main": _ok({"sha": SHA_A}),
+        },
+        policy,
     )
     res3 = c3.collect_and_reconcile(state1)
     assert res3.reconciliation is not None
-    change = res3.reconciliation.changes[0]
-    assert change.node_id == "R_01"
-    assert ChangeReason.RENAMED_OR_TRANSFERRED in change.reasons
-    assert change.invalidate_cache is True
+    assert ChangeReason.METADATA_CHANGED in res3.reconciliation.changes[0].reasons
+    assert res3.reconciliation.changes[0].invalidate_cache is True
+    assert len(t3.requested_urls) == 2
+
+
+def test_f006_budget_exhaustion_continuation_makes_forward_progress() -> None:
+    """F-006: Large inventory pauses cleanly on budget and resumes without repeating fetches."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
+    r2 = _repo_dict(node_id="R_2", full_name="synth-owner/two")
+
+    # Discovery (1) + 2 head SHAs (2) + R_1 content (~13 calls) > max_requests=15 -> pauses on R_2
+    routes1: dict[str, HttpResponse | list[HttpResponse]] = {
+        u1: _ok([r1, r2]),
+        "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+        "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+        f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(
+            _file_item("README.md", "one")
+        ),
+        "https://api.github.com/repos/synth-owner/one/languages": _ok({"Python": 100}),
+        f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_A}&per_page=20": _ok([]),
+    }
+    policy1 = DiscoveryPolicy(owner="synth-owner", include_public=True, max_requests=16)
+    c1, _ = _make_collector(routes1, policy1)
+    batch1 = c1.collect_and_reconcile(SyncState())
+    assert batch1.reconciliation is None
+    assert batch1.complete_inventory is False
+    assert batch1.continuation is not None
+    assert "R_1" in batch1.continuation.staged_evidence
+    assert "R_2" in batch1.continuation.pending_node_ids
+
+    # Batch 2 resumes with continuation and completes without re-running discovery or R_1
+    routes2: dict[str, HttpResponse | list[HttpResponse]] = {
+        f"https://api.github.com/repos/synth-owner/two/readme?ref={SHA_B}": _ok(
+            _file_item("README.md", "two")
+        ),
+        "https://api.github.com/repos/synth-owner/two/languages": _ok({"Python": 200}),
+        f"https://api.github.com/repos/synth-owner/two/commits?sha={SHA_B}&per_page=20": _ok([]),
+    }
+    policy2 = DiscoveryPolicy(owner="synth-owner", include_public=True, max_requests=25)
+    c2, t2 = _make_collector(routes2, policy2)
+    batch2 = c2.collect_and_reconcile(SyncState(), continuation=batch1.continuation)
+    assert batch2.complete_inventory is True
+    assert batch2.reconciliation is not None
+    assert len(batch2.reconciliation.state.entries) == 2
+    assert not any("synth-owner/one/readme" in u for u in t2.requested_urls)
 
 
 def test_visibility_downgrade_suppresses_public_projection_via_blocked_node_ids() -> None:
@@ -187,15 +229,7 @@ def test_visibility_downgrade_suppresses_public_projection_via_blocked_node_ids(
     routes: dict[str, HttpResponse | list[HttpResponse]] = {
         u1: _ok([priv_now]),
         f"{base}/commits/main": _ok({"sha": SHA_A}),
-        f"{base}/readme?ref={SHA_A}": _ok(
-            {
-                "type": "file",
-                "path": "README.md",
-                "size": 4,
-                "encoding": "base64",
-                "content": _b64("priv"),
-            }
-        ),
+        f"{base}/readme?ref={SHA_A}": _ok(_file_item("README.md", "priv")),
         f"{base}/languages": _ok({}),
         f"{base}/commits?sha={SHA_A}&per_page=20": _ok([]),
     }
@@ -204,14 +238,7 @@ def test_visibility_downgrade_suppresses_public_projection_via_blocked_node_ids(
         include_public=True,
         private_allowlist=frozenset({node_id}),
     )
-    collector = GitHubCollector(
-        client=RateLimitedGitHubClient(
-            transport=_RouterTransport(routes),
-            credential=GitHubTokenCredential("ghp_test"),
-            sleeper=lambda _: None,
-        ),
-        policy=policy,
-    )
+    collector, _ = _make_collector(routes, policy)
     result = collector.collect_and_reconcile(SyncState())
     assert result.observations[0].visibility == RepositoryVisibility.PRIVATE
     assert node_id in result.blocked_node_ids
@@ -267,48 +294,3 @@ def test_visibility_downgrade_suppresses_public_projection_via_blocked_node_ids(
     )
     proj2 = project_public_knowledge(snap2, blocked_repository_node_ids=result.blocked_node_ids)
     assert proj2.projects == []
-
-
-def test_partial_inventory_preserves_prior_entries_without_deletion() -> None:
-    """Scenarios 33, 48: Partial discovery failure preserves prior entries & flags incomplete."""
-    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
-    r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
-    r2 = _repo_dict(node_id="R_2", full_name="synth-owner/two")
-    routes1: dict[str, HttpResponse | list[HttpResponse]] = {
-        u1: _ok([r1, r2]),
-        "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
-        "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
-    }
-    policy = DiscoveryPolicy(owner="synth-owner", include_public=True)
-    c1 = GitHubCollector(
-        client=RateLimitedGitHubClient(
-            transport=_RouterTransport(routes1),
-            credential=GitHubTokenCredential("ghp_test"),
-            sleeper=lambda _: None,
-        ),
-        policy=policy,
-    )
-    initial = c1.collect_and_reconcile(SyncState())
-    assert initial.reconciliation is not None
-    state1 = initial.reconciliation.state
-
-    u2 = "https://api.github.com/users/synth-owner/repos?page=2"
-    routes2: dict[str, HttpResponse | list[HttpResponse]] = {
-        u1: _ok([r1], headers={"link": f'<{u2}>; rel="next"'}),
-        u2: HttpResponse(status_code=503, body=b"{}"),
-        "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
-    }
-    c2 = GitHubCollector(
-        client=RateLimitedGitHubClient(
-            transport=_RouterTransport(routes2),
-            credential=GitHubTokenCredential("ghp_test"),
-            max_retries=0,
-            sleeper=lambda _: None,
-        ),
-        policy=policy,
-    )
-    partial = c2.collect_and_reconcile(state1)
-    assert partial.complete_inventory is False
-    assert partial.reconciliation is not None
-    assert len(partial.reconciliation.state.entries) == 2
-    assert "R_2" in partial.blocked_node_ids

@@ -82,10 +82,10 @@ jobs:
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
         run: mypy src tests
 
-      - name: Run pytest suite
+      - name: Run pytest suite with branch coverage
         id: pytest_suite
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
-        run: pytest -v
+        run: pytest -v --cov=careeros --cov-branch --cov-report=term-missing
 
       - name: Run installed package & CLI smoke tests outside src/
         id: cli_smoke

@@ -1,9 +1,10 @@
 """Deterministic repository reconciliation (MOD-02); private state and plans only."""
 
 import hashlib
+import json
 from collections.abc import Mapping
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import Field, StrictBool, StrictStr, model_validator
 
@@ -48,6 +49,7 @@ class RepositoryObservation(StrictBaseModel):
 class RepositorySyncEntry(StrictBaseModel):
     observation: RepositoryObservation
     content_digest: Sha256Digest
+    metadata_digest: Sha256Digest | None = None
     availability: Availability = Availability.OBSERVED
 
 
@@ -70,6 +72,7 @@ class ChangeReason(StrEnum):
     RENAMED_OR_TRANSFERRED = "renamed_or_transferred"
     HEAD_CHANGED = "head_changed"
     CONTENT_CHANGED = "content_changed"
+    METADATA_CHANGED = "metadata_changed"
     VISIBILITY_CHANGED = "visibility_changed"
     ARCHIVAL_CHANGED = "archival_changed"
     FORK_CHANGED = "fork_changed"
@@ -110,6 +113,12 @@ def content_digest(files: Mapping[str, bytes]) -> str:
         digest.update(len(content).to_bytes(8, "big"))
         digest.update(content)
     return f"sha256:{digest.hexdigest()}"
+
+
+def metadata_digest(metadata: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 digest for semantic repository metadata."""
+    encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
 def _index(observations: tuple[RepositoryObservation, ...]) -> dict[str, RepositoryObservation]:
@@ -166,6 +175,7 @@ def reconcile(
     fetched_digests: Mapping[str, str],
     *,
     complete_inventory: bool,
+    fetched_metadata_digests: Mapping[str, str] | None = None,
 ) -> ReconciliationResult:
     """Commit a new checkpoint in memory only after every planned fetch succeeded.
 
@@ -214,11 +224,27 @@ def reconcile(
         else:
             assert prior is not None
             digest = prior.content_digest
-        entry = RepositorySyncEntry(observation=observation, content_digest=digest)
+        meta_digest = (
+            fetched_metadata_digests.get(node_id)
+            if fetched_metadata_digests is not None
+            else (prior.metadata_digest if prior is not None else None)
+        )
+        entry = RepositorySyncEntry(
+            observation=observation,
+            content_digest=digest,
+            metadata_digest=meta_digest,
+        )
         entries.append(entry)
         reasons = [ChangeReason.ADDED] if prior is None else _metadata_reasons(prior, observation)
         if prior is not None and prior.content_digest != digest:
             reasons.append(ChangeReason.CONTENT_CHANGED)
+        if (
+            prior is not None
+            and prior.metadata_digest is not None
+            and meta_digest is not None
+            and prior.metadata_digest != meta_digest
+        ):
+            reasons.append(ChangeReason.METADATA_CHANGED)
         # A commit-only change may leave analysed bytes identical. Security and
         # display metadata changes still invalidate cached proposals.
         invalidating = any(reason != ChangeReason.HEAD_CHANGED for reason in reasons)

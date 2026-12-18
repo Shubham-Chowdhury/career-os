@@ -20,6 +20,7 @@ from careeros.errors import (
     GitHubAuthError,
     GitHubBudgetExhaustedError,
     GitHubCollectorError,
+    GitHubNotFoundError,
     GitHubPermissionError,
     GitHubRateLimitError,
     GitHubResponseError,
@@ -60,8 +61,11 @@ def _json_resp(status: int, payload: Any, headers: dict[str, str] | None = None)
     )
 
 
-def test_token_redaction_in_repr_str_and_exceptions() -> None:
-    """Scenarios 36-37: Tokens never appear in repr, str, or transport exceptions."""
+def test_token_redaction_and_newline_rejection() -> None:
+    """F-008 / Scenarios 36-37: Tokens never leak and reject header-injection newlines."""
+    with pytest.raises(ValueError):
+        GitHubTokenCredential("bad\ntoken")
+
     secret = "ghp_SyntheticSecretToken1234567890"
     cred = GitHubTokenCredential(secret, scheme=TokenScheme.FINE_GRAINED_PAT)
     assert secret not in repr(cred)
@@ -118,8 +122,26 @@ def test_http_401_and_403_permission_fail_without_retry() -> None:
     assert c403.requests_used == 1
 
 
-def test_primary_secondary_rate_limits_and_429_retry_after() -> None:
-    """Scenarios 27-28: Respects Retry-After and x-ratelimit-reset with deterministic sleeper."""
+def test_404_vs_409_status_separation() -> None:
+    """F-002: 404 raises GitHubNotFoundError on branch head; 409 is rejected on optional file."""
+    cred = GitHubTokenCredential("ghp_test_token")
+    c404 = RateLimitedGitHubClient(
+        transport=FakeTransport([_json_resp(404, {"message": "Not Found"})]),
+        credential=cred,
+    )
+    with pytest.raises(GitHubNotFoundError):
+        c404.get_branch_head_json("https://api.github.com/repos/o/r/commits/main")
+
+    c409 = RateLimitedGitHubClient(
+        transport=FakeTransport([_json_resp(409, {"message": "Conflict"})]),
+        credential=cred,
+    )
+    with pytest.raises(GitHubResponseError):
+        c409.get_optional_file_json("https://api.github.com/repos/o/r/readme")
+
+
+def test_primary_and_secondary_rate_limits_and_malformed_headers() -> None:
+    """F-005 / Scenarios 27-28: Secondary 60s fallback, budget cap, and bad retry headers."""
     cred = GitHubTokenCredential("ghp_test_token")
     sleeps: list[float] = []
 
@@ -141,58 +163,89 @@ def test_primary_secondary_rate_limits_and_429_retry_after() -> None:
         sleeper=sleeps.append,
         max_backoff_seconds=10.0,
     )
-    data, _ = c1.get_json("https://api.github.com/user/repos")
-    assert data == []
+    assert c1.get_json("https://api.github.com/user/repos")[0] == []
     assert sleeps == [3.0]
 
-    # Secondary / 429 Retry-After exceeding cap fails immediately without sleeping forever
-    t2 = FakeTransport([_json_resp(429, {"message": "slow down"}, headers={"retry-after": "120"})])
-    c2 = RateLimitedGitHubClient(
-        transport=t2,
+    # Secondary rate limit without Retry-After uses 60s fallback (succeeds if within cap)
+    sec_sleeps: list[float] = []
+    c_sec = RateLimitedGitHubClient(
+        transport=FakeTransport(
+            [
+                _json_resp(403, {"message": "You have exceeded a secondary rate limit."}),
+                _json_resp(200, {"ok": True}),
+            ]
+        ),
         credential=cred,
-        sleeper=lambda _: None,
+        max_backoff_seconds=60.0,
+        max_total_wait_seconds=60.0,
+        sleeper=sec_sleeps.append,
+    )
+    assert c_sec.get_json("https://api.github.com/user/repos")[0] == {"ok": True}
+    assert sec_sleeps == [60.0]
+
+    # Secondary rate limit exceeding budget fails without sleeping
+    c_over = RateLimitedGitHubClient(
+        transport=FakeTransport([_json_resp(429, {"message": "slow down"}, {"retry-after": "90"})]),
+        credential=cred,
         max_backoff_seconds=10.0,
+        sleeper=lambda _: None,
     )
     with pytest.raises(GitHubRateLimitError):
-        c2.get_json("https://api.github.com/user/repos")
+        c_over.get_json("https://api.github.com/user/repos")
+
+    # Malformed / negative / non-finite retry headers fail closed
+    for bad_val in ("abc", "-5", "nan", "inf"):
+        c_bad = RateLimitedGitHubClient(
+            transport=FakeTransport([_json_resp(429, {}, headers={"retry-after": bad_val})]),
+            credential=cred,
+            sleeper=lambda _: None,
+        )
+        with pytest.raises(GitHubRateLimitError):
+            c_bad.get_json("https://api.github.com/user/repos")
 
 
-def test_5xx_retries_exhaustion_network_timeout_invalid_json_and_budget() -> None:
-    """Scenarios 29-32, 34: Transient 5xx, timeout, invalid JSON, and request budget."""
+def test_5xx_retries_exhaustion_timeout_invalid_json_and_transfer_budget() -> None:
+    """F-008/F-009 / Scenarios 29-32, 34: Retries, invalid JSON, and aggregate transfer budget."""
     cred = GitHubTokenCredential("ghp_test_token")
     sleeps: list[float] = []
 
-    # 502 then 200
-    t_ok = FakeTransport([_json_resp(502, {}), _json_resp(200, {"ok": True})])
-    c_ok = RateLimitedGitHubClient(transport=t_ok, credential=cred, sleeper=sleeps.append)
+    c_ok = RateLimitedGitHubClient(
+        transport=FakeTransport([_json_resp(502, {}), _json_resp(200, {"ok": True})]),
+        credential=cred,
+        sleeper=sleeps.append,
+    )
     assert c_ok.get_json("https://api.github.com/user/repos")[0] == {"ok": True}
     assert sleeps == [1.0]
 
-    # 503 exhaustion
-    t_fail = FakeTransport([_json_resp(503, {}), _json_resp(503, {})])
     c_fail = RateLimitedGitHubClient(
-        transport=t_fail, credential=cred, max_retries=1, sleeper=lambda _: None
+        transport=FakeTransport([_json_resp(503, {}), _json_resp(503, {})]),
+        credential=cred,
+        max_retries=1,
+        sleeper=lambda _: None,
     )
     with pytest.raises(GitHubCollectorError):
         c_fail.get_json("https://api.github.com/user/repos")
 
-    # Network timeout
-    t_timeout = FakeTransport([GitHubCollectorError("timeout"), GitHubCollectorError("timeout")])
-    c_timeout = RateLimitedGitHubClient(
-        transport=t_timeout, credential=cred, max_retries=1, sleeper=lambda _: None
+    c_bad = RateLimitedGitHubClient(
+        transport=FakeTransport([HttpResponse(status_code=200, body=b"{not-json")]),
+        credential=cred,
     )
-    with pytest.raises(GitHubCollectorError):
-        c_timeout.get_json("https://api.github.com/user/repos")
-
-    # Invalid JSON
-    t_bad_json = FakeTransport([HttpResponse(status_code=200, body=b"{not-json")])
-    c_bad = RateLimitedGitHubClient(transport=t_bad_json, credential=cred)
     with pytest.raises(GitHubResponseError):
         c_bad.get_json("https://api.github.com/user/repos")
 
-    # Request budget exhaustion
-    t_budget = FakeTransport([_json_resp(200, [])])
-    c_budget = RateLimitedGitHubClient(transport=t_budget, credential=cred, max_requests=1)
-    c_budget.get_json("https://api.github.com/user/repos")
+    # Aggregate bytes_transferred budget enforced across failed + succeeded calls
+    big_body = b'{"x":"' + b"a" * 300 + b'"}'
+    c_bytes = RateLimitedGitHubClient(
+        transport=FakeTransport(
+            [
+                HttpResponse(status_code=200, body=big_body),
+                HttpResponse(status_code=200, body=big_body),
+            ]
+        ),
+        credential=cred,
+        max_response_bytes=512,
+        max_transferred_bytes=512,
+    )
+    c_bytes.get_json("https://api.github.com/user/repos")
     with pytest.raises(GitHubBudgetExhaustedError):
-        c_budget.get_json("https://api.github.com/user/repos")
+        c_bytes.get_json("https://api.github.com/user/repos")

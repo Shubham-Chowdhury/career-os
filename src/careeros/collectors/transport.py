@@ -1,6 +1,7 @@
 """Secure HTTPS transport and bounded rate-limit client for GitHub API."""
 
 import json
+import math
 import ssl
 import time
 import urllib.error
@@ -14,9 +15,11 @@ from pydantic import Field, StrictInt
 
 from careeros.collectors.models import GitHubTokenCredential
 from careeros.errors import (
+    ConfigValidationError,
     GitHubAuthError,
     GitHubBudgetExhaustedError,
     GitHubCollectorError,
+    GitHubNotFoundError,
     GitHubPermissionError,
     GitHubRateLimitError,
     GitHubResponseError,
@@ -155,30 +158,59 @@ class RateLimitedGitHubClient:
         allowed_host: str = DEFAULT_GITHUB_API_HOST,
         timeout_seconds: float = 10.0,
         max_response_bytes: int = 1_048_576,
+        max_transferred_bytes: int = 10_485_760,
         max_requests: int = 100,
         max_retries: int = 2,
         base_backoff_seconds: float = 1.0,
         max_backoff_seconds: float = 10.0,
+        secondary_rate_limit_fallback_seconds: float = 60.0,
+        max_total_wait_seconds: float = 30.0,
         epoch_clock: Callable[[], float] = time.time,
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
+        if timeout_seconds <= 0 or not math.isfinite(timeout_seconds):
+            raise ConfigValidationError("timeout_seconds must be a positive finite number.")
+        if max_response_bytes < 256 or max_requests < 1 or max_retries < 0:
+            raise ConfigValidationError("Invalid transport resource budget configuration.")
+        if max_transferred_bytes < max_response_bytes:
+            raise ConfigValidationError("max_transferred_bytes must be >= max_response_bytes.")
         self._transport = transport
         self._credential = credential
         self._allowed_host = allowed_host
         self._timeout_seconds = timeout_seconds
         self._max_response_bytes = max_response_bytes
+        self._max_transferred_bytes = max_transferred_bytes
         self._max_requests = max_requests
         self._max_retries = max_retries
         self._base_backoff = base_backoff_seconds
         self._max_backoff = max_backoff_seconds
+        self._secondary_fallback = secondary_rate_limit_fallback_seconds
+        self._max_total_wait = max_total_wait_seconds
         self._epoch_clock = epoch_clock
         self._sleeper = sleeper
         self._requests_used = 0
+        self._bytes_transferred = 0
+        self._total_wait_seconds = 0.0
+
+    @property
+    def credential(self) -> GitHubTokenCredential:
+        """Return injected credential metadata (token remains redacted)."""
+        return self._credential
+
+    @property
+    def max_requests(self) -> int:
+        """Return authoritative request budget for this client."""
+        return self._max_requests
 
     @property
     def requests_used(self) -> int:
         """Return total HTTP requests attempted by this client instance."""
         return self._requests_used
+
+    @property
+    def bytes_transferred(self) -> int:
+        """Return total response bytes transferred across all attempts."""
+        return self._bytes_transferred
 
     def _base_headers(self) -> dict[str, str]:
         return {
@@ -188,23 +220,49 @@ class RateLimitedGitHubClient:
             "User-Agent": "CareerOS-Collector/0.1",
         }
 
-    def get_json(self, url: str) -> tuple[Any, dict[str, str]]:
-        """Execute a GET request, returning decoded JSON and lowercased response headers."""
-        resp = self._request_with_retry("GET", url)
+    @staticmethod
+    def _decode_json(body: bytes) -> Any:
         try:
-            decoded = json.loads(resp.body.decode("utf-8"))
+            return json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise GitHubResponseError("Malformed or non-UTF8 JSON from GitHub API.") from exc
-        return decoded, resp.headers
 
-    def get_optional_json(self, url: str) -> tuple[Any, dict[str, str]] | None:
-        """Execute a GET request, returning None on HTTP 404 or 409 (empty repository)."""
-        try:
-            return self.get_json(url)
-        except _NotFoundOrEmptyError:
+    def get_json(self, url: str) -> tuple[Any, dict[str, str]]:
+        """Execute a GET request; raises GitHubNotFoundError on 404 and ResponseError on 409."""
+        resp = self._request_with_retry("GET", url, allow_404=False, allow_409=False)
+        return self._decode_json(resp.body), resp.headers
+
+    def get_optional_file_json(self, url: str) -> tuple[Any, dict[str, str]] | None:
+        """Fetch an optional file endpoint where 404 means absent (409/403 still fail)."""
+        resp = self._request_with_retry("GET", url, allow_404=True, allow_409=False)
+        if resp.status_code == 404:
             return None
+        return self._decode_json(resp.body), resp.headers
 
-    def _request_with_retry(self, method: str, url: str) -> HttpResponse:
+    def get_branch_head_json(self, url: str) -> tuple[int, Any, dict[str, str]]:
+        """Fetch branch head endpoint preserving 200 vs 409 empty-repo semantics; 404 fails."""
+        resp = self._request_with_retry("GET", url, allow_404=False, allow_409=True)
+        return resp.status_code, self._decode_json(resp.body), resp.headers
+
+    def _sleep_within_budget(self, wait_seconds: float) -> None:
+        if not math.isfinite(wait_seconds) or wait_seconds < 0:
+            raise GitHubRateLimitError("Invalid non-finite or negative retry delay.")
+        if (
+            wait_seconds > self._max_backoff
+            or (self._total_wait_seconds + wait_seconds) > self._max_total_wait
+        ):
+            raise GitHubRateLimitError("Required rate-limit wait exceeds execution budget.")
+        self._sleeper(wait_seconds)
+        self._total_wait_seconds += wait_seconds
+
+    def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        allow_404: bool,
+        allow_409: bool,
+    ) -> HttpResponse:
         validate_trusted_github_url(url, allowed_host=self._allowed_host)
         attempt = 0
         while True:
@@ -224,23 +282,35 @@ class RateLimitedGitHubClient:
             except GitHubCollectorError:
                 if attempt >= self._max_retries:
                     raise
-                self._sleeper(min(self._base_backoff * (2**attempt), self._max_backoff))
+                self._sleep_within_budget(min(self._base_backoff * (2**attempt), self._max_backoff))
                 attempt += 1
                 continue
+
+            if len(resp.body) > self._max_response_bytes:
+                raise GitHubResponseError("GitHub API response exceeded max_response_bytes.")
+            self._bytes_transferred += len(resp.body)
+            if self._bytes_transferred > self._max_transferred_bytes:
+                raise GitHubBudgetExhaustedError("GitHub API aggregate transfer budget exceeded.")
 
             status = resp.status_code
             if 200 <= status < 300:
                 return resp
             if status == 401:
                 raise GitHubAuthError("GitHub authentication failed (HTTP 401).")
-            if status in (404, 409):
-                raise _NotFoundOrEmptyError(status)
+            if status == 404:
+                if allow_404:
+                    return resp
+                raise GitHubNotFoundError("GitHub resource not found or inaccessible (HTTP 404).")
+            if status == 409:
+                if allow_409:
+                    return resp
+                raise GitHubResponseError("Unexpected GitHub conflict response (HTTP 409).")
 
             wait_seconds = self._rate_limit_wait_seconds(resp)
             if wait_seconds is not None:
-                if attempt >= self._max_retries or wait_seconds > self._max_backoff:
+                if attempt >= self._max_retries:
                     raise GitHubRateLimitError("GitHub API rate limit exceeded.")
-                self._sleeper(wait_seconds)
+                self._sleep_within_budget(wait_seconds)
                 attempt += 1
                 continue
 
@@ -250,7 +320,7 @@ class RateLimitedGitHubClient:
             if status >= 500:
                 if attempt >= self._max_retries:
                     raise GitHubCollectorError(f"GitHub API server error (HTTP {status}).")
-                self._sleeper(min(self._base_backoff * (2**attempt), self._max_backoff))
+                self._sleep_within_budget(min(self._base_backoff * (2**attempt), self._max_backoff))
                 attempt += 1
                 continue
 
@@ -262,28 +332,31 @@ class RateLimitedGitHubClient:
         retry_after = resp.headers.get("retry-after")
         if retry_after is not None:
             try:
-                return max(0.0, float(retry_after))
-            except ValueError:
-                return self._base_backoff
+                parsed = float(retry_after)
+            except ValueError as exc:
+                raise GitHubRateLimitError("Malformed Retry-After header.") from exc
+            if not math.isfinite(parsed) or parsed < 0:
+                raise GitHubRateLimitError("Invalid negative or non-finite Retry-After header.")
+            return parsed
 
         remaining = resp.headers.get("x-ratelimit-remaining")
         if remaining == "0":
             reset_raw = resp.headers.get("x-ratelimit-reset")
-            if reset_raw is not None:
-                try:
-                    delta = float(reset_raw) - self._epoch_clock()
-                    return max(0.0, delta)
-                except ValueError:
-                    return self._base_backoff
-            return self._base_backoff
+            if reset_raw is None:
+                return self._secondary_fallback
+            try:
+                reset_epoch = float(reset_raw)
+            except ValueError as exc:
+                raise GitHubRateLimitError("Malformed x-ratelimit-reset header.") from exc
+            if not math.isfinite(reset_epoch) or reset_epoch < 0:
+                raise GitHubRateLimitError("Invalid x-ratelimit-reset header.")
+            return max(0.0, reset_epoch - self._epoch_clock())
 
         body_lower = resp.body.decode("utf-8", errors="ignore").lower()
-        if "rate limit" in body_lower or resp.status_code == 429:
-            return self._base_backoff
+        if (
+            "secondary rate limit" in body_lower
+            or "rate limit" in body_lower
+            or resp.status_code == 429
+        ):
+            return self._secondary_fallback
         return None
-
-
-class _NotFoundOrEmptyError(Exception):
-    def __init__(self, status_code: int) -> None:
-        super().__init__(f"HTTP {status_code}")
-        self.status_code = status_code

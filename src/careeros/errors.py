@@ -112,3 +112,9 @@ class GitHubResponseError(GitHubCollectorError):
     """Raised on invalid JSON, unexpected schema, base64 error, or pagination loop."""
 
     default_code = "GITHUB_RESPONSE_ERROR"
+
+
+class GitHubNotFoundError(GitHubCollectorError):
+    """Raised on HTTP 404 when a required repository, branch, or resource is inaccessible."""
+
+    default_code = "GITHUB_NOT_FOUND"

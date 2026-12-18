@@ -3,6 +3,7 @@
 from careeros.collectors.github import MANIFEST_CANDIDATES, GitHubCollector
 from careeros.collectors.models import (
     CollectedRepositoryEvidence,
+    CollectionContinuationState,
     ContributionEvidence,
     DiscoveryPolicy,
     GitHubCollectionResult,
@@ -20,6 +21,7 @@ from careeros.collectors.transport import (
 
 __all__ = [
     "CollectedRepositoryEvidence",
+    "CollectionContinuationState",
     "ContributionEvidence",
     "DEFAULT_GITHUB_API_HOST",
     "DiscoveryPolicy",

@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-18
-**Last Reviewed Prompt:** `PROMPT 005 — PHASE 3: GITHUB DATA COLLECTION ENGINE (T-303 | MOD-01)`
-**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`MOD-01` Authored Locally — Awaiting Hosted CI Verification**)
+**Last Reviewed Prompt:** `PROMPT 005-A — EXTERNAL TECHNICAL AUDIT CORRECTIONS (F-001..F-010)`
+**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`MOD-01` Audit Hardening & Coverage Prep Authored — Awaiting Lock Refresh & Hosted CI**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -46,7 +46,16 @@
 - Implemented `src/careeros/collectors/` (`models.py`, `transport.py`, `github.py`) using Python 3.12 stdlib HTTPS transport (`0` new dependencies; existing lockfiles preserved).
 - Enforces injectable `GitHubTokenCredential` redaction, restrictive-by-default `DiscoveryPolicy`, HTTPS/TLS/same-origin redirect & pagination validation, bounded `Retry-After`/`x-ratelimit-reset` backoff, empty repo (`409`) handling, immutable-SHA content fetching with stale-SHA race detection, bounded contribution sampling, and `MOD-02` `plan_content_fetch`/`reconcile` integration.
 - Authored mocked unit, security, and integration tests across `tests/test_github_transport.py`, `tests/test_github_collector.py`, and `tests/test_github_reconciliation.py`, plus `careeros.collectors` smoke checks in `.github/workflows/ci.yml`.
-- **Status:** Implemented (`a1a8b47795aebea141b802f63a6e144bd1fbdd82`); owner reported hosted `CareerOS Foundation CI` ran without error (exact Run URL and verbatim log counts not pasted in session). Live private repo scope (`OQ-02`), GitHub App/PAT provisioning, `career-vault` persistence, and `CP-3` coverage measurement ($\ge 90\%$) remain pending.
+- **Hosted CI #12 (`a1a8b47795aebea141b802f63a6e144bd1fbdd82`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50327924214 — **113 passed in 0.31s**, Ruff lint/format passed (`35` files), mypy strict passed (`35` files), `19` locked packages verified, CLI smoke passed.
+- **Prompt 005-A Audit Hardening (`F-001`–`F-010`):**
+  - `F-001`: GitHub App routes to `/installation/repositories` (`repositories` array); PAT routes to `/user/repos` or `/users/{owner}/repos`.
+  - `F-002`: Separated `404` (`GitHubNotFoundError`) from `409` empty repo (`"empty"` message check).
+  - `F-003`: Private allowlist requires immutable `node_id` or `numeric_id`; case-normalised owner & `owner_provider_id` check.
+  - `F-004`: Added `metadata_digest` + `ChangeReason.METADATA_CHANGED` to `MOD-02` without re-downloading READMEs.
+  - `F-005`: Added `60s` secondary rate-limit fallback, non-finite/negative retry header rejection, and `max_total_wait_seconds` cap.
+  - `F-006`: Added `CollectionContinuationState` for bounded budget resume (durable `career-vault` persistence pending Prompt 006).
+  - `F-007`–`F-009`: Strict `owner_provider_id` precedence, authoritative `max_requests`, `bytes_transferred` accounting, symlink/truncation rejection.
+  - `F-010`: Added `pytest-cov>=7.0,<8.0` and `--cov=careeros --cov-branch` (awaiting `lock-dependencies.yml` refresh & hosted CI run).
 
 ---
 
