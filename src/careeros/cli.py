@@ -18,11 +18,7 @@ from typing import TextIO
 from pydantic import ValidationError
 
 from careeros import __version__
-from careeros.config import (
-    DEFAULT_RECONCILIATION_INTERVAL_HOURS,
-    ExecutionMode,
-    load_runtime_config,
-)
+from careeros.config import ExecutionMode, load_runtime_config
 from careeros.errors import CareerOSError, InputValidationError
 from careeros.knowledge.demo import build_synthetic_demo_snapshot
 from careeros.knowledge.diff import compare_snapshots
@@ -31,6 +27,7 @@ from careeros.knowledge.privacy import project_public_knowledge
 from careeros.knowledge.snapshot import KnowledgeSnapshot, export_json_schemas
 from careeros.knowledge.storage import JsonFileKnowledgeStorage
 from careeros.models.checkpoint import SynchronisationCheckpoint
+from careeros.models.common import DEFAULT_RECONCILIATION_INTERVAL_HOURS
 from careeros.models.run import TriggerType
 from careeros.scheduling import evaluate_reconciliation_due
 
