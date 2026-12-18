@@ -8,7 +8,7 @@ from typing import Any
 
 from careeros.change_detection import ChangeReason, RepositoryVisibility, SyncState
 from careeros.collectors.github import GitHubCollector
-from careeros.collectors.models import DiscoveryPolicy, GitHubTokenCredential
+from careeros.collectors.models import DiscoveryPolicy, GitHubTokenCredential, TokenScheme
 from careeros.collectors.transport import HttpResponse, RateLimitedGitHubClient
 from careeros.knowledge import (
     ApprovalRecord,
@@ -101,7 +101,7 @@ def _make_collector(
     c = GitHubCollector(
         client=RateLimitedGitHubClient(
             transport=t,
-            credential=GitHubTokenCredential("ghp_test"),
+            credential=GitHubTokenCredential("ghp_test", scheme=TokenScheme.FINE_GRAINED_PAT),
             max_requests=policy.max_requests,
             sleeper=lambda _: None,
         ),
