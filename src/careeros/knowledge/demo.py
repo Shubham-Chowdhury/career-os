@@ -197,7 +197,7 @@ def build_synthetic_demo_snapshot() -> KnowledgeSnapshot:
 
     approvals = [
         ApprovalRecord(
-            id=f"appr_{idx}",
+            id=f"appr_{idx:03d}",
             destination=PublicationDestination.PUBLIC_PORTFOLIO,
             target_id=target_id,
             target_digest=target_digest,
