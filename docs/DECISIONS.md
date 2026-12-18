@@ -52,3 +52,11 @@
 * **Technical Justification:** Typst compiles in milliseconds from a single lightweight binary, avoiding multi-GB TeXLive downloads on CI runners.
 * **Consequences:** Requires deterministic Typst template authoring and `pypdf` text-extraction verification.
 * **Reconsideration:** If an existing owner CV template strictly requires LaTeX.
+
+### `ADR-007` — REST-First GitHub Collector (`MOD-01`) with Stdlib HTTPS Transport
+* **Context:** `MOD-01` needs reliable, auditable repository discovery, immutable-SHA content retrieval, and bounded rate-limit handling with minimal dependencies.
+* **Alternatives Considered:** (a) GraphQL-first + `httpx`/`PyGithub`; (b) REST-first using Python 3.12 stdlib `urllib.request` + `ssl`.
+* **Selected Approach:** REST-first collector (`src/careeros/collectors/`) over stdlib HTTPS transport with same-origin redirect enforcement, leaving GraphQL batching as a future optimisation.
+* **Technical Justification:** Zero new runtime/locked dependencies, full control over redirect/TLS/byte-size limits, and direct compatibility with immutable `?ref=<sha>` content endpoints.
+* **Consequences:** Uses 1–N REST calls per changed repo; bounded by `max_requests` and `MOD-02` `plan_content_fetch()`.
+* **Reconsideration:** If monitored repository count grows large enough to warrant GraphQL head-SHA batching.

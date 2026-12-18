@@ -134,6 +134,14 @@ jobs:
           assert "SYNTH-STU-999" not in raw
           assert "alex.synth@example.invalid" not in raw
           '
+          python -c '
+          from careeros.collectors import DiscoveryPolicy, GitHubTokenCredential
+          cred = GitHubTokenCredential("ghp_ci_smoke_secret")
+          assert "ghp_ci_smoke_secret" not in repr(cred)
+          pol = DiscoveryPolicy(owner="synth-owner")
+          assert pol.include_public is False
+          assert pol.private_allowlist == frozenset()
+          '
 
       - name: Write workflow summary
         if: always()

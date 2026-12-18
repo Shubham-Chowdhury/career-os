@@ -37,5 +37,14 @@ Live network collection, vault writes, and integration of these decisions are no
 
 ## 3. Contribution Evidence & Rate Limiting
 
-- **Individual Contribution (7% weight):** Inspect commit author email/login ratio on non-forked and forked repos to compute owner contribution percentage.
-- **GitHub API Rate Limits:** Authenticated REST requests allow 5,000 req/hr; GraphQL allows 5,000 points/hr. `MOD-01` uses GraphQL batching where possible, honours `X-RateLimit-Remaining` and `Retry-After` headers, and aborts gracefully if exhausted.
+- **Individual Contribution (7% weight):** Inspect commit author `id` (immutable provider user ID) or verified `author.login` on bounded commit samples (`max_commits_sample`). Never infer ownership from unassociated commit emails, and never present a sampled commit ratio as an exact lifetime contribution percentage.
+- **GitHub API Rate Limits:** Authenticated REST requests allow 5,000 req/hr (`X-RateLimit-Remaining`, `X-RateLimit-Reset`, `Retry-After`). `MOD-01` uses a **REST-first** collector (`ADR-007`) with bounded retries for `429`/rate-limit `403`/`5xx`, immediate fail-fast for `401`/permission `403`, and optional future GraphQL batching.
+
+---
+
+## 4. Implemented `MOD-01` Collector (`src/careeros/collectors/`)
+
+- **`GitHubTokenCredential`:** Injected read-only GitHub App or fine-grained PAT credential; redacted in `repr()`/`str()` and excluded from logs, URLs, and exceptions.
+- **`DiscoveryPolicy`:** Restrictive by default (`include_public=False`, `private_allowlist=frozenset()`, `include_forks=False`, `include_archived=False`).
+- **`UrllibGitHubTransport` & `RateLimitedGitHubClient`:** HTTPS + TLS verification, same-origin redirect enforcement, `max_response_bytes` cap, `max_requests` budget, and deterministic injectable clocks/sleepers.
+- **`GitHubCollector`:** Paginates authorised discovery (`rel="next"` origin-checked, repeated-URL guarded), handles empty repos (`409` $\rightarrow$ `head_sha=None`), fetches `README` + bounded manifests (`pyproject.toml`, `requirements.txt`, `package.json`, `Cargo.toml`, `go.mod`, `pom.xml`, `build.gradle`, `Dockerfile`) at the immutable `head_sha`, verifies no mid-collection SHA race, hashes via `content_digest()`, and reconciles with `MOD-02` (`reconcile()`). Live GitHub API calls and `career-vault` persistence remain disabled until `OQ-02` is resolved.

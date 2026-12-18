@@ -5,7 +5,7 @@
 
 | ID | Question | Impact if Unresolved | Needed By |
 | :--- | :--- | :--- | :--- |
-| `OQ-01` | **GitHub Username / Profile** | Cannot configure `MOD-01` repository discovery or profile links. | Phase 3 (`T-303`) |
+| `OQ-01` | **GitHub Username / Profile** | **Resolved (`Shubham-Chowdhury`)** — confirmed by owner (`2026-12-18`). | Phase 3 (`T-303`) |
 | `OQ-02` | **Private Repository Permissions** (which repos to monitor vs. exclude) | Cannot scope least-privilege GitHub App / PAT tokens. | Phase 3 (`T-303`) |
 | `OQ-03` | **Portfolio Repository URL & Live URL** | Cannot inspect existing site or configure `MOD-06B` / `MOD-08` deployment. | Phase 6 (`T-602`) |
 | `OQ-04` | **Existing Portfolio Tech Stack & Hosting Provider** (e.g., Next.js/Astro/Vite, Vercel/GitHub Pages/Cloudflare) | Blocks implementing the `PortfolioAdapter` and CI build/deploy steps. | Phase 6 (`T-602`) |

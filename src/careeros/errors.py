@@ -70,3 +70,45 @@ class SchemaMigrationError(CareerOSError):
     """Raised when a record or snapshot schema version cannot be migrated."""
 
     default_code = "SCHEMA_MIGRATION_ERROR"
+
+
+class GitHubCollectorError(CareerOSError):
+    """Base error for GitHub collector and transport failures."""
+
+    default_code = "GITHUB_COLLECTOR_ERROR"
+
+
+class TransportSecurityError(GitHubCollectorError):
+    """Raised when an untrusted scheme, origin, or redirect is encountered."""
+
+    default_code = "TRANSPORT_SECURITY_ERROR"
+
+
+class GitHubAuthError(GitHubCollectorError):
+    """Raised on HTTP 401 authentication failure (never retried)."""
+
+    default_code = "GITHUB_AUTH_ERROR"
+
+
+class GitHubPermissionError(GitHubCollectorError):
+    """Raised on non-rate-limit HTTP 403 permission denial (never retried)."""
+
+    default_code = "GITHUB_PERMISSION_ERROR"
+
+
+class GitHubRateLimitError(GitHubCollectorError):
+    """Raised when primary or secondary GitHub rate limits are exhausted."""
+
+    default_code = "GITHUB_RATE_LIMIT"
+
+
+class GitHubBudgetExhaustedError(GitHubCollectorError):
+    """Raised when configured request or byte collection budgets are exhausted."""
+
+    default_code = "GITHUB_BUDGET_EXHAUSTED"
+
+
+class GitHubResponseError(GitHubCollectorError):
+    """Raised on invalid JSON, unexpected schema, base64 error, or pagination loop."""
+
+    default_code = "GITHUB_RESPONSE_ERROR"

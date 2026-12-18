@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-18
-**Last Reviewed Prompt:** `PROMPT 004 — CAREER KNOWLEDGE BASE IMPLEMENTATION`
-**Current Phase:** `Phase 3 — Career Knowledge Base` (**Knowledge Base and Repository Change Detection Cloud-Verified; Integration Pending**)
+**Last Reviewed Prompt:** `PROMPT 005 — PHASE 3: GITHUB DATA COLLECTION ENGINE (T-303 | MOD-01)`
+**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`MOD-01` Authored Locally — Awaiting Hosted CI Verification**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -41,6 +41,15 @@
 
 ---
 
+## 2B. GitHub Data Collection Engine (`T-303`, `MOD-01`)
+
+- Implemented `src/careeros/collectors/` (`models.py`, `transport.py`, `github.py`) using Python 3.12 stdlib HTTPS transport (`0` new dependencies; existing lockfiles preserved).
+- Enforces injectable `GitHubTokenCredential` redaction, restrictive-by-default `DiscoveryPolicy`, HTTPS/TLS/same-origin redirect & pagination validation, bounded `Retry-After`/`x-ratelimit-reset` backoff, empty repo (`409`) handling, immutable-SHA content fetching with stale-SHA race detection, bounded contribution sampling, and `MOD-02` `plan_content_fetch`/`reconcile` integration.
+- Authored mocked unit, security, and integration tests across `tests/test_github_transport.py`, `tests/test_github_collector.py`, and `tests/test_github_reconciliation.py`, plus `careeros.collectors` smoke checks in `.github/workflows/ci.yml`.
+- **Status:** Authored locally; awaiting hosted `CareerOS Foundation CI` verification. Live private repo scope (`OQ-02`), GitHub App/PAT provisioning, `career-vault` persistence, and `CP-3` coverage measurement remain pending.
+
+---
+
 ## 3. Pending Work & Blockers
 
 | ID | Type | Summary | Impact |
@@ -52,4 +61,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: T-303 GitHub collector implementation with mocked API tests and explicit repository scope, followed by outstanding T-301 persistence integration and CP-3 verification. Do not begin Phase 4 until CP-3 is satisfied.**
+**Next: Run hosted `CareerOS Foundation CI` on the `MOD-01` commit; then resolve `OQ-02`, implement `T-301` live `career-vault` persistence integration, and verify `CP-3` ($\ge 90\%$ coverage). Do not begin Phase 4 until `CP-3` is satisfied.**

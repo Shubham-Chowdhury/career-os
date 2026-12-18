@@ -1,0 +1,198 @@
+"""Tests for GitHub HTTP transport, security, and rate-limit resilience (MOD-01)."""
+
+import json
+import urllib.request
+from collections.abc import Mapping
+from http.client import HTTPMessage
+from typing import Any
+
+import pytest
+
+from careeros.collectors.models import GitHubTokenCredential, TokenScheme
+from careeros.collectors.transport import (
+    HttpResponse,
+    RateLimitedGitHubClient,
+    _SameOriginRedirectHandler,
+    parse_next_link,
+    validate_trusted_github_url,
+)
+from careeros.errors import (
+    GitHubAuthError,
+    GitHubBudgetExhaustedError,
+    GitHubCollectorError,
+    GitHubPermissionError,
+    GitHubRateLimitError,
+    GitHubResponseError,
+    TransportSecurityError,
+)
+
+
+class FakeTransport:
+    """Deterministic in-memory transport for testing RateLimitedGitHubClient."""
+
+    def __init__(self, responses: list[HttpResponse | Exception]) -> None:
+        self._responses = list(responses)
+        self.calls: list[tuple[str, str, dict[str, str]]] = []
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_seconds: float,
+        max_response_bytes: int,
+    ) -> HttpResponse:
+        self.calls.append((method, url, dict(headers)))
+        if not self._responses:
+            raise AssertionError(f"Unexpected extra transport call: {method} {url}")
+        nxt = self._responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+
+def _json_resp(status: int, payload: Any, headers: dict[str, str] | None = None) -> HttpResponse:
+    return HttpResponse(
+        status_code=status,
+        headers=headers or {},
+        body=json.dumps(payload).encode("utf-8"),
+    )
+
+
+def test_token_redaction_in_repr_str_and_exceptions() -> None:
+    """Scenarios 36-37: Tokens never appear in repr, str, or transport exceptions."""
+    secret = "ghp_SyntheticSecretToken1234567890"
+    cred = GitHubTokenCredential(secret, scheme=TokenScheme.FINE_GRAINED_PAT)
+    assert secret not in repr(cred)
+    assert secret not in str(cred)
+    assert "redacted=True" in repr(cred)
+
+    transport = FakeTransport([_json_resp(401, {"message": "Bad credentials"})])
+    client = RateLimitedGitHubClient(transport=transport, credential=cred)
+    with pytest.raises(GitHubAuthError) as exc_info:
+        client.get_json("https://api.github.com/user/repos")
+    assert secret not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://api.github.com/user/repos",
+        "https://evil.example.com/user/repos",
+        "https://user:pass@api.github.com/user/repos",
+    ],
+)
+def test_untrusted_urls_and_cross_origin_pagination_rejected(bad_url: str) -> None:
+    """Scenarios 38-39: Non-HTTPS, embedded creds, and cross-origin URLs rejected."""
+    with pytest.raises(TransportSecurityError):
+        validate_trusted_github_url(bad_url)
+
+    with pytest.raises(TransportSecurityError):
+        parse_next_link(f'<{bad_url}>; rel="next"', allowed_host="api.github.com")
+
+
+def test_cross_origin_redirect_rejected_by_urllib_transport() -> None:
+    """Scenario 39: Cross-origin HTTP redirect raises TransportSecurityError."""
+    redir = _SameOriginRedirectHandler("api.github.com")
+    req = urllib.request.Request("https://api.github.com/user/repos")
+    with pytest.raises(TransportSecurityError):
+        redir.redirect_request(
+            req, None, 302, "Found", HTTPMessage(), "https://evil.example.com/steal-token"
+        )
+
+
+def test_http_401_and_403_permission_fail_without_retry() -> None:
+    """Scenarios 25-26: 401 and non-rate-limit 403 fail immediately without retries."""
+    cred = GitHubTokenCredential("ghp_test_token")
+    t401 = FakeTransport([_json_resp(401, {"message": "Unauthorized"})])
+    c401 = RateLimitedGitHubClient(transport=t401, credential=cred, max_retries=2)
+    with pytest.raises(GitHubAuthError):
+        c401.get_json("https://api.github.com/user/repos")
+    assert c401.requests_used == 1
+
+    t403 = FakeTransport([_json_resp(403, {"message": "Resource not accessible"})])
+    c403 = RateLimitedGitHubClient(transport=t403, credential=cred, max_retries=2)
+    with pytest.raises(GitHubPermissionError):
+        c403.get_json("https://api.github.com/user/repos")
+    assert c403.requests_used == 1
+
+
+def test_primary_secondary_rate_limits_and_429_retry_after() -> None:
+    """Scenarios 27-28: Respects Retry-After and x-ratelimit-reset with deterministic sleeper."""
+    cred = GitHubTokenCredential("ghp_test_token")
+    sleeps: list[float] = []
+
+    # Primary rate limit (403, remaining=0, reset=+3s) -> succeeds on retry
+    t1 = FakeTransport(
+        [
+            _json_resp(
+                403,
+                {"message": "API rate limit exceeded"},
+                headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1003"},
+            ),
+            _json_resp(200, []),
+        ]
+    )
+    c1 = RateLimitedGitHubClient(
+        transport=t1,
+        credential=cred,
+        epoch_clock=lambda: 1000.0,
+        sleeper=sleeps.append,
+        max_backoff_seconds=10.0,
+    )
+    data, _ = c1.get_json("https://api.github.com/user/repos")
+    assert data == []
+    assert sleeps == [3.0]
+
+    # Secondary / 429 Retry-After exceeding cap fails immediately without sleeping forever
+    t2 = FakeTransport([_json_resp(429, {"message": "slow down"}, headers={"retry-after": "120"})])
+    c2 = RateLimitedGitHubClient(
+        transport=t2,
+        credential=cred,
+        sleeper=lambda _: None,
+        max_backoff_seconds=10.0,
+    )
+    with pytest.raises(GitHubRateLimitError):
+        c2.get_json("https://api.github.com/user/repos")
+
+
+def test_5xx_retries_exhaustion_network_timeout_invalid_json_and_budget() -> None:
+    """Scenarios 29-32, 34: Transient 5xx, timeout, invalid JSON, and request budget."""
+    cred = GitHubTokenCredential("ghp_test_token")
+    sleeps: list[float] = []
+
+    # 502 then 200
+    t_ok = FakeTransport([_json_resp(502, {}), _json_resp(200, {"ok": True})])
+    c_ok = RateLimitedGitHubClient(transport=t_ok, credential=cred, sleeper=sleeps.append)
+    assert c_ok.get_json("https://api.github.com/user/repos")[0] == {"ok": True}
+    assert sleeps == [1.0]
+
+    # 503 exhaustion
+    t_fail = FakeTransport([_json_resp(503, {}), _json_resp(503, {})])
+    c_fail = RateLimitedGitHubClient(
+        transport=t_fail, credential=cred, max_retries=1, sleeper=lambda _: None
+    )
+    with pytest.raises(GitHubCollectorError):
+        c_fail.get_json("https://api.github.com/user/repos")
+
+    # Network timeout
+    t_timeout = FakeTransport([GitHubCollectorError("timeout"), GitHubCollectorError("timeout")])
+    c_timeout = RateLimitedGitHubClient(
+        transport=t_timeout, credential=cred, max_retries=1, sleeper=lambda _: None
+    )
+    with pytest.raises(GitHubCollectorError):
+        c_timeout.get_json("https://api.github.com/user/repos")
+
+    # Invalid JSON
+    t_bad_json = FakeTransport([HttpResponse(status_code=200, body=b"{not-json")])
+    c_bad = RateLimitedGitHubClient(transport=t_bad_json, credential=cred)
+    with pytest.raises(GitHubResponseError):
+        c_bad.get_json("https://api.github.com/user/repos")
+
+    # Request budget exhaustion
+    t_budget = FakeTransport([_json_resp(200, [])])
+    c_budget = RateLimitedGitHubClient(transport=t_budget, credential=cred, max_requests=1)
+    c_budget.get_json("https://api.github.com/user/repos")
+    with pytest.raises(GitHubBudgetExhaustedError):
+        c_budget.get_json("https://api.github.com/user/repos")
