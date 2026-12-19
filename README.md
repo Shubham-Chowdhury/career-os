@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71f2c7b83a209ba61e3a6997f5791cbeec3`) is **Complete**. Phase 3 has verified Knowledge Base (`MOD-03`, `5822248`) and Change Detection (`MOD-02`, `0a47884`), and `Prompt 005` (`MOD-01` GitHub Data Collection Engine) is **Authored Locally — Awaiting Hosted CI Verification**. Live `career-vault`, GitHub credentials, Gemini API, CV/Portfolio generation, and production scheduling are **not** connected yet.
+> **Current Status:** Phase 2 (`c1cae71f2c7b83a209ba61e3a6997f5791cbeec3`) is **Complete**. Phase 3 has cloud-verified Knowledge Base (`MOD-03`, `5822248`), Change Detection (`MOD-02`, `0a47884`), and `MOD-01` GitHub Data Collection Engine (`Prompt 005` + `005-A`, verified at `b80f57a` in CI #18: `112` passed, `89%` overall branch+statement coverage). Live `career-vault`, GitHub credentials, Gemini API, CV/Portfolio generation, and production scheduling are **not** connected yet.
 
 ---
 

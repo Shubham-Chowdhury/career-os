@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
-**Last Updated:** 2026-12-18
+**Last Updated:** 2026-12-19
 **Last Reviewed Prompt:** `PROMPT 005-A — EXTERNAL TECHNICAL AUDIT CORRECTIONS (F-001..F-010)`
-**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`MOD-01` Audit Hardening & Coverage Prep Authored — Awaiting Lock Refresh & Hosted CI**)
+**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`MOD-01` Audit Hardening & Branch Coverage Cloud-Verified at CI #18**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -55,7 +55,8 @@
   - `F-005`: Added `60s` secondary rate-limit fallback, non-finite/negative retry header rejection, and `max_total_wait_seconds` cap.
   - `F-006`: Added `CollectionContinuationState` for bounded budget resume (durable `career-vault` persistence pending Prompt 006).
   - `F-007`–`F-009`: Strict `owner_provider_id` precedence, authoritative `max_requests`, `bytes_transferred` accounting, symlink/truncation rejection.
-  - `F-010`: Added `pytest-cov>=7.0,<8.0` and `--cov=careeros --cov-branch` (awaiting `lock-dependencies.yml` refresh & hosted CI run).
+  - `F-010`: Added `pytest-cov>=7.0,<8.0` and `--cov=careeros --cov-branch --cov-report=term-missing` in CI; refreshed hash-verified `requirements-ci.lock` via `CareerOS Lock Dependencies (Bootstrap) #2` (`coverage==7.18.0`, `pytest-cov==7.1.0`).
+- **Hosted CI #18 (`b80f57a9e9db2324988b0f5a13ab48f31c920f25`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50373164793 (`28s`) — **112 passed in 1.11s**, Ruff lint/format passed, mypy strict passed, hash-verified lock parity passed, installed-package CLI smoke passed; measured `pytest-cov` branch+statement coverage: **`89%` overall** (`1842` stmts, `158` miss, `484` branches, `82` partial; `change_detection.py` `100%`, `collectors/models.py` `96%`, `collectors/transport.py` `80%`, `collectors/github.py` `78%`).
 
 ---
 
@@ -70,4 +71,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: Run hosted `CareerOS Foundation CI` on the `MOD-01` commit; then resolve `OQ-02`, implement `T-301` live `career-vault` persistence integration, and verify `CP-3` ($\ge 90\%$ coverage). Do not begin Phase 4 until `CP-3` is satisfied.**
+**Next: Review `Prompt 005-A` completion report; then resolve `OQ-02`, implement `T-301` live `career-vault` persistence integration, and close the remaining `collectors/` branch coverage gap to satisfy `CP-3` ($\ge 90\%$ coverage). Do not begin Phase 4 until `CP-3` is satisfied.**
