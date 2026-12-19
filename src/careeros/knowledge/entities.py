@@ -57,12 +57,16 @@ class RepositoryRecord(CareerEntityBase):
     id: Annotated[str, Field(pattern=r"^repo_[a-zA-Z0-9_-]{3,64}$")]
     github_node_id: NonEmptyStr
     name: NonEmptyStr
-    visibility: Annotated[StrictStr, Field(pattern=r"^(public|private)$")]
+    visibility: Annotated[StrictStr, Field(pattern=r"^(public|private|internal)$")]
     default_branch: NonEmptyStr
-    last_commit_sha: Annotated[StrictStr, Field(pattern=r"^[0-9a-fA-F]{7,64}$")]
+    last_commit_sha: Annotated[StrictStr, Field(pattern=r"^[0-9a-fA-F]{7,64}$")] | None = None
     url: StrictStr | None = None
     fork: StrictBool = False
     languages: dict[StrictStr, StrictInt] = Field(default_factory=dict)
+    availability_status: Annotated[
+        StrictStr,
+        Field(pattern=r"^(observed|unconfirmed|inaccessible|missing|archived)$"),
+    ] = "observed"
 
 
 class ProjectRecord(CareerEntityBase):
@@ -193,6 +197,13 @@ class EvidenceRecord(CareerEntityBase):
     verification_state: VerificationState = VerificationState.EXTRACTED
     contribution_scope: ContributionScope = ContributionScope.UNSPECIFIED
     excerpt: Annotated[StrictStr, Field(max_length=500)] | None = None
+    source_path: StrictStr | None = None
+    analysis_policy_digest: Sha256Digest | None = None
+    release_tag: StrictStr | None = None
+    manifest_facts: dict[StrictStr, StrictStr] = Field(default_factory=dict)
+    retrieval_required: StrictBool = False
+    is_current: StrictBool = True
+    superseded_by: StableId | None = None
 
 
 class VerifiedClaim(CareerEntityBase):

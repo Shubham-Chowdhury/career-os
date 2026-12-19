@@ -137,6 +137,8 @@ def project_public_knowledge(
         for repo in snapshot.repositories
         if repo.archived
         or repo.visibility != "public"
+        or repo.last_commit_sha is None
+        or repo.availability_status != "observed"
         or repo.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
         or repo.github_node_id in blocked_repository_node_ids
     }
@@ -149,6 +151,8 @@ def project_public_knowledge(
         evidence.id
         for evidence in snapshot.evidence
         if evidence.stable_source_id in blocked_sources
+        or not evidence.is_current
+        or evidence.verification_state in _DISALLOWED_CLAIM_STATES
     }
     blocked_projects = {
         project.id for project in snapshot.projects if blocked_repos.intersection(project.repo_ids)

@@ -146,3 +146,5 @@ All entities include `schema_version` (`semver`), `created_at` (ISO-8601 UTC), `
   - `state/vault_manifest.json` (`VaultStateManifest` with SHA-256 `file_digests` for all 5 data files)
 - **Preserved Read-Only Input Prefix:** `certificates/raw/` (excluded from `ALLOWED_VAULT_WRITE_PATHS`).
 - **Ephemeral SQLite Index (`src/careeros/vault/sqlite_index.py`):** Disposable `:memory:` `sqlite3` database with `PRAGMA foreign_keys = ON`, relational tables/indexes for repositories, projects, evidence, skills, certifications, educations, claims, and approvals, plus `FTS5` search with parameterized `LIKE` fallback.
+
+- **Evidence Lifecycle & Visibility (`Prompt 006-B`, `F-029`–`F-033`):** `RepositoryRecord` supports `public | private | internal`, optional `last_commit_sha` for empty repos, and `availability_status` (`observed | unconfirmed | inaccessible | missing | archived`) separate from `privacy_tier`. `EvidenceRecord` retains bounded sanitized `excerpt` (`<= 500` chars), `source_path`, `manifest_facts`, `release_tag`, `analysis_policy_digest`, `is_current`, and `superseded_by`.

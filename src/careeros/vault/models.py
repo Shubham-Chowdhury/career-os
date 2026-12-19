@@ -178,9 +178,7 @@ class VaultStateBundle(StrictBaseModel):
             k_val = KnowledgeSnapshot.model_validate(
                 knowledge.model_dump(mode="python", warnings="error")
             )
-            s_val = SyncState.model_validate(
-                sync_state.model_dump(mode="python", warnings="error")
-            )
+            s_val = SyncState.model_validate(sync_state.model_dump(mode="python", warnings="error"))
             c_val = (
                 CollectionContinuationState.model_validate(
                     continuation.model_dump(mode="python", warnings="error")

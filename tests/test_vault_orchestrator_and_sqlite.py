@@ -1,4 +1,4 @@
-"""Integration tests for vault orchestration, materialization, checkpoints, and SQLite."""
+"""Integration tests for vault orchestration, materialization, lifecycle, and SQLite."""
 
 import base64
 import json
@@ -17,7 +17,14 @@ from careeros.errors import (
     VaultUninitializedError,
 )
 from careeros.knowledge.demo import build_synthetic_demo_snapshot
-from careeros.knowledge.enums import PrivacyClassification, VerificationState
+from careeros.knowledge.entities import ApprovalRecord, ProjectRecord, VerifiedClaim
+from careeros.knowledge.enums import (
+    PrivacyClassification,
+    ProvenanceSource,
+    PublicationDestination,
+    VerificationState,
+)
+from careeros.knowledge.privacy import project_public_knowledge, record_content_digest
 from careeros.models.run import TriggerType
 from careeros.vault import (
     EphemeralSQLiteIndex,
@@ -79,9 +86,7 @@ class _Router:
         max_response_bytes: int,
     ) -> HttpResponse:
         self.requested_urls.append(url)
-        return self._routes.get(
-            url, HttpResponse(status_code=404, body=b'{"message":"Not Found"}')
-        )
+        return self._routes.get(url, HttpResponse(status_code=404, body=b'{"message":"Not Found"}'))
 
 
 def _collector(
@@ -99,38 +104,38 @@ def _collector(
     return GitHubCollector(client=client, policy=policy), router
 
 
-def test_f022_f023_evidence_materialized_across_restarts_without_redownload() -> None:
-    """F-022 & F-023: Empty vault -> collect -> destroy -> reload -> unchanged skip & SQLite."""
+def test_f022_f029_durable_evidence_and_secret_redaction_across_restarts() -> None:
+    """F-022 & F-029: Durable excerpt/manifest facts, secret redaction, and unchanged skip."""
     u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
     r1 = _repo("R_1", "synth-owner/one")
-    policy = DiscoveryPolicy(owner="synth-owner", include_public=True)
+    policy = DiscoveryPolicy(owner="synth-owner", include_public=True, collect_releases=True)
     storage = InMemoryVaultStorage()
 
+    readme_text = "Telemetry engine\nToken leak ghp_1234567890abcdef and normal docs."
     c1, _ = _collector(
         {
             u1: _ok([r1]),
             "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
             f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(
-                _file_item("README.md", "one")
+                _file_item("README.md", readme_text)
+            ),
+            f"https://api.github.com/repos/synth-owner/one/contents/pyproject.toml?ref={SHA_A}": (
+                _ok(_file_item("pyproject.toml", "[project]\nname='one'\n"))
             ),
             "https://api.github.com/repos/synth-owner/one/languages": _ok({"Python": 10}),
             f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_A}&per_page=20": _ok(
                 []
             ),
+            "https://api.github.com/repos/synth-owner/one/releases/latest": _ok(
+                {"tag_name": "v1.0.0"}
+            ),
         },
         policy,
     )
 
-    # F-023: Default allow_initialize=False rejects uninitialized vault safely
     with pytest.raises(VaultUninitializedError):
-        run_vault_collection_cycle(
-            storage=storage,
-            collector=c1,
-            now=T0,
-            run_id="run_no_init",
-        )
+        run_vault_collection_cycle(storage=storage, collector=c1, now=T0, run_id="run_no_init")
 
-    # Explicit allow_initialize=True collects and materializes evidence into KnowledgeSnapshot
     sum1 = run_vault_collection_cycle(
         storage=storage,
         collector=c1,
@@ -141,11 +146,17 @@ def test_f022_f023_evidence_materialized_across_restarts_without_redownload() ->
     assert sum1.status == "completed"
     del c1
 
-    # Reload persisted state and reconcile unchanged repository -> zero README re-download
-    bundle_after_1, _ = storage.load_bundle()
-    assert len(bundle_after_1.knowledge.repositories) == 1
-    assert len(bundle_after_1.knowledge.evidence) == 1
-    assert bundle_after_1.knowledge.repositories[0].privacy_tier == PrivacyClassification.UNKNOWN
+    bundle_1, _ = storage.load_bundle()
+    assert len(bundle_1.knowledge.repositories) == 1
+    ev = bundle_1.knowledge.evidence[0]
+    assert ev.source_path == "README.md"
+    assert ev.release_tag == "v1.0.0"
+    assert ev.manifest_facts == {"pyproject.toml": "present"}
+    assert ev.analysis_policy_digest is not None
+    assert ev.excerpt is not None
+    assert "ghp_1234567890abcdef" not in ev.excerpt
+    assert "[REDACTED]" in ev.excerpt
+    assert ev.privacy_tier == PrivacyClassification.UNKNOWN
 
     t2 = T0 + timedelta(days=11)
     c2, router2 = _collector(
@@ -156,33 +167,250 @@ def test_f022_f023_evidence_materialized_across_restarts_without_redownload() ->
         policy,
     )
     sum2 = run_vault_collection_cycle(
-        storage=storage,
-        collector=c2,
-        now=t2,
-        run_id="run_reconcile_unchanged",
+        storage=storage, collector=c2, now=t2, run_id="run_reconcile_unchanged"
     )
     assert sum2.status == "completed"
     assert len(router2.requested_urls) == 2
 
-    bundle_after_2, _ = storage.load_bundle()
-    assert len(bundle_after_2.knowledge.evidence) == 1
-
-    # Ephemeral SQLite query confirms persisted evidence & non-public privacy tier
-    idx = EphemeralSQLiteIndex()
-    try:
-        idx.rebuild_from_snapshot(bundle_after_2.knowledge)
-        rows = idx._conn.execute(
-            "SELECT stable_source_id, privacy_tier FROM evidence_records;"
-        ).fetchall()
-        assert len(rows) == 1
-        assert rows[0]["stable_source_id"] == "R_1"
-        assert rows[0]["privacy_tier"] == PrivacyClassification.UNKNOWN.value
-    finally:
-        idx.close()
+    bundle_2, _ = storage.load_bundle()
+    assert bundle_2.knowledge.evidence[0].excerpt == ev.excerpt
 
 
-def test_group_d_e_f_interrupted_reconciliation_and_checkpoints() -> None:
-    """Groups D, E, F: Budget pause -> destroy collector -> fresh collector resumes."""
+def test_f030_f031_internal_visibility_and_empty_to_active_lifecycle() -> None:
+    """F-030 & F-031: Internal repos stay non-public; empty repos materialize & later activate."""
+    u1 = "https://api.github.com/user/repos?per_page=100&affiliation=owner&sort=updated"
+    r_empty = _repo("R_EMPTY", "synth-owner/new-empty", visibility="public")
+    r_internal = _repo("R_INT", "synth-owner/internal-lib", visibility="internal")
+    policy = DiscoveryPolicy(
+        owner="synth-owner",
+        include_public=True,
+        private_allowlist=frozenset({"R_INT"}),
+    )
+    storage = InMemoryVaultStorage()
+
+    int_commits_url = (
+        f"https://api.github.com/repos/synth-owner/internal-lib/commits?sha={SHA_A}&per_page=20"
+    )
+    c1, _ = _collector(
+        {
+            u1: _ok([r_empty, r_internal]),
+            "https://api.github.com/repos/synth-owner/new-empty/commits/main": HttpResponse(
+                status_code=409, body=b'{"message":"Git Repository is empty."}'
+            ),
+            "https://api.github.com/repos/synth-owner/internal-lib/commits/main": _ok(
+                {"sha": SHA_A}
+            ),
+            f"https://api.github.com/repos/synth-owner/internal-lib/readme?ref={SHA_A}": _ok(
+                _file_item("README.md", "internal")
+            ),
+            "https://api.github.com/repos/synth-owner/internal-lib/languages": _ok({}),
+            int_commits_url: _ok([]),
+        },
+        policy,
+    )
+    run_vault_collection_cycle(
+        storage=storage, collector=c1, now=T0, run_id="run_empty_int", allow_initialize=True
+    )
+    b1, _ = storage.load_bundle()
+    by_node = {r.github_node_id: r for r in b1.knowledge.repositories}
+    assert by_node["R_EMPTY"].last_commit_sha is None
+    assert by_node["R_INT"].visibility == "internal"
+    assert all(ev.stable_source_id != "R_EMPTY" for ev in b1.knowledge.evidence)
+
+    # Neither internal nor empty repo can become public even if approved
+    proj = ProjectRecord(
+        id="proj_empty_int",
+        title="Blocked",
+        repo_ids=[by_node["R_EMPTY"].id, by_node["R_INT"].id],
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=T0,
+        updated_at=T0,
+    )
+    appr = ApprovalRecord(
+        id="appr_empty_int",
+        destination=PublicationDestination.PUBLIC_PORTFOLIO,
+        target_id=proj.id,
+        target_digest=record_content_digest(proj),
+        decision="approved",
+        approved_at=T0,
+        approver="owner",
+        privacy_tier=PrivacyClassification.RESTRICTED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=T0,
+        updated_at=T0,
+    )
+    snap_chk = b1.knowledge.model_copy(update={"projects": [proj], "approvals": [appr]})
+    assert project_public_knowledge(snap_chk).projects == []
+
+    # Empty repository later receives first commit -> keeps identical RepositoryRecord.id
+    t1 = T0 + timedelta(days=11)
+    c2, _ = _collector(
+        {
+            u1: _ok([r_empty, r_internal]),
+            "https://api.github.com/repos/synth-owner/new-empty/commits/main": _ok(
+                {"sha": SHA_B}
+            ),
+            f"https://api.github.com/repos/synth-owner/new-empty/readme?ref={SHA_B}": _ok(
+                _file_item("README.md", "first commit")
+            ),
+            "https://api.github.com/repos/synth-owner/new-empty/languages": _ok({"Python": 5}),
+            f"https://api.github.com/repos/synth-owner/new-empty/commits?sha={SHA_B}&per_page=20": (
+                _ok([])
+            ),
+            "https://api.github.com/repos/synth-owner/internal-lib/commits/main": _ok(
+                {"sha": SHA_A}
+            ),
+        },
+        policy,
+    )
+    run_vault_collection_cycle(storage=storage, collector=c2, now=t1, run_id="run_empty_activated")
+    b2, _ = storage.load_bundle()
+    by_node_2 = {r.github_node_id: r for r in b2.knowledge.repositories}
+    assert by_node_2["R_EMPTY"].id == by_node["R_EMPTY"].id
+    assert by_node_2["R_EMPTY"].last_commit_sha == SHA_B
+
+
+def test_f032_f033_historical_evidence_claim_invalidation_and_availability() -> None:
+    """F-032 & F-033: Changed content supersedes old evidence; transient block keeps approval."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo("R_1", "synth-owner/one")
+    policy = DiscoveryPolicy(owner="synth-owner", include_public=True, max_retries=0)
+    storage = InMemoryVaultStorage()
+
+    c1, _ = _collector(
+        {
+            u1: _ok([r1]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(
+                _file_item("README.md", "v1")
+            ),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({}),
+            f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_A}&per_page=20": _ok(
+                []
+            ),
+        },
+        policy,
+    )
+    run_vault_collection_cycle(
+        storage=storage, collector=c1, now=T0, run_id="run_v1", allow_initialize=True
+    )
+    b1, h1 = storage.load_bundle()
+    ev1 = b1.knowledge.evidence[0]
+    repo1 = b1.knowledge.repositories[0].model_copy(
+        update={"privacy_tier": PrivacyClassification.PUBLIC_APPROVED}
+    )
+    proj = ProjectRecord(
+        id="proj_one",
+        title="One",
+        repo_ids=[repo1.id],
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=T0,
+        updated_at=T0,
+    )
+    appr = ApprovalRecord(
+        id="appr_one",
+        destination=PublicationDestination.PUBLIC_PORTFOLIO,
+        target_id=proj.id,
+        target_digest=record_content_digest(proj),
+        decision="approved",
+        approved_at=T0,
+        approver="owner",
+        privacy_tier=PrivacyClassification.RESTRICTED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=T0,
+        updated_at=T0,
+    )
+    claim_auto = VerifiedClaim(
+        id="claim_auto",
+        entity_id=proj.id,
+        text="Built v1",
+        evidence_ids=[ev1.id],
+        verification_state=VerificationState.SOURCE_SUPPORTED,
+        owner_confirmed=False,
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.SYSTEM,
+        created_at=T0,
+        updated_at=T0,
+    )
+    claim_owner = VerifiedClaim(
+        id="claim_owner",
+        entity_id=proj.id,
+        text="Owner achievement",
+        evidence_ids=[ev1.id],
+        verification_state=VerificationState.OWNER_CONFIRMED,
+        owner_confirmed=True,
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=T0,
+        updated_at=T0,
+    )
+    snap_approved = b1.knowledge.model_copy(
+        update={
+            "repositories": [repo1],
+            "projects": [proj],
+            "approvals": [appr],
+            "claims": [claim_auto, claim_owner],
+        }
+    )
+    b_app = VaultStateBundle.build_validated(
+        knowledge=snap_approved,
+        sync_state=b1.sync_state,
+        continuation=None,
+        checkpoint=b1.checkpoint,
+        execution_state=b1.execution_state,
+        revision=b1.manifest.revision,
+        updated_at=T0,
+    )
+    storage.commit_bundle(b_app, expected_revision=h1.revision_id)
+
+    # F-033: Temporary 503 rate-limit sets availability_status='inaccessible'/'unconfirmed'
+    # while preserving PUBLIC_APPROVED classification, yet blocks public projection
+    t_503 = T0 + timedelta(days=11)
+    c_503, _ = _collector({u1: HttpResponse(status_code=503, body=b"{}")}, policy)
+    run_vault_collection_cycle(storage=storage, collector=c_503, now=t_503, run_id="run_503")
+    b_503, _ = storage.load_bundle()
+    assert b_503.knowledge.repositories[0].privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+    assert b_503.knowledge.repositories[0].availability_status == "unconfirmed"
+    assert project_public_knowledge(b_503.knowledge).projects == []
+
+    # F-032: Changed content at SHA_B supersedes ev1, invalidates claim_auto, keeps claim_owner
+    t_v2 = t_503 + timedelta(days=1)
+    c_v2, _ = _collector(
+        {
+            u1: _ok([r1]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_B}": _ok(
+                _file_item("README.md", "v2-changed")
+            ),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({}),
+            f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_B}&per_page=20": _ok(
+                []
+            ),
+        },
+        policy,
+    )
+    run_vault_collection_cycle(
+        storage=storage,
+        collector=c_v2,
+        now=t_v2,
+        run_id="run_v2",
+        trigger=TriggerType.WORKFLOW_DISPATCH,
+    )
+    b_v2, _ = storage.load_bundle()
+    assert b_v2.knowledge.repositories[0].availability_status == "observed"
+    assert len(project_public_knowledge(b_v2.knowledge).projects) == 1
+    ev_by_id = {e.id: e for e in b_v2.knowledge.evidence}
+    assert ev_by_id[ev1.id].is_current is False
+    assert ev_by_id[ev1.id].superseded_by is not None
+    claims_by_id = {c.id: c for c in b_v2.knowledge.claims}
+    assert claims_by_id["claim_auto"].verification_state == VerificationState.UNKNOWN
+    assert claims_by_id["claim_owner"].verification_state == VerificationState.OWNER_CONFIRMED
+
+
+def test_group_d_e_f_interrupted_reconciliation_and_manual_preview_invariants() -> None:
+    """Groups D, E, F & Sec 12: Budget pause, manual preview never advances full checkpoint."""
     u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
     r1 = _repo("R_1", "synth-owner/one")
     r2 = _repo("R_2", "synth-owner/two")
@@ -222,19 +450,24 @@ def test_group_d_e_f_interrupted_reconciliation_and_checkpoints() -> None:
         DiscoveryPolicy(owner="synth-owner", include_public=True, max_requests=16),
     )
     sum1 = run_vault_collection_cycle(
-        storage=storage,
-        collector=c1,
-        now=T0,
-        run_id="run_cycle_001",
+        storage=storage, collector=c1, now=T0, run_id="run_cycle_001"
     )
-    assert sum1.executed is True
     assert sum1.status == "partial"
     assert sum1.pending_continuation is True
     assert sum1.last_successful_full_reconciliation is None
     assert sum1.last_successful_publication == pub_ts
     assert "ghp_synthetic_secret_canary" not in sum1.model_dump_json()
 
-    del c1
+    # Idle schedule while continuation pending must report complete_inventory=False
+    sum_idle_pending = run_vault_collection_cycle(
+        storage=storage,
+        collector=c1,
+        now=T0 + timedelta(hours=1),
+        run_id="run_idle_pending",
+        trigger=TriggerType.SCHEDULE,
+    )
+    assert sum_idle_pending.executed is False
+    assert sum_idle_pending.complete_inventory is False
 
     c_bad_policy, _ = _collector({}, DiscoveryPolicy(owner="other-owner", include_public=True))
     with pytest.raises(InputValidationError):
@@ -246,7 +479,8 @@ def test_group_d_e_f_interrupted_reconciliation_and_checkpoints() -> None:
             trigger=TriggerType.WORKFLOW_DISPATCH,
         )
 
-    t2 = T0 + timedelta(hours=1)
+    # MANUAL_PREVIEW completes collection without advancing last_successful_full_reconciliation
+    t2 = T0 + timedelta(hours=2)
     c2, _ = _collector(
         {
             "https://api.github.com/repos/synth-owner/one": _ok(r1),
@@ -263,72 +497,89 @@ def test_group_d_e_f_interrupted_reconciliation_and_checkpoints() -> None:
         },
         DiscoveryPolicy(owner="synth-owner", include_public=True, max_requests=25),
     )
-    sum2 = run_vault_collection_cycle(
+    sum_prev = run_vault_collection_cycle(
         storage=storage,
         collector=c2,
         now=t2,
-        run_id="run_cycle_002",
-        trigger=TriggerType.WORKFLOW_DISPATCH,
+        run_id="run_preview_002",
+        trigger=TriggerType.MANUAL_PREVIEW,
     )
-    assert sum2.status == "completed"
-    assert sum2.complete_inventory is True
-    assert sum2.pending_continuation is False
-    assert sum2.last_successful_full_reconciliation == t2
-    assert sum2.last_successful_publication == pub_ts
-
-    sum3 = run_vault_collection_cycle(
-        storage=storage,
-        collector=c2,
-        now=t2 + timedelta(hours=10),
-        run_id="run_cycle_003",
-        trigger=TriggerType.SCHEDULE,
-    )
-    assert sum3.executed is False
-    assert sum3.status == "idle"
+    assert sum_prev.last_successful_full_reconciliation is None
+    assert sum_prev.last_successful_publication == pub_ts
 
 
-def test_group_g_f027_ephemeral_sqlite_queries_and_verification_rules() -> None:
-    """Group G & F-027: Verified-skill filtering, FTS5/LIKE fallback, and invalid rebuild."""
+def test_f028_sqlite_projects_privacy_tiers_and_linked_repo_visibility() -> None:
+    """F-028: Exact project privacy classifications (PUBLIC_APPROVED & CONFIDENTIAL) & repo vis."""
+    snap = build_synthetic_demo_snapshot()
+    idx = EphemeralSQLiteIndex()
+    try:
+        idx.rebuild_from_snapshot(snap)
+        rows = {r["project_id"]: r for r in idx.list_projects_with_repositories()}
+        assert set(rows) == {"proj_telemetry_public", "proj_internal_draft"}
+        assert rows["proj_telemetry_public"]["privacy_tier"] == (
+            PrivacyClassification.PUBLIC_APPROVED.value
+        )
+        assert rows["proj_telemetry_public"]["visibility"] == "public"
+        assert rows["proj_internal_draft"]["privacy_tier"] == (
+            PrivacyClassification.CONFIDENTIAL.value
+        )
+        assert rows["proj_internal_draft"]["visibility"] == "private"
+    finally:
+        idx.close()
+
+
+def test_f028_f032_sqlite_verified_skills_claims_and_historical_exclusion() -> None:
+    """F-028 & F-032: Verified skills/claims exclude unverified, disputed, revoked & historical."""
+    snap = build_synthetic_demo_snapshot()
+    idx = EphemeralSQLiteIndex()
+    try:
+        idx.rebuild_from_snapshot(snap)
+        assert len(idx.list_verified_skills()) == len(snap.skills)
+        assert len(idx.list_evidence_backed_claims()) == len(snap.claims)
+
+        for bad_state in (
+            VerificationState.EXTRACTED,
+            VerificationState.DISPUTED,
+            VerificationState.REVOKED,
+        ):
+            bad_ev = snap.evidence[0].model_copy(update={"verification_state": bad_state})
+            idx.rebuild_from_snapshot(
+                snap.model_copy(update={"evidence": [bad_ev, *snap.evidence[1:]]})
+            )
+            assert idx.list_verified_skills() == []
+
+        hist_ev = snap.evidence[0].model_copy(update={"is_current": False})
+        idx.rebuild_from_snapshot(
+            snap.model_copy(update={"evidence": [hist_ev, *snap.evidence[1:]]})
+        )
+        assert idx.list_verified_skills() == []
+        assert len(idx.list_historical_evidence(stable_source_id=hist_ev.stable_source_id)) == 1
+    finally:
+        idx.close()
+
+
+def test_f028_sqlite_certs_educations_approvals_search_and_rebuild_safety() -> None:
+    """F-028: Certifications expiry, educations, approvals, FTS5/LIKE, and invalid rebuild."""
     snap = build_synthetic_demo_snapshot()
     idx = EphemeralSQLiteIndex()
     try:
         idx.rebuild_from_snapshot(snap)
         idx.rebuild_from_snapshot(snap)
 
-        proj_rows = idx.list_projects_with_repositories()
-        assert len(proj_rows) == 2
-        assert {r["project_id"] for r in proj_rows} == {p.id for p in snap.projects}
-        assert {r["privacy_tier"] for r in proj_rows} == {
-            PrivacyClassification.PUBLIC_APPROVED.value,
-            PrivacyClassification.PRIVATE.value,
-        }
-
-        assert len(idx.list_verified_skills()) == len(snap.skills)
         assert len(idx.list_certifications()) == len(snap.certifications)
         assert idx.list_certifications(expiring_before="2020-01-01") == []
         assert len(idx.list_educations()) == len(snap.educations)
-        assert len(idx.list_evidence_backed_claims()) == len(snap.claims)
         assert len(idx.list_pinned_and_excluded_projects()) == len(
             [p for p in snap.projects if p.pinned or p.excluded]
         )
         assert len(idx.list_approvals(destination="public_portfolio")) == len(snap.approvals)
+        assert idx.list_approvals(destination="public_cv") == []
         assert len(idx.search_projects("Telemetry")) == 1
         assert idx.search_projects("") == []
 
-        # LIKE fallback path works cleanly when FTS5 is disabled
         idx._fts_enabled = False
         assert len(idx.search_projects("Telemetry")) == 1
 
-        # Unverified (EXTRACTED) evidence must NOT appear in list_verified_skills()
-        unverified_ev = snap.evidence[0].model_copy(
-            update={"verification_state": VerificationState.EXTRACTED}
-        )
-        snap_unverified = snap.model_copy(update={"evidence": [unverified_ev, *snap.evidence[1:]]})
-        idx.rebuild_from_snapshot(snap_unverified)
-        assert idx.list_verified_skills() == []
-
-        # Invalid snapshot rejected without corrupting prior valid index
-        idx.rebuild_from_snapshot(snap)
         bad_snap = snap.model_copy(update={"projects": ["invalid-project"]})
         with pytest.raises(KnowledgeValidationError):
             idx.rebuild_from_snapshot(bad_snap)

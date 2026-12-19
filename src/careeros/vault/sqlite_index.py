@@ -39,7 +39,8 @@ class EphemeralSQLiteIndex:
                     name TEXT NOT NULL,
                     visibility TEXT NOT NULL,
                     privacy_tier TEXT NOT NULL,
-                    archived INTEGER NOT NULL
+                    archived INTEGER NOT NULL,
+                    availability_status TEXT NOT NULL DEFAULT 'observed'
                 );
                 CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY,
@@ -62,7 +63,8 @@ class EphemeralSQLiteIndex:
                     stable_source_id TEXT NOT NULL,
                     verification_state TEXT NOT NULL,
                     contribution_scope TEXT NOT NULL,
-                    privacy_tier TEXT NOT NULL
+                    privacy_tier TEXT NOT NULL,
+                    is_current INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE TABLE IF NOT EXISTS skills (
                     id TEXT PRIMARY KEY,
@@ -161,8 +163,8 @@ class EphemeralSQLiteIndex:
 
             self._conn.executemany(
                 "INSERT INTO repositories "
-                "(id, github_node_id, name, visibility, privacy_tier, archived) "
-                "VALUES (?, ?, ?, ?, ?, ?);",
+                "(id, github_node_id, name, visibility, privacy_tier, "
+                "archived, availability_status) VALUES (?, ?, ?, ?, ?, ?, ?);",
                 [
                     (
                         r.id,
@@ -171,6 +173,7 @@ class EphemeralSQLiteIndex:
                         r.visibility,
                         r.privacy_tier.value,
                         int(r.archived),
+                        r.availability_status,
                     )
                     for r in sorted(validated.repositories, key=lambda x: x.id)
                 ],
@@ -209,7 +212,7 @@ class EphemeralSQLiteIndex:
             self._conn.executemany(
                 "INSERT INTO evidence_records "
                 "(id, source_type, stable_source_id, verification_state, "
-                "contribution_scope, privacy_tier) VALUES (?, ?, ?, ?, ?, ?);",
+                "contribution_scope, privacy_tier, is_current) VALUES (?, ?, ?, ?, ?, ?, ?);",
                 [
                     (
                         ev.id,
@@ -218,6 +221,7 @@ class EphemeralSQLiteIndex:
                         ev.verification_state.value,
                         ev.contribution_scope.value,
                         ev.privacy_tier.value,
+                        int(ev.is_current),
                     )
                     for ev in sorted(validated.evidence, key=lambda x: x.id)
                 ],
@@ -313,11 +317,12 @@ class EphemeralSQLiteIndex:
             )
 
     def list_projects_with_repositories(self) -> list[dict[str, Any]]:
-        """Return projects joined with their linked repository IDs and privacy tiers."""
+        """Internal-only: return projects joined with linked repository metadata."""
         rows = self._conn.execute(
             """
             SELECT p.id AS project_id, p.title, p.status, p.privacy_tier,
-                   r.id AS repository_id, r.github_node_id, r.visibility
+                   r.id AS repository_id, r.github_node_id, r.visibility,
+                   r.availability_status
             FROM projects p
             LEFT JOIN project_repositories pr ON pr.project_id = p.id
             LEFT JOIN repositories r ON r.id = pr.repository_id
@@ -327,7 +332,7 @@ class EphemeralSQLiteIndex:
         return [dict(row) for row in rows]
 
     def list_verified_skills(self) -> list[dict[str, Any]]:
-        """Return skills backed by at least one verified/confirmed/supported evidence record."""
+        """Internal-only: return skills backed by current verified/confirmed/supported evidence."""
         rows = self._conn.execute(
             """
             SELECT s.id, s.name, s.category, s.proficiency, s.privacy_tier,
@@ -335,9 +340,10 @@ class EphemeralSQLiteIndex:
             FROM skills s
             INNER JOIN skill_evidence se ON se.skill_id = s.id
             INNER JOIN evidence_records er ON er.id = se.evidence_id
-            WHERE er.verification_state IN (
-                'owner_confirmed', 'source_supported', 'issuer_verified'
-            )
+            WHERE er.is_current = 1
+              AND er.verification_state IN (
+                  'owner_confirmed', 'source_supported', 'issuer_verified'
+              )
             GROUP BY s.id
             ORDER BY s.id;
             """
@@ -375,7 +381,7 @@ class EphemeralSQLiteIndex:
         return [dict(row) for row in rows]
 
     def list_evidence_backed_claims(self) -> list[dict[str, Any]]:
-        """Return claims backed by verified/supported evidence or explicit owner confirmation."""
+        """Internal-only: return claims backed by current verified evidence or owner_confirmed."""
         rows = self._conn.execute(
             """
             SELECT c.id, c.entity_id, c.text, c.verification_state, c.owner_confirmed,
@@ -384,6 +390,7 @@ class EphemeralSQLiteIndex:
             LEFT JOIN claim_evidence ce ON ce.claim_id = c.id
             LEFT JOIN evidence_records er
                 ON er.id = ce.evidence_id
+                AND er.is_current = 1
                 AND er.verification_state IN (
                     'owner_confirmed', 'source_supported', 'issuer_verified'
                 )
@@ -391,6 +398,20 @@ class EphemeralSQLiteIndex:
             HAVING COUNT(er.id) > 0 OR c.owner_confirmed = 1
             ORDER BY c.id;
             """
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_historical_evidence(self, *, stable_source_id: str) -> list[dict[str, Any]]:
+        """Internal-only: return superseded/historical evidence records for a source."""
+        rows = self._conn.execute(
+            """
+            SELECT id, source_type, stable_source_id, verification_state,
+                   contribution_scope, privacy_tier, is_current
+            FROM evidence_records
+            WHERE stable_source_id = ? AND is_current = 0
+            ORDER BY id;
+            """,
+            (stable_source_id,),
         ).fetchall()
         return [dict(row) for row in rows]
 

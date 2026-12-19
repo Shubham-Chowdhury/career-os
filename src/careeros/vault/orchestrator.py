@@ -76,13 +76,16 @@ def run_vault_collection_cycle(
         run_id=run_id,
     )
     if not eval_result.reconciliation_due and trigger == TriggerType.SCHEDULE:
+        is_idle_complete = (
+            bundle.continuation is None and not bundle.execution_state.inaccessible_node_ids
+        )
         return CollectionCycleSummary(
             run_id=run_id,
             executed=False,
             reason=eval_result.reason,
             status="idle",
-            complete_inventory=True,
-            discovery_complete=True,
+            complete_inventory=is_idle_complete,
+            discovery_complete=bundle.continuation is None,
             pending_continuation=bundle.continuation is not None,
             observed_count=len(bundle.sync_state.entries),
             inaccessible_node_ids=(),
@@ -107,7 +110,11 @@ def run_vault_collection_cycle(
     next_sync_state = (
         result.reconciliation.state if result.reconciliation is not None else bundle.sync_state
     )
-    is_full_authoritative = result.complete_inventory and result.reconciliation is not None
+    is_full_authoritative = (
+        result.complete_inventory
+        and result.reconciliation is not None
+        and trigger != TriggerType.MANUAL_PREVIEW
+    )
     next_last_full = (
         now_utc if is_full_authoritative else bundle.checkpoint.last_successful_full_reconciliation
     )

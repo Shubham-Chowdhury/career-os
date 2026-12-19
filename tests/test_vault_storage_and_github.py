@@ -337,3 +337,93 @@ def test_github_vault_init_atomic_commit_conflict_and_no_blind_write_retry() -> 
     v_403 = GitHubVaultStorage(client=c_403, owner="Shubham-Chowdhury", repo="career-vault")
     with pytest.raises(GitHubPermissionError):
         v_403.load_bundle()
+
+
+def test_f034_github_vault_error_and_bundle_size_boundaries() -> None:
+    """F-034: Malformed tree/commit responses, ambiguous non-landed ref, and max_bundle_bytes."""
+    from careeros.errors import GitHubResponseError
+
+    empty = VaultStateBundle.empty(now=NOW)
+    sha_0 = "0" * 40
+    tree_0 = "a" * 40
+    base = "https://api.github.com/repos/Shubham-Chowdhury/career-vault"
+
+    # Oversized bundle rejected before POST /git/trees
+    c_tiny = RateLimitedGitHubClient(
+        transport=_GitHubVaultMockTransport(
+            lambda m, u, b: (
+                _ok({"object": {"sha": sha_0}})
+                if u.endswith("/git/ref/heads/main")
+                else _ok({"tree": {"sha": tree_0}})
+                if f"/git/commits/{sha_0}" in u
+                else _ok({"tree": [{"path": p} for p in empty.all_files()]})
+                if f"/git/trees/{tree_0}" in u
+                else _ok(_b64_content(empty.all_files()[u.split("/contents/")[1].split("?")[0]]))
+            )
+        ),
+        credential=GitHubTokenCredential("ghs_vault_test", scheme=TokenScheme.GITHUB_APP),
+        max_retries=0,
+    )
+    v_tiny = GitHubVaultStorage(
+        client=c_tiny,
+        owner="Shubham-Chowdhury",
+        repo="career-vault",
+        max_bundle_bytes=4096,
+    )
+    big_bundle = VaultStateBundle.build_validated(
+        knowledge=build_synthetic_demo_snapshot(),
+        sync_state=empty.sync_state,
+        continuation=None,
+        checkpoint=empty.checkpoint,
+        execution_state=empty.execution_state,
+        revision=0,
+        updated_at=NOW,
+    )
+    with pytest.raises(StorageError, match="max_bundle_bytes"):
+        v_tiny.commit_bundle(big_bundle, expected_revision=sha_0)
+
+    # Malformed git ref payload rejected
+    c_bad_ref = RateLimitedGitHubClient(
+        transport=_GitHubVaultMockTransport(lambda m, u, b: _ok({"object": {}})),
+        credential=GitHubTokenCredential("ghs_vault_test", scheme=TokenScheme.GITHUB_APP),
+        max_retries=0,
+    )
+    with pytest.raises(GitHubResponseError):
+        GitHubVaultStorage(client=c_bad_ref, owner="Shubham-Chowdhury", repo="v").load_bundle()
+
+    # Ambiguous PATCH failure where authoritative ref did NOT land -> StaleRevisionError
+    def _ambiguous_not_landed(method: str, url: str, body: Any) -> HttpResponse:
+        if method == "GET" and url == f"{base}/git/ref/heads/main":
+            return _ok({"object": {"sha": sha_0}})
+        if method == "GET" and url == f"{base}/git/commits/{sha_0}":
+            return _ok({"tree": {"sha": tree_0}})
+        if method == "GET" and url == f"{base}/git/trees/{tree_0}?recursive=1":
+            return _ok({"tree": [{"path": p} for p in empty.all_files()]})
+        if method == "GET" and "/contents/" in url:
+            rel = url.split("/contents/")[1].split("?")[0]
+            return _ok(_b64_content(empty.all_files()[rel]))
+        if method == "POST" and url == f"{base}/git/trees":
+            return _ok({"sha": "b" * 40})
+        if method == "POST" and url == f"{base}/git/commits":
+            return _ok({"sha": "1" * 40})
+        if method == "PATCH":
+            raise GitHubCollectorError("network timeout before ref update")
+        return HttpResponse(status_code=404, body=b"{}")
+
+    c_amb = RateLimitedGitHubClient(
+        transport=_GitHubVaultMockTransport(_ambiguous_not_landed),
+        credential=GitHubTokenCredential("ghs_vault_test", scheme=TokenScheme.GITHUB_APP),
+        max_retries=0,
+    )
+    v_amb = GitHubVaultStorage(client=c_amb, owner="Shubham-Chowdhury", repo="career-vault")
+    updated = VaultStateBundle.build_validated(
+        knowledge=build_synthetic_demo_snapshot(),
+        sync_state=empty.sync_state,
+        continuation=None,
+        checkpoint=empty.checkpoint,
+        execution_state=empty.execution_state,
+        revision=0,
+        updated_at=NOW,
+    )
+    with pytest.raises(StaleRevisionError, match="did not land"):
+        v_amb.commit_bundle(updated, expected_revision=sha_0)
