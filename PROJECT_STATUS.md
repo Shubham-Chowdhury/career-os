@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-19
-**Last Reviewed Prompt:** `PROMPT 006-C — VAULT VERIFICATION CLOSURE AND FINAL REGRESSION HARDENING`
-**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CI #25` Failed on `f500c77`; `Prompt 006-C` Fixes Authored — Awaiting Hosted CI**)
+**Last Reviewed Prompt:** `PROMPT 006-D — VAULT FINAL QUALITY GATE CLOSURE`
+**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CI #26` Failed on `c99ddcd`; `Prompt 006-D` Fixes Authored — Awaiting Hosted CI**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -57,10 +57,11 @@
   - `F-007`–`F-009`: Strict `owner_provider_id` precedence, authoritative `max_requests`, `bytes_transferred` accounting, symlink/truncation rejection.
   - `F-010`: Added `pytest-cov>=7.0,<8.0` and `--cov=careeros --cov-branch --cov-report=term-missing` in CI; refreshed hash-verified `requirements-ci.lock` via `CareerOS Lock Dependencies (Bootstrap) #2` (`coverage==7.18.0`, `pytest-cov==7.1.0`).
 - **Hosted CI #22 (`7fadca2fc7d8ce35b1fe8db5165399c531d43cc8`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50464697685 (`34s`) — **140 passed in 1.59s** (`0` failed, `0` skipped, `0` warnings), all quality gates passed, `21` locked packages verified, `94%` overall combined coverage, **`93.93%` scoped `MOD-01`–`MOD-03` coverage** (`collectors/github.py` `91.51%`, `collectors/transport.py` `92.81%`, `collectors/models.py` `93.42%`, `change_detection.py` `100.00%`, `knowledge/storage.py` `98.85%`, `knowledge/privacy.py` `90.34%`, `knowledge/snapshot.py` `91.92%`). **`CP-3` unit & mocked-integration checkpoint VERIFIED.**
-- **Hosted CI #25 (`f500c77bd73bea0d295f3c009758171bf66e259c`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50472442316 — Lock parity, Ruff lint, Mypy strict, and CLI smoke passed; Pytest `149 passed, 3 failed` (`1.47s`, `92%` overall; `github_store.py` `81%`, `materializer.py` `68%`, `models.py` `93%`, `orchestrator.py` `86%`, `sqlite_index.py` `91%`, `store.py` `90%`); Ruff formatting failed on 3 lines; tests failed on `run_v1` ID, `FIRST_EXECUTION` idle expectation, and `proj_telemetry_public` ID.
-- **Prompt 006-C (`FIX-001`–`FIX-008`, Authored — Awaiting Hosted CI):**
-  - `FIX-001`–`FIX-006`: Applied exact Ruff formatting, fixed `run_v001`/`run_v002`, split `FIX-005` scheduling tests (and ensured pending continuation runs within 240h + `MANUAL_PREVIEW` reports `"completed"` without advancing full checkpoint), and fixed `proj_telemetry`/`proj_internal_grades` IDs.
-  - `FIX-007` & `FIX-008`: Enforced authoritative `SyncState`/incomplete-collection blocking in `materializer.py`, added explicit `source_commit_sha` & `source_file_digest` on `EvidenceRecord`, restricted `excerpt` retention to `PUBLIC_APPROVED` repos (`retrieval_required=True` otherwise), and verified backward-compatible `1.0.0` legacy bundle loading.
+- **Hosted CI #26 (`c99ddcd5a7f1bac18cc23c573821f103c9428562`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50473993459 — Lock parity, Ruff lint/format, Mypy strict, and CLI smoke all passed; Pytest `154 passed, 1 failed` (`1.85s`, `93%` overall; `github_store.py` `84%`, `materializer.py` `81%`, `models.py` `93%`, `orchestrator.py` `91%`, `sqlite_index.py` `91%`, `store.py` `90%`); single failure on `proj_r1`/`appr_r1` fixture IDs.
+- **Prompt 006-D (`FIX-001`–`FIX-003` & Coverage Closure, Authored — Awaiting Hosted CI):**
+  - `FIX-001` & `FIX-002`: Fixed `proj_r001`/`appr_r001` IDs and verified persistent-missing + vault-reload publication scenarios.
+  - `FIX-003`: Adopted Option B (explicit `KnowledgeValidationError` rejection of pre-init dev-only serialized bundles without bypassing manifest digest integrity).
+  - Added `github_store.py` and `materializer.py` branch-coverage tests targeting `>= 90.00%` per-module branch-inclusive coverage.
 
 ---
 

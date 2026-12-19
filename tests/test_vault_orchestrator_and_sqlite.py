@@ -765,7 +765,7 @@ def test_fix007_visible_incomplete_and_persistent_missing_block_publication() ->
     ]
     r1_rec = next(r for r in repos_upd if r.github_node_id == "R_1")
     proj = ProjectRecord(
-        id="proj_r1",
+        id="proj_r001",
         title="One",
         repo_ids=[r1_rec.id],
         privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
@@ -774,7 +774,7 @@ def test_fix007_visible_incomplete_and_persistent_missing_block_publication() ->
         updated_at=T0,
     )
     appr = ApprovalRecord(
-        id="appr_r1",
+        id="appr_r001",
         destination=PublicationDestination.PUBLIC_PORTFOLIO,
         target_id=proj.id,
         target_digest=record_content_digest(proj),
@@ -851,3 +851,140 @@ def test_fix007_visible_incomplete_and_persistent_missing_block_publication() ->
     assert by_node3["R_1"].availability_status == "observed"
     assert by_node3["R_2"].availability_status == "missing"
     assert len(project_public_knowledge(b3.knowledge).projects) == 1
+
+    # Scenario H & I: Subsequent scan with R_2 still absent (no new MISSING reason) keeps missing
+    c4, _ = _collector(
+        {
+            u1: _ok([r1]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_B}),
+        },
+        policy,
+    )
+    run_vault_collection_cycle(
+        storage=storage,
+        collector=c4,
+        now=T0 + timedelta(days=13),
+        run_id="run_fix007_4",
+        trigger=TriggerType.WORKFLOW_DISPATCH,
+    )
+    b4, _ = storage.load_bundle()
+    by_node4 = {r.github_node_id: r for r in b4.knowledge.repositories}
+    assert by_node4["R_1"].availability_status == "observed"
+    assert by_node4["R_2"].availability_status == "missing"
+    pub4 = project_public_knowledge(b4.knowledge)
+    assert [p.id for p in pub4.projects] == ["proj_r001"]
+
+
+def test_f034_materializer_branch_coverage_and_lifecycle_edges() -> None:
+    """F-034: Cover excerpt whitespace/truncation, mutable refresh, archive/403, and errors."""
+    from careeros.change_detection import RepositoryObservation, RepositoryVisibility
+    from careeros.collectors.models import (
+        CollectedRepositoryEvidence,
+        ContributionEvidence,
+        GitHubCollectionResult,
+        MutableAnalysisRefresh,
+        RepositoryMetadataSnapshot,
+    )
+    from careeros.knowledge.entities import RepositoryRecord
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+    from careeros.vault.materializer import (
+        _sanitise_excerpt,
+        materialize_collection_into_knowledge,
+    )
+
+    assert _sanitise_excerpt(b"   \n\t  ") is None
+    long_excerpt = _sanitise_excerpt(b"a " * 300)
+    assert long_excerpt is not None
+    assert len(long_excerpt) == 500
+    assert long_excerpt.endswith("...")
+
+    # Identical content at new commit + mutable refresh + public->private + archived + 403
+    snap = build_synthetic_demo_snapshot()
+    r_pub = snap.repositories[0]
+    r_priv = snap.repositories[1]
+    ev_pub = snap.evidence[0]
+
+    r_arch = RepositoryRecord(
+        id="repo_arch_001",
+        github_node_id="R_ARCH",
+        name="arch",
+        visibility="public",
+        default_branch="main",
+        last_commit_sha=SHA_A,
+        archived=True,
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=T0,
+        updated_at=T0,
+    )
+    snap2 = snap.model_copy(update={"repositories": [r_pub, r_priv, r_arch]})
+
+    obs_priv = RepositoryObservation(
+        node_id=r_pub.github_node_id,
+        full_name="example-synth/telemetry-pipeline",
+        default_branch="main",
+        head_sha=SHA_B,
+        pushed_at=T0,
+        visibility=RepositoryVisibility.PRIVATE,
+    )
+    ev_same_digest = CollectedRepositoryEvidence(
+        node_id=r_priv.github_node_id,
+        full_name="example-synth/internal-grade-tracker",
+        owner="example-synth",
+        commit_sha=SHA_B,
+        fetched_files={},
+        content_digest=ev_pub.source_digest,
+        metadata_digest=ev_pub.source_digest,
+        contribution_evidence=ContributionEvidence(scope="sampled_commits"),
+    )
+    res_combo = GitHubCollectionResult(
+        observations=(obs_priv,),
+        metadata_results={
+            r_pub.github_node_id: RepositoryMetadataSnapshot(
+                node_id=r_pub.github_node_id,
+                full_name="example-synth/telemetry-pipeline",
+                owner="example-synth",
+                metadata_digest=ev_pub.source_digest,
+                is_empty=False,
+            )
+        },
+        fetched_evidence={r_priv.github_node_id: ev_same_digest},
+        mutable_refreshes={
+            r_priv.github_node_id: MutableAnalysisRefresh(
+                node_id=r_priv.github_node_id,
+                commit_sha=SHA_B,
+                languages={"Python": 99},
+                contribution_evidence=ContributionEvidence(
+                    scope="sampled_commits",
+                    sampled_commits=1,
+                    owner_matched_commits=1,
+                ),
+                analysis_policy_digest=ev_pub.source_digest,
+            )
+        },
+        complete_inventory=False,
+        requests_used=1,
+        total_bytes_fetched=0,
+        inaccessible_node_ids=frozenset({r_pub.github_node_id}),
+        prior_node_ids=frozenset({r_arch.github_node_id}),
+    )
+    mat = materialize_collection_into_knowledge(snap2, res_combo, now=T0)
+    by_n = {r.github_node_id: r for r in mat.repositories}
+    assert by_n[r_pub.github_node_id].privacy_tier == PrivacyClassification.PRIVATE
+    assert by_n[r_pub.github_node_id].availability_status == "inaccessible"
+    assert by_n[r_arch.github_node_id].availability_status == "archived"
+    assert by_n[r_priv.github_node_id].languages == {"Python": 99}
+
+    # Invalid snapshot during materialization raises sanitized KnowledgeValidationError
+    bad_snap = KnowledgeSnapshot.model_construct(
+        repositories=[],
+        evidence=[],
+        claims=["bad-claim"],
+    )
+    empty_res = GitHubCollectionResult(
+        complete_inventory=True,
+        requests_used=0,
+        total_bytes_fetched=0,
+    )
+    with pytest.raises(KnowledgeValidationError):
+        materialize_collection_into_knowledge(bad_snap, empty_res, now=T0)

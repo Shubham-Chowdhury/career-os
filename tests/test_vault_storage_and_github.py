@@ -430,11 +430,15 @@ def test_f034_github_vault_error_and_bundle_size_boundaries() -> None:
 
 
 def test_schema_v1_legacy_bundle_compatibility_and_github_vault_edge_cases() -> None:
-    """Sec 11 & F-034: Legacy 1.0.0 bundle compatibility and GitHubVaultStorage error branches."""
-    from careeros.errors import GitHubResponseError
+    """FIX-003 (Option B) & F-034: Legacy bundle digest rejection and GitHubVaultStorage edges."""
+    import hashlib
 
-    # Legacy 1.0.0 bundle without new optional RepositoryRecord/EvidenceRecord fields loads cleanly
+    from careeros.errors import GitHubResponseError
+    from careeros.vault.store import decode_bundle_from_files
+
+    # Original serialized legacy bundle (pre-006-B fields) with its original SHA-256 manifest
     empty = VaultStateBundle.empty(now=NOW)
+    legacy_files = empty.all_files()
     legacy_snap = build_synthetic_demo_snapshot().model_dump(mode="json")
     for repo_d in legacy_snap["repositories"]:
         repo_d.pop("availability_status", None)
@@ -451,21 +455,25 @@ def test_schema_v1_legacy_bundle_compatibility_and_github_vault_edge_cases() -> 
             "superseded_by",
         ):
             ev_d.pop(opt_k, None)
-    from careeros.knowledge.snapshot import KnowledgeSnapshot
-
-    legacy_bundle = VaultStateBundle.build_validated(
-        knowledge=KnowledgeSnapshot.model_validate(legacy_snap),
-        sync_state=empty.sync_state,
-        continuation=None,
-        checkpoint=empty.checkpoint,
-        execution_state=empty.execution_state,
-        revision=1,
-        updated_at=NOW,
+    legacy_snap_json = json.dumps(legacy_snap, sort_keys=True, separators=(",", ":"))
+    legacy_files[VAULT_PATH_KNOWLEDGE] = legacy_snap_json
+    orig_manifest = json.loads(legacy_files[VAULT_PATH_MANIFEST])
+    orig_manifest["file_digests"][VAULT_PATH_KNOWLEDGE] = (
+        f"sha256:{hashlib.sha256(legacy_snap_json.encode('utf-8')).hexdigest()}"
     )
-    mem_legacy = InMemoryVaultStorage(legacy_bundle)
-    loaded_legacy, _ = mem_legacy.load_bundle()
-    assert loaded_legacy.knowledge.repositories[0].availability_status == "observed"
-    assert loaded_legacy.knowledge.evidence[0].is_current is True
+    legacy_files[VAULT_PATH_MANIFEST] = json.dumps(
+        orig_manifest, sort_keys=True, separators=(",", ":")
+    )
+
+    # Option B: Incompatible pre-vault-init dev bundle fails closed on manifest digest verification
+    with pytest.raises(KnowledgeValidationError):
+        decode_bundle_from_files(legacy_files)
+
+    # Tampered legacy bundle also fails closed
+    tampered_files = dict(legacy_files)
+    tampered_files[VAULT_PATH_KNOWLEDGE] = "{}"
+    with pytest.raises(SchemaMigrationError):
+        decode_bundle_from_files(tampered_files)
 
     # GitHubVaultStorage partial state (only 1 of 6 files) raises StorageError, not uninitialized
     sha_0 = "0" * 40
@@ -517,3 +525,118 @@ def test_schema_v1_legacy_bundle_compatibility_and_github_vault_edge_cases() -> 
     )
     with pytest.raises(GitHubResponseError, match="Git tree creation"):
         v_bad_post.initialize_empty_vault(empty, expected_base_commit_sha=sha_0)
+
+
+def test_f034_github_vault_constructor_decoding_and_stale_branches() -> None:
+    """F-034: Cover constructor validation, malformed Git responses, base64, and no-op commit."""
+    from careeros.errors import GitHubResponseError
+
+    cred = GitHubTokenCredential("ghs_vault_test", scheme=TokenScheme.GITHUB_APP)
+    dummy_client = RateLimitedGitHubClient(
+        transport=_GitHubVaultMockTransport(lambda m, u, b: _ok({})),
+        credential=cred,
+        max_retries=0,
+    )
+    with pytest.raises(StorageError, match="non-empty"):
+        GitHubVaultStorage(client=dummy_client, owner="", repo="vault")
+    with pytest.raises(StorageError, match="max_bundle_bytes"):
+        GitHubVaultStorage(client=dummy_client, owner="o", repo="v", max_bundle_bytes=1024)
+
+    empty = VaultStateBundle.empty(now=NOW)
+    files = empty.all_files()
+    sha_0 = "0" * 40
+    tree_0 = "a" * 40
+    base = "https://api.github.com/repos/Shubham-Chowdhury/career-vault"
+
+    def _make_v(fn: Callable[[str, str, Any], HttpResponse]) -> GitHubVaultStorage:
+        return GitHubVaultStorage(
+            client=RateLimitedGitHubClient(
+                transport=_GitHubVaultMockTransport(fn),
+                credential=cred,
+                max_retries=0,
+            ),
+            owner="Shubham-Chowdhury",
+            repo="career-vault",
+        )
+
+    # Non-object git ref, missing commit tree SHA, non-list tree
+    with pytest.raises(GitHubResponseError):
+        _make_v(lambda m, u, b: _ok(["not-a-dict"])).load_bundle()
+    with pytest.raises(GitHubResponseError, match="base tree SHA"):
+        _make_v(
+            lambda m, u, b: _ok({"object": {"sha": sha_0}}) if "/git/ref/" in u else _ok({})
+        ).load_bundle()
+    with pytest.raises(GitHubResponseError, match="tree"):
+        _make_v(
+            lambda m, u, b: (
+                _ok({"object": {"sha": sha_0}})
+                if "/git/ref/" in u
+                else _ok({"tree": {"sha": tree_0}})
+                if "/git/commits/" in u
+                else _ok({"tree": "not-a-list"})
+            )
+        ).load_bundle()
+
+    # Missing required content file, invalid encoding, missing content, corrupt base64
+    def _tree_ok(content_resp: HttpResponse) -> Callable[[str, str, Any], HttpResponse]:
+        def _fn(m: str, u: str, b: Any) -> HttpResponse:
+            if "/git/ref/" in u:
+                return _ok({"object": {"sha": sha_0}})
+            if "/git/commits/" in u:
+                return _ok({"tree": {"sha": tree_0}})
+            if "/git/trees/" in u:
+                return _ok({"tree": [{"path": p} for p in sorted(files)]})
+            return content_resp
+
+        return _fn
+
+    with pytest.raises(StorageError, match="missing required file"):
+        _make_v(_tree_ok(HttpResponse(status_code=404, body=b"{}"))).load_bundle()
+    with pytest.raises(GitHubResponseError, match="Invalid content payload"):
+        _make_v(_tree_ok(_ok({"encoding": "none"}))).load_bundle()
+    with pytest.raises(GitHubResponseError, match="Missing base64"):
+        _make_v(_tree_ok(_ok({"encoding": "base64"}))).load_bundle()
+    with pytest.raises(KnowledgeValidationError, match="Corrupt encoding"):
+        _make_v(_tree_ok(_ok({"encoding": "base64", "content": "!!!bad!!!"}))).load_bundle()
+
+    # Malformed POST /git/commits (missing sha)
+    def _bad_commit_post(m: str, u: str, b: Any) -> HttpResponse:
+        if m == "GET" and "/git/ref/" in u:
+            return _ok({"object": {"sha": sha_0}})
+        if m == "GET" and "/git/commits/" in u:
+            return _ok({"tree": {"sha": tree_0}})
+        if m == "GET" and "/git/trees/" in u:
+            return _ok({"tree": [{"path": "README.md"}]})
+        if m == "POST" and url_is(u, f"{base}/git/trees"):
+            return _ok({"sha": tree_0})
+        if m == "POST" and url_is(u, f"{base}/git/commits"):
+            return _ok({})
+        return HttpResponse(status_code=404, body=b"{}")
+
+    def url_is(u: str, expected: str) -> bool:
+        return u == expected
+
+    with pytest.raises(GitHubResponseError, match="Git commit creation"):
+        _make_v(_bad_commit_post).initialize_empty_vault(empty, expected_base_commit_sha=sha_0)
+
+    # Init with wrong base SHA -> StaleRevisionError; commit with wrong expected_revision -> Stale
+    def _ok_loaded(m: str, u: str, b: Any) -> HttpResponse:
+        if m == "GET" and "/git/ref/" in u:
+            return _ok({"object": {"sha": sha_0}})
+        if m == "GET" and "/git/commits/" in u:
+            return _ok({"tree": {"sha": tree_0}})
+        if m == "GET" and "/git/trees/" in u:
+            return _ok({"tree": [{"path": p} for p in sorted(files)]})
+        if m == "GET" and "/contents/" in u:
+            return _ok(_b64_content(files[u.split("/contents/")[1].split("?")[0]]))
+        return HttpResponse(status_code=404, body=b"{}")
+
+    v_ok = _make_v(_ok_loaded)
+    with pytest.raises(StaleRevisionError):
+        v_ok.initialize_empty_vault(empty, expected_base_commit_sha="f" * 40)
+    with pytest.raises(StaleRevisionError):
+        v_ok.commit_bundle(empty, expected_revision="f" * 40)
+
+    # Unchanged bundle returns current handle without POST
+    handle_noop = v_ok.commit_bundle(empty, expected_revision=sha_0)
+    assert handle_noop.revision_id == sha_0
