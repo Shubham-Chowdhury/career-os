@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 007-E — FINAL CERTIFICATE REGRESSION AND QUALITY GATE CLOSURE`
-**Current Phase:** `Phase 4 — Certificate Engine (MOD-01)` (**`CI #33` 92.95% Aggregate Coverage & Ruff Lint Passed; `FIX-001`–`FIX-006` IMPLEMENTED — AWAITING CLOUD VERIFICATION IN `CI #34`**)
+**Last Reviewed Prompt:** `PROMPT 008-A — PHASE 5: PRODUCTION AI INTELLIGENCE FOUNDATION (MOD-04)`
+**Current Phase:** `Phase 5 — AI Intelligence Foundation (MOD-04: T-501, T-502)` (**Phase 4 `CP-4` CLOUD-VERIFIED in `CI #34`; `Prompt 008-A` IMPLEMENTED — AWAITING CLOUD VERIFICATION IN `CI #35`**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -69,8 +69,14 @@
 - Authored `docs/CERTIFICATE_ENGINE.md` and `tests/test_certificates_validation.py` + `tests/test_certificates_pipeline.py` (Groups A–J including real hosted Tesseract/Poppler OCR).
 - **Hosted Lock Bootstrap #3 (`5e740fe19c0f1cbbfdc4d9bae63c32ac6fa8f391`, PASSED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50480226796 (`requirements-build.lock`: 6 pkgs / 12 hashes, SHA-256 `259C11B177D158CD700377FC0C99C809560798F4999601A45A5092C182E8B664`; `requirements-ci.lock`: 20 pkgs / 622 hashes, 54,074 bytes, SHA-256 `FB9B3DBABB5F2DA8D0F316D7A634D2AB395646C4F72A0CEE79A56D2901BA4FF8`, including `pillow==12.3.0` & `pypdf==6.21.4`; 23 unique packages total). Exact `requirements-ci.lock` recovered via Git transfer branch `lock-transfer/bootstrap-3` (`fb1a2871014604d1a3f3f8bffdfb74fe34373fd6`, blob `98768e46735de88b5a106cda9be51a0168561160`) and verified byte-for-byte.
 - **Hosted CI #30 (`a311d3b5921e4061c5568d160393e1af79bc8ec0`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50522269819 (`172 passed, 2 failed`: Ruff `F401` unused `pytest`, Ruff format in `validation.py` & `test_certificates_pipeline.py`, mypy/pytest `ApprovalRecord` `approved_by` -> `approver`, `Dockerfile.cert-worker` Debian `python3-pil`/`python3-pypdf` 3.13 mismatch, and `< 90%` per-module certificate coverage).
-- **Hosted CI #33 (`81bf10115ee27e8e231f08d7f3c266a9406ab1f3`, PARTIAL PASS / REGRESSION IDENTIFIED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50528845178 (`200 passed, 11 failed`, `92.95%` aggregate protected coverage PASSED, `93%` overall, Ruff lint & CLI smoke PASSED; 9 failures caused by un-restored `Image.MAX_IMAGE_PIXELS` in `worker_entry.py`, 1 by `os.SIGKILL` vs `signal.SIGKILL`, 1 by `max_image_pixels=100` JPEG expectation, plus `worker_entry.Image` mypy/Ruff error and 3 modules `< 90%`).
-- **Prompt 007-E (`FIX-001`–`FIX-006`, IMPLEMENTED / AWAITING CLOUD VERIFICATION):** Scoped `Image.MAX_IMAGE_PIXELS` restoration in `try/finally` in `worker_entry.py`, fixed `signal.SIGKILL` in `worker_entry.py`/`sandbox.py`/`ocr.py`, fixed `test_certificate_worker_entry.py` (`DECOMPRESSION_BOMB_REJECTED`, `patch.object(Image, "open", ...)`, `_kill_proc_group` 5-case tests, Pillow restoration assertions), and added coverage tests for `worker_entry.py`, `deduplication.py`, and `integration.py`.
+- **Phase 4 (`T-401`, `T-402`, `CP-4`):** **COMPLETE & CLOUD-VERIFIED** at `cc02411494c9dcdfc72abe35c338b1fde36ba422` (`CI #34`: `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50529625155`). `212` pytest tests passed in `18.72s` (`0` failed), all `8` real Docker Group J tests passed, `23` locked packages verified, Ruff lint/format passed (`59` files), Mypy strict passed (`59` source files), CLI smoke passed, `94.49%` aggregate protected coverage (`94%` overall): `deduplication.py` `91.76%`, `fields.py` `92.51%`, `integration.py` `95.00%`, `lifecycle.py` `100.00%`, `models.py` `100.00%`, `ocr.py` `92.66%`, `sandbox.py` `94.82%`, `validation.py` `93.66%`, `worker_entry.py` `94.25%`.
+  - *Outstanding reproducibility debt before cutover:* `Dockerfile.cert-worker` base image (`python:3.12-slim`) and `apt-get` system packages (`tesseract-ocr`, `poppler-utils`) use floating tags rather than pinned digests. Real certificate ingestion, live credentials, and production deployment remain unverified pending `T-801`.
+
+---
+
+## 2D. AI Intelligence Foundation (`T-501`, `T-502`, `MOD-04`)
+
+- **Prompt 008-A (IMPLEMENTED / AWAITING CLOUD VERIFICATION):** Implemented `src/careeros/intelligence/` (`models.py`, `disclosure.py`, `prompts.py`, `grounding.py`, `fallback.py`, `cache.py`, `gemini.py`, `service.py`), `careeros intelligence demo` in `src/careeros/cli.py`, and synthetic test suite (Groups A–I). Gemini live inference remains disabled by default until owner authorises credentials, disclosure, and billing safety.
 
 ---
 

@@ -127,10 +127,12 @@ jobs:
               "src/careeros/knowledge/",
               "src/careeros/vault/",
               "src/careeros/certificates/",
+              "src/careeros/intelligence/",
           )
           exempt = {
               "src/careeros/certificates/__init__.py",
               "src/careeros/collectors/__init__.py",
+              "src/careeros/intelligence/__init__.py",
               "src/careeros/knowledge/__init__.py",
               "src/careeros/vault/__init__.py",
           }
@@ -165,7 +167,7 @@ jobs:
         id: aggregate_coverage
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' && (steps.pytest_suite.outcome == 'success' || steps.pytest_suite.outcome == 'failure') }}
         run: |
-          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*" --precision=2 --fail-under=90
+          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*" --precision=2 --fail-under=90
 
       - name: Run installed package & CLI smoke tests outside src/
         id: cli_smoke
@@ -181,6 +183,14 @@ jobs:
           cert_data = json.load(open("/tmp/cert_demo.json", encoding="utf-8"))
           assert cert_data["status"] == "ok", cert_data
           assert cert_data["synthetic_demo"] is True, cert_data
+          '
+          careeros intelligence demo > /tmp/intel_demo.json
+          python -c '
+          import json
+          intel_data = json.load(open("/tmp/intel_demo.json", encoding="utf-8"))
+          assert intel_data["status"] == "ok", intel_data
+          assert intel_data["synthetic_demo"] is True, intel_data
+          assert intel_data["unsupported_probe_rejected"] == 1, intel_data
           '
           careeros check-due \
             --now "2026-12-17T02:00:00Z" \

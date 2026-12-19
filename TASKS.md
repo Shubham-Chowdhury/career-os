@@ -30,14 +30,14 @@
 
 ## Phase 4 — Certificate Engine (`MOD-01`)
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*
-- [x] `T-401`: Implement PDF text extraction (`pypdf`/`pdfplumber`) and Tesseract OCR pipeline *(92.95% aggregate coverage in CI #33; `FIX-001`–`FIX-006` IMPLEMENTED; AWAITING CLOUD VERIFICATION)*.
-- [x] `T-402`: Implement certificate field extraction, confidence scoring, duplicate detection, and expiry tracking *(`FIX-001`–`FIX-006` regression & coverage closure IMPLEMENTED; AWAITING CLOUD VERIFICATION)*.
-- **Checkpoint `CP-4`:** Synthetic certificate fixture tests pass in Linux CI with Tesseract installed *(92.95% aggregate coverage passed in CI #33; per-module `>= 90%`, Ruff format & mypy closure AWAITING CLOUD VERIFICATION in `CI #34`)*.
+- [x] `T-401`: Implement PDF text extraction (`pypdf`/`pdfplumber`) and Tesseract OCR pipeline *(CLOUD VERIFIED at `cc02411` in CI #34, `runs/50529625155`)*.
+- [x] `T-402`: Implement certificate field extraction, confidence scoring, duplicate detection, and expiry tracking *(CLOUD VERIFIED at `cc02411` in CI #34; floating Docker/apt tags tracked as pre-cutover reproducibility debt)*.
+- **Checkpoint `CP-4`:** **PASSED** — `CI #34` (`runs/50529625155`) passed `212` tests (all `8` Group J Docker tests), `94.49%` aggregate coverage, and `>= 91.76%` on all 9 certificate modules.
 
 ## Phase 5 — AI/ML Intelligence & Decision Engine (`MOD-04`, `MOD-05`)
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*
-- [ ] `T-501`: Implement provider-independent inference interface + Gemini free-tier adapter + PII redaction.
-- [ ] `T-502`: Implement deterministic fallback analyser and template-based bullet generator.
+- [x] `T-501`: Implement provider-independent inference interface + Gemini free-tier adapter + PII redaction *(IMPLEMENTED in `src/careeros/intelligence/`; AWAITING CLOUD VERIFICATION in `CI #35`)*.
+- [x] `T-502`: Implement deterministic fallback analyser and template-based bullet generator *(IMPLEMENTED in `src/careeros/intelligence/fallback.py`; AWAITING CLOUD VERIFICATION in `CI #35`)*.
 - [ ] `T-503`: Implement `MOD-05` configurable weighted scorer (100% total), 5-pp replacement threshold, diversity, and explainability.
 - [ ] `T-504`: Implement preference learning & evaluation harness (`scikit-learn` CPU baseline).
 - **Checkpoint `CP-5`:** AI eval suite verifies zero hallucinated claims and deterministic fallback parity.

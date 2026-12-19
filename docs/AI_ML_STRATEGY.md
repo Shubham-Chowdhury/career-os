@@ -69,3 +69,16 @@ Each eligible project is scored on `[0, 100]` across nine weighted dimensions (w
 | `Project replacement churn` | Release history | % of featured projects replaced per 10-day cycle (guards stability) |
 | `Structured response validity` | Gemini adapter | % of LLM responses passing JSON Schema validation |
 | `API request & token consumption` | Cost Control | Requests and input/output tokens consumed per run |
+
+---
+
+## 5. `MOD-04` Provider, Gemini Free-Tier & Grounding Boundary (Verified 2026-12-20)
+
+- **Package:** `src/careeros/intelligence/` (`models.py`, `disclosure.py`, `prompts.py`, `grounding.py`, `fallback.py`, `cache.py`, `gemini.py`, `service.py`).
+- **Official Gemini Developer API Findings (`https://ai.google.dev/gemini-api/docs`):**
+  - Endpoint: `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`
+  - Auth: `x-goog-api-key` HTTP header (never query-string credentials).
+  - Structured JSON: `generationConfig.responseMimeType = "application/json"`.
+  - Allowlisted Free-Tier Models: `gemini-2.5-flash`, `gemini-2.5-flash-lite` (no paid-model fallback; `enabled=False` by default until owner authorises credentials, disclosure, and billing safety).
+  - Free-Tier Data Retention: Google may review/use free-tier prompts and outputs for model improvement; therefore, CareerOS enforces `PUBLIC_APPROVED` + `ai_disclosure_allowed=True` + fail-closed PII/secret detection before any outbound request.
+- **Grounding Boundary:** Every candidate assertion must cite eligible, current, non-disputed/non-revoked `evidence_id`s, only claim technologies present in approved evidence, and never introduce ungrounded numeric/impact metrics. `DeterministicFallbackProvider` operates offline with `$0` cost and `0` network calls.

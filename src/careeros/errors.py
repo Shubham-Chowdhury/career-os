@@ -72,6 +72,12 @@ class CertificateQuarantineError(CertificateProcessingError):
     default_code = "CERTIFICATE_QUARANTINE_ERROR"
 
 
+class InferenceError(CareerOSError):
+    """Raised when AI inference configuration, transport, or grounding fails."""
+
+    default_code = "INFERENCE_ERROR"
+
+
 class VaultUninitializedError(StorageError):
     """Raised when a prepared vault store has no CareerOS state files yet."""
 
