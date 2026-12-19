@@ -346,9 +346,7 @@ def test_discovery_policies_public_private_allowlist_exclusions_forks_archives()
             _file_item("README.md", "pub")
         ),
         "https://api.github.com/repos/synth-owner/pub-ok/languages": _ok({}),
-        f"https://api.github.com/repos/synth-owner/pub-ok/commits?sha={SHA_A}&per_page=20": _ok(
-            []
-        ),
+        f"https://api.github.com/repos/synth-owner/pub-ok/commits?sha={SHA_A}&per_page=20": _ok([]),
         "https://api.github.com/repos/synth-owner/priv-ok/commits/main": _ok({"sha": SHA_B}),
         f"https://api.github.com/repos/synth-owner/priv-ok/readme?ref={SHA_B}": _ok(
             _file_item("README.md", "priv")
@@ -373,10 +371,7 @@ def test_discovery_policies_public_private_allowlist_exclusions_forks_archives()
 def test_pagination_duplicates_and_repeated_cursor_detection() -> None:
     """F-018 restored + pagination safety: Deduplicates IDs, rejects loops/bad endpoints."""
     u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
-    u2 = (
-        "https://api.github.com/users/synth-owner/repos"
-        "?per_page=100&type=owner&sort=updated&page=2"
-    )
+    u2 = f"{u1}&page=2"
     r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
     r2 = _repo_dict(node_id="R_2", full_name="synth-owner/two")
 
@@ -427,7 +422,7 @@ def test_pagination_duplicates_and_repeated_cursor_detection() -> None:
 
 
 def test_empty_repo_and_url_encoded_branch_and_content_and_contributions() -> None:
-    """F-018 restored: URL-encoded branch names, genuine absent optional files, and contributions."""
+    """F-018 restored: URL-encoded branch names and absent optional files."""
     u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
     r1 = _repo_dict(
         node_id="R_1",
@@ -520,12 +515,31 @@ def test_malformed_metadata_rejected(bad_repo: dict[str, Any]) -> None:
 
 
 def test_f017_unified_resource_limits_and_continuation_bounds() -> None:
-    """F-017: Client/policy limit mismatches and oversized continuation state fail closed."""
-    policy = DiscoveryPolicy(owner="synth-owner", include_public=True, max_transferred_bytes=4096)
+    """F-017: Client/policy limit mismatches, budget hierarchy, and continuation bounds."""
+    with pytest.raises(ValueError):
+        DiscoveryPolicy(
+            owner="synth-owner",
+            max_response_bytes=4096,
+            max_transferred_bytes=2048,
+        )
+    with pytest.raises(ValueError):
+        DiscoveryPolicy(
+            owner="synth-owner",
+            max_file_bytes=4096,
+            max_total_bytes=2048,
+        )
+
+    policy = DiscoveryPolicy(
+        owner="synth-owner",
+        include_public=True,
+        max_response_bytes=1024,
+        max_transferred_bytes=4096,
+    )
     mismatched_client = RateLimitedGitHubClient(
         transport=RouterTransport({}),
         credential=GitHubTokenCredential("ghp_test", scheme=TokenScheme.FINE_GRAINED_PAT),
         max_requests=policy.max_requests,
+        max_response_bytes=1024,
         max_transferred_bytes=8192,
     )
     with pytest.raises(ConfigValidationError):
@@ -541,3 +555,108 @@ def test_f017_unified_resource_limits_and_continuation_bounds() -> None:
     )
     with pytest.raises(GitHubBudgetExhaustedError):
         c_cap.collect_and_reconcile(SyncState())
+
+
+def test_collector_releases_page_cap_continuation_and_edge_cases() -> None:
+    """Cover releases, page-cap continuation, invalid timestamps, and contribution edges."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    u2 = f"{u1}&page=2"
+    r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
+    r2 = _repo_dict(node_id="R_2", full_name="synth-owner/two")
+
+    # Page cap 1 pauses discovery, then batch 2 resumes and collects release tag
+    p_page = DiscoveryPolicy(
+        owner="synth-owner",
+        owner_provider_id=42,
+        include_public=True,
+        collect_releases=True,
+        max_pages=1,
+    )
+    c1, _ = _make_collector(
+        {
+            u1: _ok([r1], headers={"link": f'<{u2}>; rel="next"'}),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(
+                _file_item("README.md", "one")
+            ),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({"Python": 10}),
+            f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_A}&per_page=20": _ok(
+                ["bad-item", {"author": None}, {"author": {"id": 999}}, {"author": {"id": 42}}]
+            ),
+            "https://api.github.com/repos/synth-owner/one/releases/latest": _ok(
+                {"tag_name": "v1.2.3"}
+            ),
+        },
+        p_page,
+    )
+    b1 = c1.collect_and_reconcile(SyncState())
+    assert b1.discovery_complete is False
+    assert b1.continuation is not None
+    assert b1.continuation.next_discovery_url == u2
+    assert b1.fetched_evidence["R_1"].release_tag == "v1.2.3"
+    assert b1.fetched_evidence["R_1"].contribution_evidence.owner_matched_commits == 1
+    assert b1.fetched_evidence["R_1"].contribution_evidence.unknown_author_commits == 3
+
+    c2, _ = _make_collector(
+        {
+            u2: _ok([r2]),
+            "https://api.github.com/repos/synth-owner/one": _ok(r1),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/two/readme?ref={SHA_B}": _ok(
+                _file_item("README.md", "two")
+            ),
+            "https://api.github.com/repos/synth-owner/two/languages": _ok({}),
+            f"https://api.github.com/repos/synth-owner/two/commits?sha={SHA_B}&per_page=20": (
+                HttpResponse(status_code=404, body=b"{}")
+            ),
+            "https://api.github.com/repos/synth-owner/two/releases/latest": HttpResponse(
+                status_code=404, body=b"{}"
+            ),
+        },
+        p_page,
+    )
+    b2 = c2.collect_and_reconcile(SyncState(), continuation=b1.continuation)
+    assert b2.complete_inventory is True
+    assert b2.fetched_evidence["R_2"].contribution_evidence.scope == "unavailable"
+
+    # Invalid GitHub App total_count and naive timestamp rejected
+    inst_url = "https://api.github.com/installation/repositories?per_page=100"
+    c_bad_tc, _ = _make_collector(
+        {inst_url: _ok({"total_count": 0, "repositories": [r1]})},
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+        scheme=TokenScheme.GITHUB_APP,
+    )
+    with pytest.raises(GitHubResponseError):
+        c_bad_tc.collect_and_reconcile(SyncState())
+
+    r_naive = _repo_dict(node_id="R_N", full_name="synth-owner/naive")
+    r_naive["pushed_at"] = "2026-12-18T00:00:00"
+    c_naive, _ = _make_collector(
+        {
+            u1: _ok([r_naive]),
+            "https://api.github.com/repos/synth-owner/naive/commits/main": _ok({"sha": SHA_A}),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    with pytest.raises(GitHubResponseError):
+        c_naive.collect_and_reconcile(SyncState())
+
+    # Continuation byte bound enforced
+    c_cont_cap, _ = _make_collector(
+        {
+            u1: _ok([r1, r2]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            "https://api.github.com/repos/synth-owner/two/commits/main": HttpResponse(
+                status_code=503, body=b"{}"
+            ),
+        },
+        DiscoveryPolicy(
+            owner="synth-owner",
+            include_public=True,
+            max_retries=0,
+            max_continuation_bytes=1024,
+        ),
+    )
+    with pytest.raises(GitHubBudgetExhaustedError):
+        c_cont_cap.collect_and_reconcile(SyncState())

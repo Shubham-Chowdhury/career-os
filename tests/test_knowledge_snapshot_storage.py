@@ -171,12 +171,52 @@ def test_storage_revision_increment_missing_expected_revision_and_invalid_schema
     saved1 = storage.save(snap)
     assert saved1.revision == snap.revision
 
-    # Modifying snapshot increments revision
-    updated = saved1.model_copy(update={"owner_handle": "updated-owner"})
+    # Modifying a real schema-defined entity field increments revision and persists cleanly
+    updated_project = saved1.projects[0].model_copy(update={"title": "Updated Telemetry Pipeline"})
+    updated = KnowledgeSnapshot.model_validate(
+        {
+            **saved1.model_dump(mode="python"),
+            "projects": [updated_project, *saved1.projects[1:]],
+        }
+    )
     saved2 = storage.save(updated, expected_revision=saved1.revision)
     assert saved2.revision == saved1.revision + 1
+    reloaded = storage.load()
+    assert reloaded.projects[0].title == "Updated Telemetry Pipeline"
+
+    # Defensive validation catches unvalidated model_copy mutations in save()
+    bad_copy = saved2.model_copy(update={"projects": ["not-a-project"]})
+    with pytest.raises(KnowledgeValidationError):
+        storage.save(bad_copy)
 
     # Invalid snapshot fields on load raise KnowledgeValidationError
     store_path.write_text('{"schema_version": "1.0.0", "unknown": true}', encoding="utf-8")
     with pytest.raises(KnowledgeValidationError):
         storage.load()
+
+
+def test_storage_non_dict_root_and_atomic_write_oserror_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover non-object JSON root on load and temp-file cleanup on OSError during save."""
+    import os
+
+    store_path = tmp_path / "kb_err.json"
+    storage = JsonFileKnowledgeStorage(store_path)
+
+    store_path.write_text("[]", encoding="utf-8")
+    with pytest.raises(KnowledgeValidationError):
+        storage.load()
+
+    snap = build_synthetic_demo_snapshot()
+
+    def _fail_replace(src: object, dst: object) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    clean_path = tmp_path / "kb_fail.json"
+    clean_storage = JsonFileKnowledgeStorage(clean_path)
+    with pytest.raises(StorageError):
+        clean_storage.save(snap)
+    assert list(tmp_path.glob("*.tmp")) == []

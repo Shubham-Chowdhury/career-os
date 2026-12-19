@@ -111,9 +111,7 @@ class DiscoveryPolicy(StrictBaseModel):
     max_retries: StrictInt = Field(default=2, ge=0, le=5)
     max_commits_sample: StrictInt = Field(default=20, ge=1, le=100)
     max_staged_repos: StrictInt = Field(default=250, ge=1, le=2000)
-    max_continuation_bytes: StrictInt = Field(
-        default=4_194_304, ge=1024, le=10_485_760
-    )
+    max_continuation_bytes: StrictInt = Field(default=4_194_304, ge=1024, le=10_485_760)
 
     @field_validator("private_allowlist")
     @classmethod
@@ -268,9 +266,7 @@ class CollectionContinuationState(StrictBaseModel):
                 )
         for blocked_id in self.blocked_or_inaccessible_node_ids:
             if blocked_id in self.staged_evidence:
-                raise ValueError(
-                    f"Blocked node_id '{blocked_id}' cannot retain staged_evidence."
-                )
+                raise ValueError(f"Blocked node_id '{blocked_id}' cannot retain staged_evidence.")
         return self
 
 

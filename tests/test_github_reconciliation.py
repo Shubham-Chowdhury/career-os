@@ -461,7 +461,7 @@ def test_f011_revalidation_transitions_and_transient_error() -> None:
     assert res_chg.fetched_evidence["R_1"].fetched_files["README.md"] == b"one-new"
     assert any("commits/trunk" in u for u in t_chg.requested_urls)
 
-    # 8. Temporary API error (500 exhausted) during revalidation -> keeps pending_revalidation_node_ids
+    # 8. Temporary API error (503) during revalidation -> keeps pending_revalidation_node_ids
     p_no_retry = DiscoveryPolicy(
         owner="synth-owner", include_public=True, max_requests=40, max_retries=0
     )

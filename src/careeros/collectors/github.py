@@ -450,6 +450,7 @@ class GitHubCollector:
                     raise GitHubResponseError("Repository metadata missing immutable node_id.")
                 if not isinstance(full_name, str) or not full_name:
                     raise GitHubResponseError("Repository metadata missing full_name.")
+                _validate_owner_repo(full_name)
                 norm_name = full_name.lower()
                 if norm_name in seen_names and seen_names[norm_name] != node_id:
                     raise GitHubResponseError("Conflicting duplicate repository name metadata.")
@@ -720,9 +721,7 @@ class GitHubCollector:
                     "Continuation state does not match current authorisation policy."
                 )
             if continuation.base_state_digest != expected_state_digest:
-                raise InputValidationError(
-                    "Continuation state does not match starting SyncState."
-                )
+                raise InputValidationError("Continuation state does not match starting SyncState.")
             summaries_by_node = dict(continuation.staged_summaries)
             for prev_obs in continuation.discovered_observations:
                 obs_by_node[prev_obs.node_id] = prev_obs
@@ -775,6 +774,7 @@ class GitHubCollector:
                     blocked_or_inaccessible.add(node_id)
                     obs_by_node.pop(node_id, None)
                     staged_evidence.pop(node_id, None)
+                    complete_inventory = False
                     failures.append(f"{node_id}:AUTHORISATION_REVOKED")
                     continue
                 fresh_summary = _extract_staged_summary(fresh_raw)
@@ -792,6 +792,7 @@ class GitHubCollector:
                 blocked_or_inaccessible.add(node_id)
                 obs_by_node.pop(node_id, None)
                 staged_evidence.pop(node_id, None)
+                complete_inventory = False
                 failures.append(f"{node_id}:{exc.code}")
             except GitHubCollectorError as exc:
                 revalidation_failed = True
@@ -814,6 +815,7 @@ class GitHubCollector:
                 blocked_or_inaccessible.add(node_id)
                 obs_by_node.pop(node_id, None)
                 staged_evidence.pop(node_id, None)
+                complete_inventory = False
                 failures.append(f"{node_id}:{exc.code}")
                 continue
             except GitHubCollectorError as exc:
@@ -857,8 +859,7 @@ class GitHubCollector:
             )
 
         total_bytes = sum(
-            sum(len(b) for b in ev.fetched_files.values())
-            for ev in valid_staged_evidence.values()
+            sum(len(b) for b in ev.fetched_files.values()) for ev in valid_staged_evidence.values()
         )
         pending_evidence: list[str] = []
         fetch_failed = False

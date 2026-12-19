@@ -17,6 +17,7 @@ from careeros.collectors.transport import (
     validate_trusted_github_url,
 )
 from careeros.errors import (
+    ConfigValidationError,
     GitHubAuthError,
     GitHubBudgetExhaustedError,
     GitHubCollectorError,
@@ -312,3 +313,66 @@ def test_transport_config_validation_link_parsing_and_rate_limit_fallbacks() -> 
     )
     with pytest.raises(GitHubRateLimitError):
         client_bad.get_json("https://api.github.com/user/repos")
+
+
+def test_transport_retry_exhaustion_wait_budget_and_negative_headers() -> None:
+    """Cover retry exhaustion, wait budget cap, negative/NaN headers, and secondary limits."""
+    cred = GitHubTokenCredential("ghp_test", scheme=TokenScheme.FINE_GRAINED_PAT)
+
+    # Secondary rate limit body text on 403 triggers fallback wait and fails at max_retries=0
+    c_sec = RateLimitedGitHubClient(
+        transport=FakeTransport(
+            [HttpResponse(status_code=403, body=b'{"message": "secondary rate limit"}')]
+        ),
+        credential=cred,
+        max_retries=0,
+    )
+    with pytest.raises(GitHubRateLimitError):
+        c_sec.get_json("https://api.github.com/user/repos")
+
+    # Wait exceeding max_total_wait_seconds raises GitHubRateLimitError
+    c_wait = RateLimitedGitHubClient(
+        transport=FakeTransport(
+            [HttpResponse(status_code=429, headers={"retry-after": "5"}, body=b"{}")]
+        ),
+        credential=cred,
+        max_backoff_seconds=10.0,
+        max_total_wait_seconds=2.0,
+    )
+    with pytest.raises(GitHubRateLimitError):
+        c_wait.get_json("https://api.github.com/user/repos")
+
+    # Negative Retry-After and negative x-ratelimit-reset rejected
+    c_neg_ra = RateLimitedGitHubClient(
+        transport=FakeTransport(
+            [HttpResponse(status_code=429, headers={"retry-after": "-1"}, body=b"{}")]
+        ),
+        credential=cred,
+    )
+    with pytest.raises(GitHubRateLimitError):
+        c_neg_ra.get_json("https://api.github.com/user/repos")
+
+    c_neg_reset = RateLimitedGitHubClient(
+        transport=FakeTransport(
+            [
+                HttpResponse(
+                    status_code=403,
+                    headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "-5"},
+                    body=b"{}",
+                )
+            ]
+        ),
+        credential=cred,
+    )
+    with pytest.raises(GitHubRateLimitError):
+        c_neg_reset.get_json("https://api.github.com/user/repos")
+
+    # Request budget exhaustion raises GitHubBudgetExhaustedError
+    c_req = RateLimitedGitHubClient(
+        transport=FakeTransport([HttpResponse(status_code=200, body=b"{}")]),
+        credential=cred,
+        max_requests=1,
+    )
+    c_req.get_json("https://api.github.com/user/repos")
+    with pytest.raises(GitHubBudgetExhaustedError):
+        c_req.get_json("https://api.github.com/user/repos")

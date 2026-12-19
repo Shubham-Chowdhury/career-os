@@ -73,6 +73,11 @@ class JsonFileKnowledgeStorage:
         expected_revision: int | None = None,
     ) -> KnowledgeSnapshot:
         """Atomically persist a validated snapshot with revision & unchanged-content checks."""
+        try:
+            validated = KnowledgeSnapshot.model_validate(snapshot.model_dump(mode="python"))
+        except ValidationError as exc:
+            raise KnowledgeValidationError("Invalid snapshot provided to storage.save().") from exc
+        snapshot = validated
         if self._path.exists():
             existing = self.load()
             if expected_revision is not None and existing.revision != expected_revision:
