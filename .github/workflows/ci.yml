@@ -106,7 +106,6 @@ jobs:
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
         run: |
           pytest -v --cov=careeros --cov-branch --cov-report=term-missing
-          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*" --precision=2 --fail-under=90
           python -m coverage json -o /tmp/coverage.json
           python -c '
           import json
@@ -127,18 +126,33 @@ jobs:
               "src/careeros/knowledge/__init__.py",
               "src/careeros/vault/__init__.py",
           }
+          required_cert_modules = {
+              "src/careeros/certificates/deduplication.py",
+              "src/careeros/certificates/fields.py",
+              "src/careeros/certificates/integration.py",
+              "src/careeros/certificates/lifecycle.py",
+              "src/careeros/certificates/models.py",
+              "src/careeros/certificates/ocr.py",
+              "src/careeros/certificates/sandbox.py",
+              "src/careeros/certificates/validation.py",
+              "src/careeros/certificates/worker_entry.py",
+          }
+          norm_files = {k.replace("\\", "/"): v for k, v in files.items()}
+          missing = sorted(m for m in required_cert_modules if m not in norm_files)
+          assert not missing, "Missing protected certificate modules: " + ", ".join(missing)
+
           failures = []
-          for rel_path in sorted(files):
-              norm = rel_path.replace("\\", "/")
+          for norm in sorted(norm_files):
               if not norm.startswith(protected_prefixes) or norm in exempt:
                   continue
-              summary = files[rel_path]["summary"]
+              summary = norm_files[norm]["summary"]
               pct = float(summary["percent_covered"])
               print(f"Module coverage: {norm} = {pct:.2f}%")
               if pct < 90.0:
                   failures.append(f"{norm}: {pct:.2f}% < 90.00%")
           assert not failures, "Per-module coverage failures: " + ", ".join(failures)
           '
+          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*" --precision=2 --fail-under=90
 
       - name: Run installed package & CLI smoke tests outside src/
         id: cli_smoke

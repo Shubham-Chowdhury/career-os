@@ -598,3 +598,41 @@ def test_group_j_real_docker_hanging_container_cleanup() -> None:
         check=True,
     )
     assert ps.stdout.strip() == ""
+
+
+def test_group_j_real_docker_no_writable_host_mount() -> None:
+    docker_bin = shutil.which("docker")
+    assert docker_bin is not None
+    res = subprocess.run(
+        [
+            docker_bin,
+            "run",
+            "--rm",
+            "--log-driver=none",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--user=65534:65534",
+            "--entrypoint",
+            "python",
+            DEFAULT_WORKER_IMAGE,
+            "-B",
+            "-c",
+            (
+                "import pathlib\n"
+                "for p in ('/output/x.txt', '/app/x.txt'):\n"
+                "  try:\n"
+                "    pathlib.Path(p).write_text('x', encoding='utf-8')\n"
+                "  except OSError:\n"
+                "    pass\n"
+                "  else:\n"
+                "    raise AssertionError(f'Unexpectedly writable: {p}')\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr

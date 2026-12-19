@@ -199,12 +199,15 @@ def test_docker_sandbox_fails_closed_when_unavailable_and_handles_limits() -> No
         if os.name != "nt"
         else patch.object(mock_proc, "kill")
     )
+    def _fake_run(cmd: list[str], **kwargs: object) -> MagicMock:
+        del kwargs
+        if cmd[1] == "inspect":
+            return MagicMock(returncode=1, stdout="", stderr="No such container")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
     with (
         patch("careeros.certificates.sandbox.shutil.which", return_value="/usr/bin/docker"),
-        patch(
-            "careeros.certificates.sandbox.subprocess.run",
-            return_value=MagicMock(returncode=0),
-        ),
+        patch("careeros.certificates.sandbox.subprocess.run", side_effect=_fake_run),
         patch("careeros.certificates.sandbox.subprocess.Popen", return_value=mock_proc),
         patch("careeros.certificates.sandbox.time.monotonic", return_value=100.0),
         kill_patch,
@@ -218,16 +221,13 @@ def test_docker_sandbox_fails_closed_when_unavailable_and_handles_limits() -> No
             )
         assert exc_to.value.code == "DOCUMENT_OCR_TIMEOUT"
 
-    # Simulate quarantined output JSON from worker
+    # Simulate quarantined output JSON from worker stdout (no /output mount)
     def _fake_popen(cmd: list[str], **kwargs: object) -> MagicMock:
         del kwargs
-        out_mount = [arg for arg in cmd if ":/output:rw" in arg][0].split(":/output:rw")[0]
-        Path(out_mount, "result.json").write_text(
-            json.dumps({"status": "quarantined", "code": "ENCRYPTED_PDF"}),
-            encoding="utf-8",
-        )
+        assert not any("/output" in arg for arg in cmd)
+        payload = json.dumps({"status": "quarantined", "code": "ENCRYPTED_PDF"}).encode("utf-8")
         proc = MagicMock()
-        proc.stdout.read.return_value = b""
+        proc.stdout.read.side_effect = [payload, b""]
         proc.stderr.read.return_value = b""
         proc.wait.return_value = 0
         return proc

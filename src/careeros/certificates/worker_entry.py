@@ -13,7 +13,7 @@ import time
 import warnings
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader
@@ -95,12 +95,12 @@ def _run_bounded_subprocess(
 
     try:
         rc = proc.wait(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired:
         _kill_proc_group(proc)
         proc.wait()
         t_out.join(timeout=1.0)
         t_err.join(timeout=1.0)
-        raise TimeoutError("Subprocess exceeded wall-clock timeout.") from exc
+        raise TimeoutError("Subprocess exceeded wall-clock timeout.") from None
     finally:
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
@@ -382,45 +382,47 @@ def _process_request(input_dir: Path) -> dict[str, Any]:
         return {"status": "quarantined", "code": "MALFORMED_PDF"}
 
 
-def main() -> int:
+def _write_stdout_json(stream: BinaryIO, payload: dict[str, Any]) -> None:
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > _MAX_OUTPUT_JSON_BYTES:
+        encoded = json.dumps(
+            {"status": "error", "code": "OUTPUT_SIZE_EXCEEDED"},
+            separators=(",", ":"),
+        ).encode("utf-8")
+    stream.write(encoded)
+    stream.flush()
+
+
+def main(
+    *,
+    input_dir: Path | None = None,
+    stdout_stream: BinaryIO | None = None,
+) -> int:
+    """Worker entrypoint writing a single bounded JSON object to stdout."""
     _apply_posix_rlimits()
-    input_dir = Path("/input")
-    output_dir = Path("/output")
+    active_input = input_dir or Path("/input")
+    out = stdout_stream or sys.stdout.buffer
     try:
-        result = _process_request(input_dir)
-        encoded = json.dumps(result).encode("utf-8")
+        result = _process_request(active_input)
+        encoded = json.dumps(result, separators=(",", ":")).encode("utf-8")
         if len(encoded) > _MAX_OUTPUT_JSON_BYTES:
-            encoded = json.dumps({"status": "error", "code": "OUTPUT_SIZE_EXCEEDED"}).encode(
-                "utf-8"
-            )
-            (output_dir / "result.json").write_bytes(encoded)
+            _write_stdout_json(out, {"status": "error", "code": "OUTPUT_SIZE_EXCEEDED"})
             return 2
-        (output_dir / "result.json").write_bytes(encoded)
+        out.write(encoded)
+        out.flush()
         return 0
     except TimeoutError:
-        (output_dir / "result.json").write_text(
-            json.dumps({"status": "error", "code": "WORKER_TIMEOUT"}),
-            encoding="utf-8",
-        )
+        _write_stdout_json(out, {"status": "error", "code": "WORKER_TIMEOUT"})
         return 3
     except MemoryError:
-        (output_dir / "result.json").write_text(
-            json.dumps({"status": "error", "code": "WORKER_RESOURCE_LIMIT"}),
-            encoding="utf-8",
-        )
+        _write_stdout_json(out, {"status": "error", "code": "WORKER_RESOURCE_LIMIT"})
         return 4
     except RuntimeError as exc:
         code = str(exc) if str(exc).isupper() else "WORKER_RUNTIME_ERROR"
-        (output_dir / "result.json").write_text(
-            json.dumps({"status": "error", "code": code}),
-            encoding="utf-8",
-        )
+        _write_stdout_json(out, {"status": "error", "code": code})
         return 5
     except Exception:
-        (output_dir / "result.json").write_text(
-            json.dumps({"status": "error", "code": "WORKER_FAILED"}),
-            encoding="utf-8",
-        )
+        _write_stdout_json(out, {"status": "error", "code": "WORKER_FAILED"})
         return 1
 
 

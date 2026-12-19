@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
-**Last Updated:** 2026-12-19
-**Last Reviewed Prompt:** `PROMPT 007-B — CERTIFICATE ENGINE RELIABILITY, SANDBOX SECURITY AND PRODUCTION QUALITY CLOSURE`
-**Current Phase:** `Phase 4 — Certificate Engine (MOD-01)` (**`FIX-001`–`FIX-009` IMPLEMENTED & STATICALLY REVIEWED; AWAITING CLOUD VERIFICATION IN `CI #31`**)
+**Last Updated:** 2026-12-20
+**Last Reviewed Prompt:** `PROMPT 007-C — CERTIFICATE INTELLIGENCE ENGINE: PRODUCTION QUALITY AND SECURITY CLOSURE`
+**Current Phase:** `Phase 4 — Certificate Engine (MOD-01)` (**`CI #31` 183/183 Functional Tests Passed; `FIX-001`–`FIX-008` Security & Coverage Closure IMPLEMENTED — AWAITING CLOUD VERIFICATION IN `CI #32`**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -69,7 +69,8 @@
 - Authored `docs/CERTIFICATE_ENGINE.md` and `tests/test_certificates_validation.py` + `tests/test_certificates_pipeline.py` (Groups A–J including real hosted Tesseract/Poppler OCR).
 - **Hosted Lock Bootstrap #3 (`5e740fe19c0f1cbbfdc4d9bae63c32ac6fa8f391`, PASSED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50480226796 (`requirements-build.lock`: 6 pkgs / 12 hashes, SHA-256 `259C11B177D158CD700377FC0C99C809560798F4999601A45A5092C182E8B664`; `requirements-ci.lock`: 20 pkgs / 622 hashes, 54,074 bytes, SHA-256 `FB9B3DBABB5F2DA8D0F316D7A634D2AB395646C4F72A0CEE79A56D2901BA4FF8`, including `pillow==12.3.0` & `pypdf==6.21.4`; 23 unique packages total). Exact `requirements-ci.lock` recovered via Git transfer branch `lock-transfer/bootstrap-3` (`fb1a2871014604d1a3f3f8bffdfb74fe34373fd6`, blob `98768e46735de88b5a106cda9be51a0168561160`) and verified byte-for-byte.
 - **Hosted CI #30 (`a311d3b5921e4061c5568d160393e1af79bc8ec0`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50522269819 (`172 passed, 2 failed`: Ruff `F401` unused `pytest`, Ruff format in `validation.py` & `test_certificates_pipeline.py`, mypy/pytest `ApprovalRecord` `approved_by` -> `approver`, `Dockerfile.cert-worker` Debian `python3-pil`/`python3-pypdf` 3.13 mismatch, and `< 90%` per-module certificate coverage).
-- **Prompt 007-B (`FIX-001`–`FIX-009`, IMPLEMENTED / AWAITING CLOUD VERIFICATION):** Derived `requirements-cert-worker.lock` (`pillow==12.3.0` + `pypdf==6.21.4`, 89 hashes) from `requirements-ci.lock` for Python 3.12 worker parity; added Docker build-time import/non-root smoke checks, container `--name` lifecycle cleanup, strict `os.lstat`/`O_NOFOLLOW`/Pydantic worker JSON validation, shared per-page monotonic deadlines, independent Group J tests (A–E + hanging cleanup), and direct `worker_entry.py` + per-module `>= 90.00%` coverage enforcement.
+- **Hosted CI #31 (`34c1793ff6e734ca61a35664beeae628e5bf297f`, FUNCTIONAL TESTS PASSED / QUALITY GATES FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50524233120 (`183 passed in 19.66s`, including all 7 Group J Docker/OCR tests; failed on 5 `F401` unused imports, 1 Ruff format check, 2 mypy errors in `test_certificates_worker_and_coverage.py`, and `< 90.00%` per-module certificate coverage).
+- **Prompt 007-C (`FIX-001`–`FIX-008`, SECURITY HARDENING IMPLEMENTED / AWAITING CLOUD VERIFICATION):** Removed `/output:rw` host mount in favor of bounded stdout IPC (`--log-driver=none`, `1 MiB` stdout cap, single-JSON `raw_decode`), hardened `_cleanup_container` fail-closed state verification, suppressed sensitive exception chains (`from None`), fixed `F401`/Ruff/mypy issues in `test_certificates_worker_and_coverage.py`, added branch-coverage tests across all 7 certificate modules, and ordered CI per-module coverage diagnostics before aggregate `--fail-under=90`.
 
 ---
 

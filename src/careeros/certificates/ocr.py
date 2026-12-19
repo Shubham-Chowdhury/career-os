@@ -142,13 +142,13 @@ class TesseractSubprocessEngine:
         )
         try:
             stdout_data, _stderr_data = proc.communicate(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired as exc:
+        except subprocess.TimeoutExpired:
             _terminate_process_group(proc)
             proc.communicate()
             raise CertificateProcessingError(
                 "Tesseract OCR subprocess exceeded wall-clock timeout.",
                 code="OCR_TIMEOUT",
-            ) from exc
+            ) from None
 
         if proc.returncode != 0:
             raise CertificateProcessingError(

@@ -74,19 +74,19 @@ def _ensure_safe_original_path(file_path: Path, root_dir: Path) -> tuple[Path, s
 
     try:
         resolved_file = candidate.resolve(strict=True)
-    except OSError as exc:
+    except OSError:
         raise CertificateQuarantineError(
             "Certificate input path could not be resolved.",
             code="UNRESOLVED_PATH",
-        ) from exc
+        ) from None
 
     try:
         rel = resolved_file.relative_to(resolved_root)
-    except ValueError as exc:
+    except ValueError:
         raise CertificateQuarantineError(
             "Certificate input escapes approved root directory.",
             code="PATH_TRAVERSAL_REJECTED",
-        ) from exc
+        ) from None
 
     for part in rel.parts:
         if part in {".git", ".gitmodules"}:
@@ -124,11 +124,11 @@ def _read_bounded_bytes(resolved_file: Path, max_bytes: int) -> bytes:
                     )
     except CertificateQuarantineError:
         raise
-    except OSError as exc:
+    except OSError:
         raise CertificateQuarantineError(
             "Certificate file could not be read safely.",
             code="UNREADABLE_FILE",
-        ) from exc
+        ) from None
     return b"".join(chunks)
 
 

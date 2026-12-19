@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
+import traceback
 from datetime import UTC, date, datetime
 from io import BytesIO
 from pathlib import Path
@@ -24,7 +24,6 @@ from careeros.certificates.fields import (
 from careeros.certificates.integration import (
     materialize_certificate_outcomes_into_snapshot,
     process_certificate_batch,
-    process_certificate_file,
 )
 from careeros.certificates.models import (
     CertificateDocumentFormat,
@@ -37,18 +36,12 @@ from careeros.certificates.models import (
 )
 from careeros.certificates.ocr import TesseractSubprocessEngine, parse_tesseract_tsv
 from careeros.certificates.sandbox import (
-    DockerContainerSandboxWorker,
-    SandboxExtractionResult,
     _cleanup_container,
-    _read_bounded_result_file,
+    parse_bounded_worker_stdout,
     validate_worker_result_payload,
 )
 from careeros.certificates.validation import acquire_immutable_certificate_input
-from careeros.errors import (
-    CertificateProcessingError,
-    CertificateQuarantineError,
-    KnowledgeValidationError,
-)
+from careeros.errors import CertificateProcessingError, KnowledgeValidationError
 from careeros.knowledge.demo import build_synthetic_demo_snapshot
 from careeros.knowledge.entities import CertificationRecord, EvidenceRecord
 from careeros.knowledge.enums import (
@@ -116,71 +109,42 @@ def _text_pdf_bytes(lines: list[str]) -> bytes:
     return bytes(out)
 
 
-def test_fix007_strict_worker_result_validation_and_canary(tmp_path: Path) -> None:
+def test_fix007_strict_worker_stdout_validation_and_canary() -> None:
     policy = CertificateProcessingPolicy()
     canary = "CANARY_SECRET_TOKEN_12345"
 
-    # Non-existent file
-    with pytest.raises(CertificateProcessingError) as exc_missing:
-        _read_bounded_result_file(tmp_path / "missing.json")
-    assert exc_missing.value.code == "WORKER_NO_OUTPUT"
+    with pytest.raises(CertificateProcessingError) as exc_empty:
+        parse_bounded_worker_stdout(b"   \n")
+    assert exc_empty.value.code == "WORKER_NO_OUTPUT"
 
-    # Directory instead of regular file
-    sub = tmp_path / "dir.json"
-    sub.mkdir()
-    with pytest.raises(CertificateProcessingError) as exc_dir:
-        _read_bounded_result_file(sub)
-    assert exc_dir.value.code == "WORKER_INVALID_OUTPUT"
-
-    # Invalid UTF-8
-    bad_utf8 = tmp_path / "bad_utf8.json"
-    bad_utf8.write_bytes(b"\xff\xfe\xfd")
     with pytest.raises(CertificateProcessingError) as exc_u8:
-        _read_bounded_result_file(bad_utf8)
+        parse_bounded_worker_stdout(b"\xff\xfe\xfd")
     assert exc_u8.value.code == "WORKER_INVALID_OUTPUT"
+    assert exc_u8.value.__cause__ is None
 
-    # NaN / Infinity rejected
-    nan_json = tmp_path / "nan.json"
-    nan_json.write_text('{"status": "ok", "val": NaN}', encoding="utf-8")
     with pytest.raises(CertificateProcessingError) as exc_nan:
-        _read_bounded_result_file(nan_json)
+        parse_bounded_worker_stdout(b'{"status": "ok", "val": NaN}')
     assert exc_nan.value.code == "WORKER_INVALID_OUTPUT"
 
-    # Non-object root rejected
-    arr_json = tmp_path / "arr.json"
-    arr_json.write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(CertificateProcessingError) as exc_multi:
+        parse_bounded_worker_stdout(b'{"status": "ok"}{"status": "ok"}')
+    assert exc_multi.value.code == "WORKER_INVALID_OUTPUT"
+
     with pytest.raises(CertificateProcessingError) as exc_arr:
-        _read_bounded_result_file(arr_json)
+        parse_bounded_worker_stdout(b"[1, 2, 3]")
     assert exc_arr.value.code == "WORKER_INVALID_OUTPUT"
 
-    # Oversized result file rejected
-    big_json = tmp_path / "big.json"
-    big_json.write_bytes(b"{" + (b" " * (1_048_577)) + b"}")
     with pytest.raises(CertificateProcessingError) as exc_big:
-        _read_bounded_result_file(big_json)
+        parse_bounded_worker_stdout(b"{" + (b" " * 1_048_577) + b"}")
     assert exc_big.value.code == "WORKER_OUTPUT_LIMIT"
 
-    # Symlink result file rejected
-    target = tmp_path / "real.json"
-    target.write_text("{}", encoding="utf-8")
-    link = tmp_path / "link.json"
-    try:
-        link.symlink_to(target)
-    except OSError:
-        link = None
-    if link is not None:
-        with pytest.raises(CertificateProcessingError) as exc_sym:
-            _read_bounded_result_file(link)
-        assert exc_sym.value.code == "WORKER_INVALID_OUTPUT"
-
-    # Schema & protocol rejections without leaking canary
     bad_payloads: list[tuple[dict[str, object], int]] = [
         ({"status": "unknown_status"}, 0),
         ({"status": "error", "code": canary}, 1),
         ({"status": "quarantined", "code": "UNKNOWN_CODE"}, 0),
         ({"status": "ok", "page_count": True, "pages": []}, 0),
         ({"status": "ok", "page_count": 1, "pages": []}, 1),
-        ({"status": "ok", "page_count": 2, "pages": []}, 0),  # PNG max_pages=1
+        ({"status": "ok", "page_count": 2, "pages": []}, 0),
         (
             {
                 "status": "ok",
@@ -207,34 +171,71 @@ def test_fix007_strict_worker_result_validation_and_canary(tmp_path: Path) -> No
                 detected_format=CertificateDocumentFormat.PNG,
                 policy=policy,
             )
-        assert canary not in exc_val.value.message
+        tb = "".join(traceback.format_exception(exc_val.value))
+        assert canary not in str(exc_val.value)
         assert canary not in exc_val.value.code
+        assert canary not in tb
+        assert exc_val.value.__cause__ is None
 
 
-def test_fix006_cleanup_container_paths() -> None:
-    # Already removed (inspect returns non-zero)
+def test_fix006_cleanup_container_fail_closed_paths() -> None:
+    # 1. Container definitively absent ("No such container")
     with patch(
         "careeros.certificates.sandbox.subprocess.run",
-        side_effect=[MagicMock(returncode=0), MagicMock(returncode=1, stdout="")],
+        side_effect=[
+            MagicMock(returncode=0, stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="Error: No such container: x"),
+        ],
     ):
         _cleanup_container("/usr/bin/docker", "careeros-cert-test1")
 
-    # Still running -> fails closed
+    # 2. Container present and stopped, rm_res succeeded -> confirmed
     with patch(
         "careeros.certificates.sandbox.subprocess.run",
-        side_effect=[MagicMock(returncode=0), MagicMock(returncode=0, stdout="true\n")],
+        side_effect=[
+            MagicMock(returncode=0, stderr=""),
+            MagicMock(returncode=0, stdout="exited|false\n", stderr=""),
+        ],
+    ):
+        _cleanup_container("/usr/bin/docker", "careeros-cert-test2")
+
+    # 3. Container still running -> fails closed
+    with patch(
+        "careeros.certificates.sandbox.subprocess.run",
+        side_effect=[
+            MagicMock(returncode=0, stderr=""),
+            MagicMock(returncode=0, stdout="running|true\n", stderr=""),
+        ],
     ):
         with pytest.raises(CertificateProcessingError) as exc_run:
-            _cleanup_container("/usr/bin/docker", "careeros-cert-test2")
+            _cleanup_container("/usr/bin/docker", "careeros-cert-test3")
         assert exc_run.value.code == "CONTAINER_CLEANUP_FAILED"
 
-    # Cleanup subprocess timeout
+    # 4. Daemon unavailable / permission error on inspect -> fails closed without raw stderr
+    secret_path = "/private/owner/secret_host_path"
+    with patch(
+        "careeros.certificates.sandbox.subprocess.run",
+        side_effect=[
+            MagicMock(returncode=1, stderr=secret_path),
+            MagicMock(
+                returncode=1,
+                stdout="",
+                stderr=f"Cannot connect to the Docker daemon at {secret_path}",
+            ),
+        ],
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_daemon:
+            _cleanup_container("/usr/bin/docker", "careeros-cert-test4")
+        assert exc_daemon.value.code == "CONTAINER_CLEANUP_FAILED"
+        assert secret_path not in exc_daemon.value.message
+
+    # 5. Cleanup subprocess timeout
     with patch(
         "careeros.certificates.sandbox.subprocess.run",
         side_effect=subprocess.TimeoutExpired(cmd=["docker", "rm"], timeout=10.0),
     ):
         with pytest.raises(CertificateProcessingError) as exc_to:
-            _cleanup_container("/usr/bin/docker", "careeros-cert-test3")
+            _cleanup_container("/usr/bin/docker", "careeros-cert-test5")
         assert exc_to.value.code == "CONTAINER_CLEANUP_FAILED"
 
 
@@ -242,7 +243,6 @@ def test_fix008_worker_entry_shared_page_deadlines_and_formats(tmp_path: Path) -
     in_dir = tmp_path / "in"
     in_dir.mkdir()
 
-    # 1. Encrypted PDF
     (in_dir / "document.pdf").write_bytes(_pdf_bytes(password="secret"))
     (in_dir / "request.json").write_text(
         json.dumps(
@@ -263,11 +263,9 @@ def test_fix008_worker_entry_shared_page_deadlines_and_formats(tmp_path: Path) -
     )
     assert worker_entry._process_request(in_dir)["code"] == "ENCRYPTED_PDF"
 
-    # 2. Page limit exceeded
     (in_dir / "document.pdf").write_bytes(_pdf_bytes(pages=6))
     assert worker_entry._process_request(in_dir)["code"] == "PDF_PAGE_LIMIT_EXCEEDED"
 
-    # 3. Digital PDF success
     (in_dir / "document.pdf").write_bytes(
         _text_pdf_bytes(["Title: Worker Test Cert", "Issuer: Guild", "Issue Date: 2026-01-01"])
     )
@@ -275,21 +273,34 @@ def test_fix008_worker_entry_shared_page_deadlines_and_formats(tmp_path: Path) -
     assert res_dig["status"] == "ok"
     assert res_dig["pages"][0]["method"] == "digital_pdf_text"
 
-    # 4. Shared page deadline: rendering consumes 8s of 10s page budget, OCR gets ~2s
     (in_dir / "document.pdf").write_bytes(_pdf_bytes(pages=1))
     recorded_timeouts: list[float] = []
     clock_vals = iter([100.0, 100.0, 100.0, 108.0, 109.0])
 
-    def _fake_render(*args: object, **kwargs: object) -> Path:
-        del args
-        recorded_timeouts.append(float(kwargs["timeout_seconds"]))  # type: ignore[arg-type]
+    def _fake_render(
+        pdf_path: Path,
+        *,
+        page_number: int,
+        out_dir: Path,
+        dpi: int,
+        max_width: int,
+        max_height: int,
+        timeout_seconds: float,
+    ) -> Path:
+        del pdf_path, page_number, out_dir, dpi, max_width, max_height
+        recorded_timeouts.append(timeout_seconds)
         p = tmp_path / "rendered.png"
         p.write_bytes(_png_bytes())
         return p
 
-    def _fake_ocr(*args: object, **kwargs: object) -> dict[str, object]:
-        del args
-        recorded_timeouts.append(float(kwargs["timeout_seconds"]))  # type: ignore[arg-type]
+    def _fake_ocr(
+        image_path: Path,
+        *,
+        language: str,
+        timeout_seconds: float,
+    ) -> dict[str, object]:
+        del image_path, language
+        recorded_timeouts.append(timeout_seconds)
         return {
             "text": "Title: Scanned",
             "mean_confidence": 0.9,
@@ -298,7 +309,10 @@ def test_fix008_worker_entry_shared_page_deadlines_and_formats(tmp_path: Path) -
         }
 
     with (
-        patch.object(worker_entry.time, "monotonic", side_effect=lambda: next(clock_vals, 109.0)),
+        patch(
+            "careeros.certificates.worker_entry.time.monotonic",
+            side_effect=lambda: next(clock_vals, 109.0),
+        ),
         patch.object(worker_entry, "_render_pdf_page", side_effect=_fake_render),
         patch.object(worker_entry, "_run_tesseract", side_effect=_fake_ocr),
     ):
@@ -306,7 +320,6 @@ def test_fix008_worker_entry_shared_page_deadlines_and_formats(tmp_path: Path) -
     assert res_scan["status"] == "ok"
     assert recorded_timeouts == pytest.approx([10.0, 2.0])
 
-    # 5. Image validation inside worker_entry (PNG valid + oversized dimensions)
     (in_dir / "document.png").write_bytes(_png_bytes(1200, 50))
     (in_dir / "request.json").write_text(
         json.dumps(
@@ -350,7 +363,6 @@ def test_fix009_dedup_fields_and_materialization_edge_cases(tmp_path: Path) -> N
         update={"id": "cert_old_01", "superseded_by": "cert_active_01"}
     )
 
-    # Renewal candidate (later expiry)
     f_renewal = ExtractedCertificateFields(
         title="Cloud Architect",
         issuer="Guild",
@@ -368,7 +380,6 @@ def test_fix009_dedup_fields_and_materialization_edge_cases(tmp_path: Path) -> N
     )
     assert d_ren.duplicate_kind == "renewal_candidate"
 
-    # Conflicting credential (same title/issuer/issue_date, different credential_id)
     f_conf = ExtractedCertificateFields(
         title="Cloud Architect",
         issuer="Guild",
@@ -385,7 +396,6 @@ def test_fix009_dedup_fields_and_materialization_edge_cases(tmp_path: Path) -> N
     )
     assert d_conf.duplicate_kind == "conflicting_credential"
 
-    # Date formats & URL validation
     assert parse_certificate_date("20 May 2026") == (date(2026, 5, 20), False)
     assert parse_certificate_date("20/05/2026") == (date(2026, 5, 20), False)
     assert parse_certificate_date("03/04/2026") == (None, True)
@@ -397,7 +407,6 @@ def test_fix009_dedup_fields_and_materialization_edge_cases(tmp_path: Path) -> N
         == "https://example.com/verify/1"
     )
 
-    # Materialization collision raises KnowledgeValidationError
     ev_collision = EvidenceRecord(
         id=ev_id,
         privacy_tier=PrivacyClassification.RESTRICTED,
@@ -420,7 +429,6 @@ def test_fix009_dedup_fields_and_materialization_edge_cases(tmp_path: Path) -> N
     with pytest.raises(KnowledgeValidationError):
         materialize_certificate_outcomes_into_snapshot(base_snap, [outcome_col])
 
-    # Batch infrastructure error halts cleanly
     p1 = tmp_path / "p1.png"
     p1.write_bytes(_png_bytes())
     with patch("careeros.certificates.sandbox.shutil.which", return_value=None):
@@ -428,7 +436,6 @@ def test_fix009_dedup_fields_and_materialization_edge_cases(tmp_path: Path) -> N
     assert batch.infrastructure_error == "ISOLATION_UNAVAILABLE"
     assert batch.pending_paths == ["p1.png"]
 
-    # Acquisition with valid source_commit_sha
     val, _ = acquire_immutable_certificate_input(
         p1,
         root_dir=tmp_path,
@@ -436,7 +443,6 @@ def test_fix009_dedup_fields_and_materialization_edge_cases(tmp_path: Path) -> N
     )
     assert val.provenance_incomplete is False
 
-    # Tesseract binary missing
     with patch("careeros.certificates.ocr.shutil.which", return_value=None):
         with pytest.raises(CertificateProcessingError) as exc_bin:
             TesseractSubprocessEngine().recognize_image(p1, timeout_seconds=5.0)

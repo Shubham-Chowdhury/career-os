@@ -1,4 +1,4 @@
-"""Isolated container sandbox worker with strict lifecycle and JSON validation."""
+"""Isolated container sandbox worker with bounded stdout IPC and fail-closed cleanup."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import json
 import math
 import os
 import shutil
-import stat
 import subprocess
 import tempfile
 import threading
@@ -37,8 +36,8 @@ from careeros.certificates.models import (
 from careeros.errors import CertificateProcessingError, CertificateQuarantineError
 
 DEFAULT_WORKER_IMAGE = "careeros-cert-worker:ci"
-_MAX_CONTAINER_STDIO_BYTES = 65_536
 _MAX_RESULT_JSON_BYTES = 1_048_576
+_MAX_CONTAINER_STDERR_BYTES = 16_384
 _CLEANUP_TIMEOUT_SECONDS = 10.0
 
 _QUARANTINE_CODES = frozenset(
@@ -143,119 +142,101 @@ def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _cleanup_container(docker_bin: str, container_name: str) -> None:
-    """Idempotently force-remove a specific worker container and confirm it is not running."""
+    """Idempotently remove a specific worker container and fail closed if state is ambiguous."""
     try:
-        subprocess.run(
+        rm_res = subprocess.run(
             [docker_bin, "rm", "-f", container_name],
             shell=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
             timeout=_CLEANUP_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired):
         raise CertificateProcessingError(
             "Worker container cleanup failed.",
             code="CONTAINER_CLEANUP_FAILED",
-        ) from exc
+        ) from None
 
     try:
-        check = subprocess.run(
-            [docker_bin, "inspect", "-f", "{{.State.Running}}", container_name],
+        inspect = subprocess.run(
+            [docker_bin, "inspect", "-f", "{{.State.Status}}|{{.State.Running}}", container_name],
             shell=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             timeout=_CLEANUP_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired):
         raise CertificateProcessingError(
             "Worker container cleanup verification failed.",
             code="CONTAINER_CLEANUP_FAILED",
-        ) from exc
+        ) from None
 
-    if check.returncode == 0 and check.stdout.strip().lower() == "true":
-        raise CertificateProcessingError(
-            "Worker container remained running after cleanup.",
-            code="CONTAINER_CLEANUP_FAILED",
-        )
+    if inspect.returncode == 0:
+        parts = inspect.stdout.strip().split("|")
+        if len(parts) != 2 or parts[1].lower() != "false" or rm_res.returncode != 0:
+            raise CertificateProcessingError(
+                "Worker container could not be confirmed terminated and removed.",
+                code="CONTAINER_CLEANUP_FAILED",
+            )
+        return
+
+    stderr_low = inspect.stderr.lower()
+    if "no such container" in stderr_low or "no such object" in stderr_low:
+        return
+
+    raise CertificateProcessingError(
+        "Worker container absence could not be verified.",
+        code="CONTAINER_CLEANUP_FAILED",
+    )
 
 
-def _read_bounded_result_file(result_path: Path) -> dict[str, Any]:
-    """Read and parse worker result JSON safely without following symlinks or special files."""
-    try:
-        st = os.lstat(result_path)
-    except OSError as exc:
+def parse_bounded_worker_stdout(raw_bytes: bytes) -> dict[str, Any]:
+    """Decode and strictly parse a single JSON object from bounded container stdout."""
+    if len(raw_bytes) > _MAX_RESULT_JSON_BYTES:
         raise CertificateProcessingError(
-            "Isolated worker exited without a readable result file.",
-            code="WORKER_NO_OUTPUT",
-        ) from exc
-
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise CertificateProcessingError(
-            "Isolated worker result path is not a regular file.",
-            code="WORKER_INVALID_OUTPUT",
-        )
-    if st.st_size > _MAX_RESULT_JSON_BYTES:
-        raise CertificateProcessingError(
-            "Isolated worker output JSON exceeded size limit.",
+            "Isolated worker stdout exceeded size limit.",
             code="WORKER_OUTPUT_LIMIT",
         )
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    chunks: list[bytes] = []
-    total = 0
     try:
-        fd = os.open(result_path, flags)
-    except OSError as exc:
-        raise CertificateProcessingError(
-            "Isolated worker result file could not be opened safely.",
-            code="WORKER_INVALID_OUTPUT",
-        ) from exc
-
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            while True:
-                chunk = handle.read(65_536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > _MAX_RESULT_JSON_BYTES:
-                    raise CertificateProcessingError(
-                        "Isolated worker output JSON exceeded size limit.",
-                        code="WORKER_OUTPUT_LIMIT",
-                    )
-                chunks.append(chunk)
-    except CertificateProcessingError:
-        raise
-    except OSError as exc:
-        raise CertificateProcessingError(
-            "Isolated worker result file could not be read.",
-            code="WORKER_INVALID_OUTPUT",
-        ) from exc
-
-    try:
-        text = b"".join(chunks).decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
         raise CertificateProcessingError(
             "Isolated worker produced invalid UTF-8 output.",
             code="WORKER_INVALID_OUTPUT",
-        ) from exc
+        ) from None
+
+    stripped = text.strip()
+    if not stripped:
+        raise CertificateProcessingError(
+            "Isolated worker exited without JSON output.",
+            code="WORKER_NO_OUTPUT",
+        )
 
     def _reject_nonfinite(constant: str) -> Any:
         raise ValueError(f"Invalid JSON numeric constant: {constant}")
 
+    decoder = json.JSONDecoder(parse_constant=_reject_nonfinite)
     try:
-        parsed = json.loads(text, parse_constant=_reject_nonfinite)
-    except (json.JSONDecodeError, ValueError) as exc:
+        parsed, end_idx = decoder.raw_decode(stripped)
+    except (json.JSONDecodeError, ValueError):
         raise CertificateProcessingError(
             "Isolated worker produced malformed JSON output.",
             code="WORKER_INVALID_OUTPUT",
-        ) from exc
+        ) from None
 
+    if end_idx != len(stripped):
+        raise CertificateProcessingError(
+            "Isolated worker produced trailing data or multiple JSON objects.",
+            code="WORKER_INVALID_OUTPUT",
+        )
     if not isinstance(parsed, dict):
         raise CertificateProcessingError(
             "Isolated worker output root must be a JSON object.",
@@ -274,11 +255,11 @@ def validate_worker_result_payload(
     """Validate untrusted worker JSON strictly against policy bounds and exit status."""
     try:
         payload = _WorkerResultPayload.model_validate(raw_result)
-    except ValidationError as exc:
+    except ValidationError:
         raise CertificateProcessingError(
             "Isolated worker output failed schema validation.",
             code="WORKER_INVALID_OUTPUT",
-        ) from exc
+        ) from None
 
     if payload.status == "quarantined":
         if payload.pages or payload.code not in _QUARANTINE_CODES:
@@ -302,7 +283,6 @@ def validate_worker_result_payload(
             code=payload.code,
         )
 
-    # status == "ok"
     if return_code != 0 or payload.code is not None or payload.page_count is None:
         raise CertificateProcessingError(
             "Isolated worker reported inconsistent success state.",
@@ -396,11 +376,11 @@ class DockerContainerSandboxWorker:
                 timeout=10.0,
                 check=False,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, subprocess.TimeoutExpired):
             raise CertificateProcessingError(
                 "Isolated Docker worker image check failed.",
                 code="ISOLATION_UNAVAILABLE",
-            ) from exc
+            ) from None
 
         if inspect.returncode != 0:
             raise CertificateProcessingError(
@@ -428,12 +408,8 @@ class DockerContainerSandboxWorker:
 
         container_name = f"careeros-cert-{uuid.uuid4().hex[:12]}"
         with tempfile.TemporaryDirectory(prefix="careeros_sandbox_") as base_tmp:
-            base_path = Path(base_tmp)
-            in_dir = base_path / "input"
-            out_dir = base_path / "output"
+            in_dir = Path(base_tmp) / "input"
             in_dir.mkdir(mode=0o755)
-            out_dir.mkdir(mode=0o777)
-            os.chmod(out_dir, 0o777)
 
             doc_file = in_dir / f"document.{detected_format.value}"
             doc_file.write_bytes(staged_bytes)
@@ -466,6 +442,7 @@ class DockerContainerSandboxWorker:
                 "--init",
                 "--name",
                 container_name,
+                "--log-driver=none",
                 "--network=none",
                 "--read-only",
                 "--cap-drop=ALL",
@@ -484,8 +461,6 @@ class DockerContainerSandboxWorker:
                 "LANG=C.UTF-8",
                 "-v",
                 f"{in_dir}:/input:ro",
-                "-v",
-                f"{out_dir}:/output:rw",
                 self._image_name,
             ]
 
@@ -499,22 +474,37 @@ class DockerContainerSandboxWorker:
                 start_new_session=(os.name != "nt"),
             )
 
+            out_chunks: list[bytes] = []
             overflow = threading.Event()
+            drain_error = threading.Event()
 
-            def _drain(stream: Any) -> None:
+            def _drain(stream: Any, max_bytes: int, collect: bool) -> None:
                 total = 0
-                while True:
-                    chunk = stream.read(4096)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > _MAX_CONTAINER_STDIO_BYTES:
-                        overflow.set()
-                        _kill_proc_group(proc)
-                        break
+                try:
+                    while True:
+                        chunk = stream.read(4096)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            overflow.set()
+                            _kill_proc_group(proc)
+                            break
+                        if collect:
+                            out_chunks.append(chunk)
+                except OSError:
+                    drain_error.set()
 
-            t_out = threading.Thread(target=_drain, args=(proc.stdout,), daemon=True)
-            t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
+            t_out = threading.Thread(
+                target=_drain,
+                args=(proc.stdout, _MAX_RESULT_JSON_BYTES, True),
+                daemon=True,
+            )
+            t_err = threading.Thread(
+                target=_drain,
+                args=(proc.stderr, _MAX_CONTAINER_STDERR_BYTES, False),
+                daemon=True,
+            )
             t_out.start()
             t_err.start()
 
@@ -523,20 +513,28 @@ class DockerContainerSandboxWorker:
                 wait_budget = max(0.1, deadline_monotonic - time.monotonic())
                 try:
                     rc = proc.wait(timeout=wait_budget)
-                except subprocess.TimeoutExpired as exc:
+                except subprocess.TimeoutExpired:
                     needs_cleanup = True
                     _kill_proc_group(proc)
                     proc.wait(timeout=5.0)
                     raise CertificateProcessingError(
                         "Isolated document container exceeded wall-clock deadline.",
                         code="DOCUMENT_OCR_TIMEOUT",
-                    ) from exc
+                    ) from None
 
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
                 if overflow.is_set():
                     needs_cleanup = True
                     raise CertificateProcessingError(
                         "Isolated document container exceeded stdio output limit.",
                         code="WORKER_OUTPUT_LIMIT",
+                    )
+                if drain_error.is_set():
+                    needs_cleanup = True
+                    raise CertificateProcessingError(
+                        "Isolated document container stdio stream failed.",
+                        code="WORKER_INVALID_OUTPUT",
                     )
             except BaseException:
                 needs_cleanup = True
@@ -553,7 +551,7 @@ class DockerContainerSandboxWorker:
                 if needs_cleanup:
                     _cleanup_container(docker_bin, container_name)
 
-            raw_result = _read_bounded_result_file(out_dir / "result.json")
+            raw_result = parse_bounded_worker_stdout(b"".join(out_chunks))
             return validate_worker_result_payload(
                 raw_result,
                 return_code=rc,
