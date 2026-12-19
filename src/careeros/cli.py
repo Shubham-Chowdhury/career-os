@@ -256,94 +256,6 @@ def _handle_knowledge(args: argparse.Namespace) -> str:
         }
         return json.dumps(payload, indent=2)
 
-
-def _handle_intelligence(args: argparse.Namespace) -> str:
-    sub = getattr(args, "intelligence_command", None)
-    if sub != "demo":
-        raise InputValidationError("Specify an intelligence subcommand (e.g. 'demo').")
-
-    base = build_synthetic_demo_snapshot()
-    # Explicitly authorise AI disclosure on synthetic public entities for the demo
-    disclosable_repos = [
-        r.model_copy(
-            update={
-                "ai_disclosure_allowed": (r.privacy_tier == PrivacyClassification.PUBLIC_APPROVED)
-            }
-        )
-        for r in base.repositories
-    ]
-    disclosable_projects = [
-        p.model_copy(
-            update={
-                "ai_disclosure_allowed": (p.privacy_tier == PrivacyClassification.PUBLIC_APPROVED)
-            }
-        )
-        for p in base.projects
-    ]
-    disclosable_evidence = [
-        e.model_copy(
-            update={
-                "privacy_tier": (
-                    PrivacyClassification.PUBLIC_APPROVED
-                    if e.id == "ev_telemetry_repo"
-                    else e.privacy_tier
-                )
-            }
-        )
-        for e in base.evidence
-    ]
-    demo_snap = base.model_copy(
-        update={
-            "repositories": disclosable_repos,
-            "projects": disclosable_projects,
-            "evidence": disclosable_evidence,
-        }
-    )
-
-    result = run_grounded_intelligence(
-        demo_snap,
-        task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION,
-    )
-    req = build_disclosable_inference_request(
-        demo_snap,
-        task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION,
-    )
-    unsupported_probe = validate_grounded_response(
-        InferenceResponse(
-            candidates=[
-                CandidateAssertion(
-                    assertion_id="probe_bad",
-                    kind="career_bullet",
-                    text="Scaled to 999k users with 99.9% accuracy.",
-                    evidence_ids=["ev_nonexistent_999"],
-                )
-            ],
-            metadata=InferenceProviderMetadata(
-                provider=ProviderKind.DETERMINISTIC,
-                model="probe",
-                prompt_version=req.prompt_version,
-                output_schema_version=req.output_schema_version,
-            ),
-        ),
-        request=req,
-        snapshot=demo_snap,
-        fingerprint=result.fingerprint,
-    )
-
-    payload = {
-        "status": "ok",
-        "synthetic_demo": True,
-        "provider": result.metadata.provider.value,
-        "validated_count": len(result.validated_claims),
-        "validated_evidence_ids": [
-            eid for c in result.validated_claims for eid in c.evidence_ids
-        ],
-        "unsupported_probe_rejected": len(unsupported_probe.rejected_claims),
-        "fingerprint": result.fingerprint,
-        "provider_candidates_only": result.provider_candidates_only,
-    }
-    return json.dumps(payload, indent=2)
-
     storage = JsonFileKnowledgeStorage(Path(args.input))
     snap = storage.load()
     if sub == "validate":
@@ -491,7 +403,7 @@ def _handle_intelligence(args: argparse.Namespace) -> str:
             update={
                 "privacy_tier": (
                     PrivacyClassification.PUBLIC_APPROVED
-                    if e.id == "ev_telemetry_repo"
+                    if e.id == "ev_synth_01"
                     else e.privacy_tier
                 )
             }
