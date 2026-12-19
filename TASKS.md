@@ -36,8 +36,8 @@
 
 ## Phase 5 — AI/ML Intelligence & Decision Engine (`MOD-04`, `MOD-05`)
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*
-- [x] `T-501`: Implement provider-independent inference interface + Gemini free-tier adapter + PII redaction *(IMPLEMENTED & hardened for `F-047`–`F-059`; AWAITING CLOUD VERIFICATION in `CI #36`)*.
-- [x] `T-502`: Implement deterministic fallback analyser and template-based bullet generator *(IMPLEMENTED with `CERTIFICATION_SUMMARY` & `ContributionScope` enforcement; AWAITING CLOUD VERIFICATION in `CI #36`)*.
+- [x] `T-501`: Implement provider-independent inference interface + Gemini free-tier adapter + PII redaction *(IMPLEMENTED & hardened for `008-A1`/`008-A2`; `CI #36` passed `230` tests; AWAITING `CI #37` gate closure)*.
+- [x] `T-502`: Implement deterministic fallback analyser and template-based bullet generator *(IMPLEMENTED with controlled rendering & `AuthoritativeFact` grounding; AWAITING `CI #37` gate closure)*.
 - [ ] `T-503`: Implement `MOD-05` configurable weighted scorer (100% total), 5-pp replacement threshold, diversity, and explainability.
 - [ ] `T-504`: Implement preference learning & evaluation harness (`scikit-learn` CPU baseline).
 - **Checkpoint `CP-5`:** AI eval suite verifies zero hallucinated claims and deterministic fallback parity.

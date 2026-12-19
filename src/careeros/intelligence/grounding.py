@@ -1,18 +1,17 @@
-"""Conservative structured evidence-grounded validation (`F-050`, `F-056`, `F-057`)."""
+"""Conservative authoritative fact registry and controlled rendering (`FIX-003`)."""
 
 from __future__ import annotations
 
-import re
+from dataclasses import dataclass
 
 from careeros.intelligence.disclosure import has_sensitive_content
 from careeros.intelligence.models import (
-    ApprovedCertificationContext,
     ApprovedEvidenceFact,
-    ApprovedProjectContext,
     CandidateAssertion,
     GroundedInferenceResult,
     InferenceRequest,
     InferenceResponse,
+    IntelligenceTaskType,
     ValidatedCandidateAssertion,
 )
 from careeros.knowledge.entities import Sha256Digest
@@ -28,37 +27,19 @@ _DISALLOWED_STATES = frozenset(
         VerificationState.INFERRED,
     }
 )
-_METRIC_PATTERN = re.compile(
-    r"(?:\$\d[\d,.]*|\b\d+(?:\.\d+)?%|\b\d+(?:\.\d+)?[kKmMbB]?\+?\s+"
-    r"(?:users|customers|clients|requests|rps|ms|x\s+faster|revenue|downloads)\b)",
-    re.I,
-)
-_UNGROUNDED_QUALITATIVE_PATTERN = re.compile(
-    r"\b(?:led\s+a\s+|global\s+engineering\s+team|multinational|award-winning|"
-    r"thousands\s+of\s+clients|enterprise\s+platform|reduced\s+latency\s+by|"
-    r"forty\s+percent|industry-leading)\b",
-    re.I,
-)
-_PERSONAL_CONTRIBUTION_VERBS = re.compile(
-    r"^(?:built|led|owned|architected|designed|implemented|spearheaded)\b",
-    re.I,
-)
-_KNOWN_TECH_KEYWORDS = (
-    "kubernetes",
-    "docker",
-    "terraform",
-    "graphql",
-    "react",
-    "pytorch",
-    "tensorflow",
-    "spark",
-    "kafka",
-    "rust",
-    "golang",
-    "java",
-    "python",
-    "typescript",
-)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthoritativeFact:
+    """Single trusted fact derived from current verified snapshot records."""
+
+    subject_id: str
+    fact_type: str
+    factual_value: str
+    rendered_text: str
+    evidence_ids: frozenset[str]
+    contribution_scope: ContributionScope
+    technologies: frozenset[str]
 
 
 def _eligible_evidence_index(
@@ -83,27 +64,94 @@ def _eligible_evidence_index(
     return eligible
 
 
-def _supported_fact_corpus(
-    cited_facts: list[ApprovedEvidenceFact],
-    project_ctx: ApprovedProjectContext | None,
-    cert_ctx: ApprovedCertificationContext | None,
-) -> str:
-    parts: list[str] = []
-    for fact in cited_facts:
-        parts.extend(fact.sanitised_facts.values())
-    if project_ctx is not None and project_ctx.summary:
-        parts.append(project_ctx.summary)
-    if cert_ctx is not None:
-        parts.extend([cert_ctx.title, cert_ctx.issuer, cert_ctx.issue_date.isoformat()])
-    return " ".join(parts).casefold()
+def build_authoritative_fact_registry(
+    request: InferenceRequest,
+    eligible_ev: dict[str, ApprovedEvidenceFact],
+) -> list[AuthoritativeFact]:
+    """Build bounded registry of trusted facts and their deterministic controlled renderings."""
+    facts: list[AuthoritativeFact] = []
+
+    if request.task_type == IntelligenceTaskType.CERTIFICATION_SUMMARY:
+        for cert in request.approved_certifications:
+            ev_set = frozenset(eid for eid in cert.evidence_ids if eid in eligible_ev)
+            if not ev_set:
+                continue
+            expiry_clause = (
+                f", expires {cert.expiry_date.isoformat()}" if cert.expiry_date is not None else ""
+            )
+            rendered = (
+                f"Certification '{cert.title}' issued by {cert.issuer} on "
+                f"{cert.issue_date.isoformat()}{expiry_clause}."
+            )[:500]
+            facts.append(
+                AuthoritativeFact(
+                    subject_id=cert.cert_id,
+                    fact_type="certification_summary",
+                    factual_value=cert.title[:200],
+                    rendered_text=rendered,
+                    evidence_ids=ev_set,
+                    contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+                    technologies=frozenset(),
+                )
+            )
+        return facts
+
+    for proj in request.approved_projects:
+        ev_set = frozenset(eid for eid in proj.evidence_ids if eid in eligible_ev)
+        if not ev_set:
+            continue
+        tech_set = frozenset(t.casefold() for t in proj.technologies)
+        tech_str = ", ".join(proj.technologies) if proj.technologies else "documented stack"
+
+        if request.task_type == IntelligenceTaskType.PROJECT_ANALYSIS:
+            rendered = (proj.summary or f"Project '{proj.title}' documented with {tech_str}.")[:500]
+            facts.append(
+                AuthoritativeFact(
+                    subject_id=proj.project_id,
+                    fact_type="project_summary",
+                    factual_value=proj.title[:200],
+                    rendered_text=rendered,
+                    evidence_ids=ev_set,
+                    contribution_scope=proj.contribution_scope,
+                    technologies=tech_set,
+                )
+            )
+        else:
+            is_ind = all(
+                eligible_ev[eid].contribution_scope == ContributionScope.INDIVIDUAL_CONTRIBUTION
+                for eid in ev_set
+            )
+            if is_ind:
+                rendered = f"Implemented {proj.title} using {tech_str}."[:500]
+                facts.append(
+                    AuthoritativeFact(
+                        subject_id=proj.project_id,
+                        fact_type="personal_contribution",
+                        factual_value=proj.title[:200],
+                        rendered_text=rendered,
+                        evidence_ids=ev_set,
+                        contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+                        technologies=tech_set,
+                    )
+                )
+            else:
+                rendered = f"Project '{proj.title}' uses {tech_str}."[:500]
+                facts.append(
+                    AuthoritativeFact(
+                        subject_id=proj.project_id,
+                        fact_type="technology_usage",
+                        factual_value=proj.title[:200],
+                        rendered_text=rendered,
+                        evidence_ids=ev_set,
+                        contribution_scope=proj.contribution_scope,
+                        technologies=tech_set,
+                    )
+                )
+    return facts
 
 
 def _scrub_list(items: list[str]) -> list[str]:
-    clean: list[str] = []
-    for item in items:
-        if has_sensitive_content(item) is None:
-            clean.append(item[:200])
-    return clean
+    return [item[:200] for item in items if has_sensitive_content(item) is None]
 
 
 def validate_grounded_response(
@@ -113,94 +161,65 @@ def validate_grounded_response(
     snapshot: KnowledgeSnapshot,
     fingerprint: Sha256Digest,
 ) -> GroundedInferenceResult:
-    """Validate every structured candidate assertion against eligible snapshot evidence."""
+    """Validate candidates strictly against authoritative facts & controlled renderings."""
     if response.metadata.prompt_version != request.prompt_version:
         raise ValueError("Provider response prompt_version does not match request.")
     if response.metadata.output_schema_version != request.output_schema_version:
         raise ValueError("Provider response output_schema_version does not match request.")
 
     eligible_ev = _eligible_evidence_index(request, snapshot)
-    projects_by_id = {p.project_id: p for p in request.approved_projects}
-    certs_by_id = {c.cert_id: c for c in request.approved_certifications}
+    registry = build_authoritative_fact_registry(request, eligible_ev)
 
     validated: list[CandidateAssertion] = []
     rejected: list[ValidatedCandidateAssertion] = []
 
     for candidate in response.candidates:
         reasons: list[str] = []
-        had_sensitive = False
-
-        if has_sensitive_content(candidate.text) is not None or (
-            candidate.factual_value is not None
-            and has_sensitive_content(candidate.factual_value) is not None
-        ):
-            had_sensitive = True
-            reasons.append("Candidate text contains disallowed sensitive content.")
+        had_sensitive = (
+            has_sensitive_content(candidate.text) is not None
+            or (
+                candidate.factual_value is not None
+                and has_sensitive_content(candidate.factual_value) is not None
+            )
+        )
+        if had_sensitive:
+            reasons.append("Candidate contains disallowed sensitive content.")
 
         if not candidate.evidence_ids:
             reasons.append("Candidate lacks supporting evidence_ids.")
         else:
-            missing_ev = [eid for eid in candidate.evidence_ids if eid not in eligible_ev]
-            if missing_ev:
+            if any(eid not in eligible_ev for eid in candidate.evidence_ids):
                 reasons.append("Candidate cites ineligible, stale, or unverified evidence_ids.")
 
-        proj_ctx: ApprovedProjectContext | None = None
-        cert_ctx: ApprovedCertificationContext | None = None
         if (
-            candidate.fact_type == "certification_summary"
-            or candidate.kind == "certification_summary"
+            candidate.target_project_id is not None
+            and candidate.subject_id is not None
+            and candidate.target_project_id != candidate.subject_id
         ):
-            cert_id = candidate.subject_id
-            cert_ctx = certs_by_id.get(cert_id) if cert_id else None
-            if cert_ctx is None:
-                reasons.append("Certification summary targets unapproved or unknown certification.")
-            elif candidate.evidence_ids and not set(candidate.evidence_ids).intersection(
-                cert_ctx.evidence_ids
-            ):
-                reasons.append("Certification summary cites unrelated evidence_ids.")
-        elif candidate.target_project_id is not None:
-            proj_ctx = projects_by_id.get(candidate.target_project_id)
-            if proj_ctx is None:
-                reasons.append("Candidate targets unapproved or unknown project_id.")
-            elif candidate.evidence_ids and not set(candidate.evidence_ids).intersection(
-                proj_ctx.evidence_ids
-            ):
-                reasons.append("Candidate evidence_ids do not belong to target project.")
+            reasons.append("Candidate subject_id and target_project_id disagree.")
 
-        cited_facts = [eligible_ev[eid] for eid in candidate.evidence_ids if eid in eligible_ev]
-        supported_techs = {t.casefold() for f in cited_facts for t in f.technologies}
-        if proj_ctx is not None:
-            supported_techs.update(t.casefold() for t in proj_ctx.technologies)
+        subj_id = candidate.subject_id or candidate.target_project_id
+        matched_fact: AuthoritativeFact | None = None
+        if not reasons:
+            for fact in registry:
+                if (
+                    fact.subject_id == subj_id
+                    and fact.fact_type == candidate.fact_type
+                    and set(candidate.evidence_ids).issubset(fact.evidence_ids)
+                    and (
+                        candidate.factual_value is None
+                        or candidate.factual_value == fact.factual_value
+                    )
+                    and candidate.contribution_scope == fact.contribution_scope
+                    and all(t.casefold() in fact.technologies for t in candidate.technologies)
+                    and candidate.text == fact.rendered_text
+                ):
+                    matched_fact = fact
+                    break
 
-        bad_techs = [t for t in candidate.technologies if t.casefold() not in supported_techs]
-        if bad_techs:
-            reasons.append("Candidate claims unsupported technologies not present in evidence.")
-
-        text_low = candidate.text.casefold()
-        for tech_kw in _KNOWN_TECH_KEYWORDS:
-            if re.search(rf"\b{re.escape(tech_kw)}\b", text_low) and tech_kw not in supported_techs:
-                reasons.append("Candidate free text mentions technology absent from evidence.")
-                break
-
-        corpus = _supported_fact_corpus(cited_facts, proj_ctx, cert_ctx)
-        for metric_match in _METRIC_PATTERN.findall(candidate.text):
-            if metric_match.casefold() not in corpus:
-                reasons.append("Candidate contains ungrounded numeric or impact metric.")
-                break
-
-        qual_match = _UNGROUNDED_QUALITATIVE_PATTERN.search(candidate.text)
-        if qual_match and qual_match.group(0).casefold() not in corpus:
-            reasons.append("Candidate contains ungrounded qualitative accomplishment.")
-
-        if _PERSONAL_CONTRIBUTION_VERBS.match(candidate.text.strip()) or (
-            candidate.fact_type == "personal_contribution"
-        ):
-            if not cited_facts or any(
-                f.contribution_scope != ContributionScope.INDIVIDUAL_CONTRIBUTION
-                for f in cited_facts
-            ):
+            if matched_fact is None:
                 reasons.append(
-                    "Personal contribution wording requires INDIVIDUAL_CONTRIBUTION evidence."
+                    "Candidate does not match an authoritative fact and controlled rendering."
                 )
 
         if reasons:
@@ -215,17 +234,20 @@ def validate_grounded_response(
                 ValidatedCandidateAssertion(
                     assertion=sanitised_cand,
                     validation_status="rejected_unsupported",
-                    rejection_reasons=reasons,
+                    rejection_reasons=_scrub_list(reasons),
                 )
             )
         else:
             validated.append(candidate)
 
+    sanitised_meta = response.metadata.model_copy(
+        update={"sanitised_warnings": _scrub_list(response.metadata.sanitised_warnings)}
+    )
     return GroundedInferenceResult(
         validated_claims=validated,
         rejected_claims=rejected,
         missing_information=_scrub_list(response.missing_information),
         warnings=_scrub_list(response.warnings),
-        metadata=response.metadata,
+        metadata=sanitised_meta,
         fingerprint=fingerprint,
     )

@@ -1,4 +1,4 @@
-"""Canonical inference fingerprinting and current-state revalidating cache (`F-053`)."""
+"""Canonical inference fingerprinting and current-state revalidating cache (`F-053`, `FIX-005`)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def compute_inference_fingerprint(
     policy_version: str,
     disclosure_policy: AIDisclosurePolicy | None = None,
 ) -> Sha256Digest:
-    """Compute canonical SHA-256 fingerprint bound to disclosure policy, destination & model."""
+    """Compute canonical SHA-256 fingerprint bound to disclosure policy, budget & model."""
     active_disclosure = disclosure_policy or AIDisclosurePolicy()
     payload = {
         "task_type": request.task_type.value,
@@ -46,6 +46,10 @@ def compute_inference_fingerprint(
         "model": model,
         "policy_version": policy_version,
         "disclosure_policy": active_disclosure.model_dump(mode="json"),
+        "budget": {
+            "max_output_chars": request.budget.max_output_chars,
+            "max_output_tokens": request.budget.max_output_tokens,
+        },
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
@@ -55,14 +59,17 @@ class InMemoryInferenceCache:
     """Bounded in-memory cache that reconstructs and revalidates snapshot eligibility."""
 
     def __init__(self, *, max_entries: int = 128) -> None:
+        if max_entries < 1 or max_entries > 10_000:
+            raise ValueError("max_entries must be between 1 and 10,000.")
         self._max_entries = max_entries
         self._entries: dict[str, InferenceResponse] = {}
 
     def put(self, fingerprint: Sha256Digest, response: InferenceResponse) -> None:
         """Store validated provider response under canonical fingerprint."""
         if len(self._entries) >= self._max_entries and fingerprint not in self._entries:
-            oldest_key = next(iter(self._entries))
-            self._entries.pop(oldest_key, None)
+            oldest_key = next(iter(self._entries), None)
+            if oldest_key is not None:
+                self._entries.pop(oldest_key, None)
         self._entries[fingerprint] = response
 
     def get_validated(
@@ -77,6 +84,11 @@ class InMemoryInferenceCache:
         """Reconstruct current eligibility from snapshot and revalidate before returning."""
         cached = self._entries.get(fingerprint)
         if cached is None:
+            return None
+
+        total_cached_chars = sum(len(c.text) for c in cached.candidates)
+        if total_cached_chars > request.budget.max_output_chars:
+            self._entries.pop(fingerprint, None)
             return None
 
         try:

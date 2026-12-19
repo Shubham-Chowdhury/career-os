@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import email.message
 import json
 import urllib.error
 from io import BytesIO
@@ -98,9 +99,7 @@ def test_group_d_gemini_zero_cost_gate_and_endpoint_validation() -> None:
 
     # F-058: enabled=True without verified zero-cost gate still refuses to run
     snap = build_synthetic_disclosable_snapshot()
-    req = build_disclosable_inference_request(
-        snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS
-    )
+    req = build_disclosable_inference_request(snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS)
     prompt = render_inference_prompt(req)
     p_unverified = GeminiFreeTierProvider(
         config=GeminiFreeTierConfig(enabled=True),
@@ -177,7 +176,11 @@ def test_group_d_gemini_success_and_redirect_rejection() -> None:
 
     # HTTPError and URLError
     http_err = urllib.error.HTTPError(
-        "https://generativelanguage.googleapis.com", 429, "Too Many", {}, BytesIO()
+        "https://generativelanguage.googleapis.com",
+        429,
+        "Too Many",
+        email.message.Message(),
+        BytesIO(),
     )
     mock_opener.open.side_effect = http_err
     with patch(
@@ -340,7 +343,7 @@ def test_group_f_auth_rate_limit_and_fallback_cache_isolation() -> None:
                 "kind": "project_summary",
                 "subject_id": "proj_telemetry",
                 "fact_type": "project_summary",
-                "text": "Telemetry Core processes streaming metrics.",
+                "text": "Deterministic log aggregation pipeline in Python.",
                 "evidence_ids": ["ev_synth_01"],
                 "technologies": ["Python"],
                 "target_project_id": "proj_telemetry",
@@ -386,3 +389,348 @@ def test_group_f_auth_rate_limit_and_fallback_cache_isolation() -> None:
     assert t_429.calls == 3
     assert sleeps == [1.0, 2.0]
     assert res_429.metadata.used_fallback is True
+    assert res_429.metadata.requests_used == 3
+
+
+def test_group_g_adversarial_grounding_and_certification() -> None:
+    snap = build_synthetic_disclosable_snapshot(include_disclosable_cert=True)
+    req_proj = build_disclosable_inference_request(
+        snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS
+    )
+    req_bullet = build_disclosable_inference_request(
+        snap, task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION
+    )
+    req_cert = build_disclosable_inference_request(
+        snap, task_type=IntelligenceTaskType.CERTIFICATION_SUMMARY
+    )
+    fp_proj = compute_inference_fingerprint(
+        req_proj, provider=ProviderKind.GEMINI_FREE, model="gemini-2.5-flash", policy_version="1"
+    )
+    fp_bullet = compute_inference_fingerprint(
+        req_bullet, provider=ProviderKind.GEMINI_FREE, model="gemini-2.5-flash", policy_version="1"
+    )
+    fp_cert = compute_inference_fingerprint(
+        req_cert, provider=ProviderKind.GEMINI_FREE, model="gemini-2.5-flash", policy_version="1"
+    )
+    meta = InferenceProviderMetadata(
+        provider=ProviderKind.GEMINI_FREE,
+        model="gemini-2.5-flash",
+        prompt_version=req_proj.prompt_version,
+        output_schema_version=req_proj.output_schema_version,
+        sanitised_warnings=["Contact leak.meta@example.com"],
+    )
+
+    # 1. Controlled rendering mismatch & cross-project / superset rejections
+    bad_cands = [
+        CandidateAssertion(
+            assertion_id="bad_render",
+            kind="project_summary",
+            subject_id="proj_telemetry",
+            fact_type="project_summary",
+            factual_value="Synthetic Telemetry Pipeline",
+            text="Fabricated summary for Synthetic Telemetry Pipeline.",
+            evidence_ids=["ev_synth_01"],
+            technologies=["Python"],
+            target_project_id="proj_telemetry",
+        ),
+        CandidateAssertion(
+            assertion_id="cross_proj",
+            kind="project_summary",
+            subject_id="proj_telemetry",
+            fact_type="project_summary",
+            text="Deterministic log aggregation pipeline in Python.",
+            evidence_ids=["ev_synth_01"],
+            technologies=["Python"],
+            target_project_id="proj_other",
+        ),
+        CandidateAssertion(
+            assertion_id="bad_tech",
+            kind="project_summary",
+            subject_id="proj_telemetry",
+            fact_type="project_summary",
+            text="Deterministic log aggregation pipeline in Python.",
+            evidence_ids=["ev_synth_01"],
+            technologies=["Python", "Rust"],
+            target_project_id="proj_telemetry",
+        ),
+        CandidateAssertion(
+            assertion_id="bad_ev",
+            kind="project_summary",
+            subject_id="proj_telemetry",
+            fact_type="project_summary",
+            text="Deterministic log aggregation pipeline in Python.",
+            evidence_ids=["ev_synth_01", "ev_extra"],
+            technologies=["Python"],
+            target_project_id="proj_telemetry",
+        ),
+        CandidateAssertion(
+            assertion_id="bad_fact_type",
+            kind="project_summary",
+            subject_id="proj_telemetry",
+            fact_type="wrong_type",
+            text="Deterministic log aggregation pipeline in Python.",
+            evidence_ids=["ev_synth_01"],
+            technologies=["Python"],
+            target_project_id="proj_telemetry",
+        ),
+        CandidateAssertion(
+            assertion_id="bad_fact_val",
+            kind="project_summary",
+            subject_id="proj_telemetry",
+            fact_type="project_summary",
+            factual_value="Wrong Title",
+            text="Deterministic log aggregation pipeline in Python.",
+            evidence_ids=["ev_synth_01"],
+            technologies=["Python"],
+            target_project_id="proj_telemetry",
+        ),
+    ]
+    res_bad = validate_grounded_response(
+        InferenceResponse(
+            candidates=bad_cands,
+            missing_information=["leak.miss@example.com"],
+            warnings=["leak.warn@example.com"],
+            metadata=meta,
+        ),
+        request=req_proj,
+        snapshot=snap,
+        fingerprint=fp_proj,
+    )
+    assert res_bad.validated_claims == []
+    assert len(res_bad.rejected_claims) == len(bad_cands)
+    dumped = res_bad.model_dump_json()
+    assert "leak.meta@example.com" not in dumped
+    assert "leak.miss@example.com" not in dumped
+    assert "leak.warn@example.com" not in dumped
+
+    # 2. Valid controlled rendering for CAREER_BULLET_GENERATION (individual + team)
+    valid_bullet = CandidateAssertion(
+        assertion_id="ok_bullet",
+        kind="career_bullet",
+        subject_id="proj_telemetry",
+        fact_type="personal_contribution",
+        contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+        text="Implemented Synthetic Telemetry Pipeline using Python.",
+        evidence_ids=["ev_synth_01"],
+        technologies=["Python"],
+        target_project_id="proj_telemetry",
+    )
+    res_bullet = validate_grounded_response(
+        InferenceResponse(candidates=[valid_bullet], metadata=meta),
+        request=req_bullet,
+        snapshot=snap,
+        fingerprint=fp_bullet,
+    )
+    assert len(res_bullet.validated_claims) == 1
+
+    # Team/unspecified scope uses technology_usage controlled rendering
+    team_snap = snap.model_copy(
+        update={
+            "evidence": [
+                e.model_copy(update={"contribution_scope": ContributionScope.TEAM_CONTRIBUTION})
+                if e.id == "ev_synth_01"
+                else e
+                for e in snap.evidence
+            ]
+        }
+    )
+    req_team = build_disclosable_inference_request(
+        team_snap, task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION
+    )
+    valid_team = CandidateAssertion(
+        assertion_id="ok_team",
+        kind="career_bullet",
+        subject_id="proj_telemetry",
+        fact_type="technology_usage",
+        contribution_scope=ContributionScope.TEAM_CONTRIBUTION,
+        text="Project 'Synthetic Telemetry Pipeline' uses Python.",
+        evidence_ids=["ev_synth_01"],
+        technologies=["Python"],
+        target_project_id="proj_telemetry",
+    )
+    res_team = validate_grounded_response(
+        InferenceResponse(candidates=[valid_team], metadata=meta),
+        request=req_team,
+        snapshot=team_snap,
+        fingerprint=fp_bullet,
+    )
+    assert len(res_team.validated_claims) == 1
+
+    # 3. Valid CERTIFICATION_SUMMARY + wrong cert rejection
+    cert_ok = CandidateAssertion(
+        assertion_id="ok_cert",
+        kind="certification_summary",
+        subject_id="cert_synth_pub_01",
+        fact_type="certification_summary",
+        contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+        text=(
+            "Certification 'Synthetic Cloud Practitioner' issued by "
+            "Example Cloud Institute on 2026-06-15."
+        ),
+        evidence_ids=["ev_synth_cert_issuer"],
+    )
+    cert_wrong = cert_ok.model_copy(
+        update={"assertion_id": "bad_cert", "text": "Fabricated cert text."}
+    )
+    res_cert = validate_grounded_response(
+        InferenceResponse(candidates=[cert_ok, cert_wrong], metadata=meta),
+        request=req_cert,
+        snapshot=snap,
+        fingerprint=fp_cert,
+    )
+    assert len(res_cert.validated_claims) == 1
+    assert len(res_cert.rejected_claims) == 1
+
+
+def test_group_h_gemini_error_branches_and_transport() -> None:
+    snap = build_synthetic_disclosable_snapshot()
+    req = build_disclosable_inference_request(snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS)
+    prompt = render_inference_prompt(req)
+
+    # Empty credential rejected
+    with pytest.raises(InferenceError):
+        GeminiCredential("   ")
+
+    # Missing credential at generate()
+    p_nocred = GeminiFreeTierProvider(
+        config=_enabled_config(),
+        credential=None,
+        transport=_StubGeminiTransport([]),
+    )
+    with pytest.raises(InferenceError) as exc_nc:
+        p_nocred.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
+    assert exc_nc.value.code == "MISSING_CREDENTIALS"
+
+    # Non-dict JSON envelope, deep JSON, 404, 500, malformed retry-after, timeout, deadline
+    deep_json: Any = {"a": 1}
+    for _ in range(35):
+        deep_json = {"nested": deep_json}
+
+    for status, headers, body, expected_code in [
+        (404, {}, b"", "MODEL_UNAVAILABLE"),
+        (500, {}, b"", "PROVIDER_SERVER_ERROR"),
+        (200, {}, b"[]", "INVALID_PROVIDER_JSON"),
+        (200, {}, json.dumps(deep_json).encode("utf-8"), "INVALID_PROVIDER_JSON"),
+    ]:
+        p_err = GeminiFreeTierProvider(
+            config=_enabled_config(),
+            credential=GeminiCredential("k"),
+            transport=_StubGeminiTransport([(status, headers, body)]),
+            clock=lambda: 100.0,
+            sleeper=lambda _: None,
+        )
+        with pytest.raises(InferenceError) as exc_e:
+            p_err.generate(
+                req.model_copy(update={"budget": InferenceBudget(max_requests=1, max_retries=0)}),
+                rendered_prompt=prompt,
+                deadline_monotonic=200.0,
+            )
+        assert exc_e.value.code == expected_code
+        assert exc_e.value.requests_used == 1
+
+    # Malformed retry-after falls back to backoff; deadline exceeded stops retries
+    sleeps: list[float] = []
+    p_retry = GeminiFreeTierProvider(
+        config=_enabled_config(),
+        credential=GeminiCredential("k"),
+        transport=_StubGeminiTransport(
+            [(429, {"retry-after": "not-a-number"}, b""), (429, {}, b"")]
+        ),
+        clock=lambda: 100.0,
+        sleeper=sleeps.append,
+    )
+    with pytest.raises(InferenceError) as exc_dl:
+        p_retry.generate(
+            req.model_copy(
+                update={
+                    "budget": InferenceBudget(
+                        max_requests=2,
+                        max_retries=1,
+                        max_total_retry_wait_seconds=1.0,
+                    )
+                }
+            ),
+            rendered_prompt=prompt,
+            deadline_monotonic=101.5,
+        )
+    assert exc_dl.value.code == "PROVIDER_RATE_LIMITED"
+    assert sleeps == [1.0]
+
+    # Timeout from transport
+    class _TimeoutTransport:
+        def post_json(self, **kwargs: Any) -> tuple[int, dict[str, str], bytes]:
+            del kwargs
+            raise InferenceError("Timed out", code="PROVIDER_TIMEOUT")
+
+    p_to = GeminiFreeTierProvider(
+        config=_enabled_config(),
+        credential=GeminiCredential("k"),
+        transport=_TimeoutTransport(),
+        clock=lambda: 100.0,
+    )
+    with pytest.raises(InferenceError) as exc_to:
+        p_to.generate(
+            req.model_copy(update={"budget": InferenceBudget(max_requests=1, max_retries=0)}),
+            rendered_prompt=prompt,
+            deadline_monotonic=200.0,
+        )
+    assert exc_to.value.code == "PROVIDER_TIMEOUT"
+
+    # UrllibGeminiTransport 200 OK, response too large, and URLError
+    ut = UrllibGeminiTransport()
+    url_ep = "https://generativelanguage.googleapis.com/v1beta/models/x:generateContent"
+    ok_resp = MagicMock()
+    ok_resp.__enter__.return_value = ok_resp
+    ok_resp.status = 200
+    ok_resp.headers = {"Content-Type": "application/json"}
+    ok_resp.read.return_value = b'{"ok": true}'
+    mock_opener = MagicMock()
+    mock_opener.open.return_value = ok_resp
+    with patch(
+        "careeros.intelligence.gemini.urllib.request.build_opener",
+        return_value=mock_opener,
+    ):
+        st_ok, _, body_ok = ut.post_json(
+            url=url_ep,
+            api_key="k",
+            body={},
+            timeout_seconds=5.0,
+            max_response_bytes=100,
+        )
+        assert st_ok == 200
+        assert body_ok == b'{"ok": true}'
+
+    big_resp = MagicMock()
+    big_resp.__enter__.return_value = big_resp
+    big_resp.status = 200
+    big_resp.headers = {}
+    big_resp.read.return_value = b"x" * 101
+    mock_opener.open.return_value = big_resp
+    with patch(
+        "careeros.intelligence.gemini.urllib.request.build_opener",
+        return_value=mock_opener,
+    ):
+        with pytest.raises(InferenceError) as exc_big:
+            ut.post_json(
+                url=url_ep,
+                api_key="k",
+                body={},
+                timeout_seconds=5.0,
+                max_response_bytes=100,
+            )
+        assert exc_big.value.code == "RESPONSE_TOO_LARGE"
+
+    mock_opener.open.side_effect = urllib.error.URLError("unreachable")
+    with patch(
+        "careeros.intelligence.gemini.urllib.request.build_opener",
+        return_value=mock_opener,
+    ):
+        with pytest.raises(InferenceError) as exc_net:
+            ut.post_json(
+                url=url_ep,
+                api_key="k",
+                body={},
+                timeout_seconds=5.0,
+                max_response_bytes=100,
+            )
+        assert exc_net.value.code == "PROVIDER_TRANSPORT_ERROR"

@@ -28,7 +28,15 @@ from careeros.knowledge.enums import (
 from careeros.knowledge.privacy import project_public_knowledge
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 
-_DISALLOWED_STATES = frozenset({VerificationState.DISPUTED, VerificationState.REVOKED})
+_DISALLOWED_STATES = frozenset(
+    {
+        VerificationState.DISPUTED,
+        VerificationState.REVOKED,
+        VerificationState.UNKNOWN,
+        VerificationState.EXTRACTED,
+        VerificationState.INFERRED,
+    }
+)
 _ALLOWED_FACT_KEYS = frozenset(
     {"language", "framework", "topic", "license", "test_status", "ci_status", "runtime"}
 )
@@ -91,7 +99,6 @@ def _sanitise_fact_map(
         raw_val = " ".join(raw_facts[key].split())
         if not raw_val:
             continue
-        # Check sensitive content BEFORE truncation so truncation cannot hide a pattern
         assert_no_sensitive_content(raw_val, field_label=f"fact.{key}")
         out[key] = raw_val[: policy.max_fact_value_chars]
     return out
@@ -106,6 +113,19 @@ def _effective_contribution_scope(evidence_list: list[EvidenceRecord]) -> Contri
     return ContributionScope.UNSPECIFIED
 
 
+def _is_evidence_disclosable(ev: EvidenceRecord | None) -> bool:
+    if ev is None:
+        return False
+    return (
+        ev.is_current
+        and not ev.archived
+        and ev.ai_disclosure_allowed
+        and ev.verification_state not in _DISALLOWED_STATES
+        and ev.source_type != EvidenceSourceType.CERTIFICATE_DOCUMENT
+        and ev.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+    )
+
+
 def build_disclosable_inference_request(
     snapshot: KnowledgeSnapshot,
     *,
@@ -115,11 +135,7 @@ def build_disclosable_inference_request(
     budget: InferenceBudget | None = None,
     policy: AIDisclosurePolicy | None = None,
 ) -> InferenceRequest:
-    """Construct an allowlisted InferenceRequest strictly from effective public projections.
-
-    Enforces BOTH PUBLIC_APPROVED eligibility AND explicit `ai_disclosure_allowed=True`
-    on every underlying Project, Repository, Skill, Evidence, and Certification record.
-    """
+    """Construct an allowlisted, internally consistent InferenceRequest."""
     active_policy = policy or AIDisclosurePolicy()
     active_budget = budget or InferenceBudget()
     active_prefs = preferences or PermittedCareerPreferences()
@@ -136,140 +152,136 @@ def build_disclosable_inference_request(
     approved_certs: list[ApprovedCertificationContext] = []
     allowed_evidence_ids: set[str] = set()
 
-    for pub_p in public_proj.projects[: active_policy.max_projects]:
-        raw_p = projects_by_id[pub_p.id]
-        if not raw_p.ai_disclosure_allowed or raw_p.archived or raw_p.excluded:
-            continue
-        if any(
-            (not repos_by_id[rid].ai_disclosure_allowed or repos_by_id[rid].archived)
-            for rid in raw_p.repo_ids
-        ):
-            continue
-
-        assert_no_sensitive_content(pub_p.title, field_label="project.title")
-        if pub_p.summary is not None:
-            assert_no_sensitive_content(pub_p.summary, field_label="project.summary")
-        for url in pub_p.public_repo_urls:
-            assert_no_sensitive_content(url, field_label="project.public_repo_url")
-
-        # Use public_proj's already-approved skill names, plus AI disclosure & archival checks
-        approved_skill_names: list[str] = []
-        project_ev_set: set[str] = set()
-        for skill_name in pub_p.skills:
-            skill_rec = skills_by_name.get(skill_name)
-            if (
-                skill_rec is not None
-                and not skill_rec.archived
-                and skill_rec.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
-                and skill_rec.ai_disclosure_allowed
-            ):
-                assert_no_sensitive_content(skill_rec.name, field_label="skill.name")
-                approved_skill_names.append(skill_rec.name)
-                project_ev_set.update(skill_rec.evidence_ids)
-
-        for sid in raw_p.skill_ids:
-            s_obj = skills_by_id.get(sid)
-            if (
-                s_obj is not None
-                and s_obj.ai_disclosure_allowed
-                and not s_obj.archived
-                and s_obj.name in approved_skill_names
-            ):
-                project_ev_set.update(s_obj.evidence_ids)
-
-        for feat in snapshot.project_features:
-            if (
-                feat.project_id == raw_p.id
-                and feat.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
-                and feat.ai_disclosure_allowed
-            ):
-                project_ev_set.update(feat.evidence_ids)
-
-        for claim in snapshot.claims:
-            if (
-                claim.entity_id == raw_p.id
-                and claim.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
-                and claim.ai_disclosure_allowed
-            ):
-                project_ev_set.update(claim.evidence_ids)
-
-        repo_nodes = {repos_by_id[rid].github_node_id for rid in raw_p.repo_ids}
-        for ev_item in snapshot.evidence:
-            if ev_item.stable_source_id in repo_nodes:
-                project_ev_set.add(ev_item.id)
-
-        project_ev_recs: list[EvidenceRecord] = []
-        for eid in sorted(project_ev_set):
-            ev = evidence_by_id.get(eid)
-            if (
-                ev is None
-                or not ev.is_current
-                or ev.archived
-                or not ev.ai_disclosure_allowed
-                or ev.verification_state in _DISALLOWED_STATES
-                or ev.source_type == EvidenceSourceType.CERTIFICATE_DOCUMENT
-                or ev.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+    if task_type != IntelligenceTaskType.CERTIFICATION_SUMMARY:
+        for pub_p in public_proj.projects[: active_policy.max_projects]:
+            raw_p = projects_by_id[pub_p.id]
+            if not raw_p.ai_disclosure_allowed or raw_p.archived or raw_p.excluded:
+                continue
+            if any(
+                (not repos_by_id[rid].ai_disclosure_allowed or repos_by_id[rid].archived)
+                for rid in raw_p.repo_ids
             ):
                 continue
-            project_ev_recs.append(ev)
-            allowed_evidence_ids.add(eid)
 
-        approved_projects.append(
-            ApprovedProjectContext(
-                project_id=pub_p.id,
-                title=pub_p.title,
-                summary=pub_p.summary,
-                contribution_scope=_effective_contribution_scope(project_ev_recs),
-                technologies=sorted(set(approved_skill_names)),
-                public_repo_urls=list(pub_p.public_repo_urls),
-                evidence_ids=[ev.id for ev in project_ev_recs],
+            assert_no_sensitive_content(pub_p.title, field_label="project.title")
+            if pub_p.summary is not None:
+                assert_no_sensitive_content(pub_p.summary, field_label="project.summary")
+            for url in pub_p.public_repo_urls:
+                assert_no_sensitive_content(url, field_label="project.public_repo_url")
+
+            approved_skill_names: list[str] = []
+            project_ev_set: set[str] = set()
+            for skill_name in pub_p.skills:
+                skill_rec = skills_by_name.get(skill_name)
+                if (
+                    skill_rec is not None
+                    and not skill_rec.archived
+                    and skill_rec.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+                    and skill_rec.ai_disclosure_allowed
+                ):
+                    assert_no_sensitive_content(skill_rec.name, field_label="skill.name")
+                    approved_skill_names.append(skill_rec.name)
+                    project_ev_set.update(skill_rec.evidence_ids)
+
+            for sid in raw_p.skill_ids:
+                s_obj = skills_by_id.get(sid)
+                if (
+                    s_obj is not None
+                    and s_obj.ai_disclosure_allowed
+                    and not s_obj.archived
+                    and s_obj.name in approved_skill_names
+                ):
+                    project_ev_set.update(s_obj.evidence_ids)
+
+            for feat in snapshot.project_features:
+                if (
+                    feat.project_id == raw_p.id
+                    and not feat.archived
+                    and feat.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+                    and feat.ai_disclosure_allowed
+                ):
+                    project_ev_set.update(feat.evidence_ids)
+
+            for claim in snapshot.claims:
+                if (
+                    claim.entity_id == raw_p.id
+                    and not claim.archived
+                    and claim.verification_state not in _DISALLOWED_STATES
+                    and claim.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+                    and claim.ai_disclosure_allowed
+                ):
+                    project_ev_set.update(claim.evidence_ids)
+
+            repo_nodes = {repos_by_id[rid].github_node_id for rid in raw_p.repo_ids}
+            for ev_item in snapshot.evidence:
+                if ev_item.stable_source_id in repo_nodes:
+                    project_ev_set.add(ev_item.id)
+
+            project_ev_recs = [
+                evidence_by_id[eid]
+                for eid in sorted(project_ev_set)
+                if _is_evidence_disclosable(evidence_by_id.get(eid))
+            ]
+            allowed_evidence_ids.update(ev.id for ev in project_ev_recs)
+            approved_projects.append(
+                ApprovedProjectContext(
+                    project_id=pub_p.id,
+                    title=pub_p.title,
+                    summary=pub_p.summary,
+                    contribution_scope=_effective_contribution_scope(project_ev_recs),
+                    technologies=sorted(set(approved_skill_names)),
+                    public_repo_urls=list(pub_p.public_repo_urls),
+                    evidence_ids=[ev.id for ev in project_ev_recs],
+                )
             )
-        )
-
-    for pub_c in public_proj.certifications[: active_policy.max_certifications]:
-        raw_c = certs_by_id[pub_c.id]
-        if not raw_c.ai_disclosure_allowed or raw_c.archived:
-            continue
-        assert_no_sensitive_content(pub_c.title, field_label="certification.title")
-        assert_no_sensitive_content(pub_c.issuer, field_label="certification.issuer")
-        cert_ev_ids: list[str] = []
-        for eid in sorted(raw_c.evidence_ids):
-            ev = evidence_by_id.get(eid)
+    else:
+        for pub_c in public_proj.certifications[: active_policy.max_certifications]:
+            raw_c = certs_by_id[pub_c.id]
             if (
-                ev is None
-                or not ev.is_current
-                or ev.archived
-                or not ev.ai_disclosure_allowed
-                or ev.verification_state in _DISALLOWED_STATES
-                or ev.source_type == EvidenceSourceType.CERTIFICATE_DOCUMENT
-                or ev.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+                not raw_c.ai_disclosure_allowed
+                or raw_c.archived
+                or raw_c.verification_state in _DISALLOWED_STATES
             ):
                 continue
-            cert_ev_ids.append(eid)
-            allowed_evidence_ids.add(eid)
-        approved_certs.append(
-            ApprovedCertificationContext(
-                cert_id=raw_c.id,
-                title=raw_c.title,
-                issuer=raw_c.issuer,
-                issue_date=raw_c.issue_date,
-                expiry_date=raw_c.expiry_date,
-                evidence_ids=cert_ev_ids,
+            assert_no_sensitive_content(pub_c.title, field_label="certification.title")
+            assert_no_sensitive_content(pub_c.issuer, field_label="certification.issuer")
+            cert_ev_ids = [
+                eid
+                for eid in sorted(raw_c.evidence_ids)
+                if _is_evidence_disclosable(evidence_by_id.get(eid))
+            ]
+            allowed_evidence_ids.update(cert_ev_ids)
+            approved_certs.append(
+                ApprovedCertificationContext(
+                    cert_id=raw_c.id,
+                    title=raw_c.title,
+                    issuer=raw_c.issuer,
+                    issue_date=raw_c.issue_date,
+                    expiry_date=raw_c.expiry_date,
+                    evidence_ids=cert_ev_ids,
+                )
             )
-        )
+
+    kept_evidence_ids = sorted(allowed_evidence_ids)[: active_policy.max_evidence]
+    kept_set = set(kept_evidence_ids)
+
+    # Ensure max_evidence truncation never leaves dangling evidence_ids on projects or certs
+    approved_projects = [
+        p.model_copy(update={"evidence_ids": [eid for eid in p.evidence_ids if eid in kept_set]})
+        for p in approved_projects
+    ]
+    approved_certs = [
+        c.model_copy(update={"evidence_ids": [eid for eid in c.evidence_ids if eid in kept_set]})
+        for c in approved_certs
+    ]
 
     approved_evidence: list[ApprovedEvidenceFact] = []
-    for eid in sorted(allowed_evidence_ids)[: active_policy.max_evidence]:
+    for eid in kept_evidence_ids:
         ev = evidence_by_id[eid]
         facts = _sanitise_fact_map(ev.manifest_facts, policy=active_policy)
         assert_no_sensitive_content(ev.stable_source_id, field_label="evidence.stable_source_id")
         techs = sorted(
-            {
-                t
-                for proj in approved_projects
-                if eid in proj.evidence_ids
-                for t in proj.technologies
-            }
+            {t for proj in approved_projects if eid in proj.evidence_ids for t in proj.technologies}
         )
         approved_evidence.append(
             ApprovedEvidenceFact(

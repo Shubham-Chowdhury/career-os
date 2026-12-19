@@ -92,10 +92,7 @@ class DeterministicFallbackProvider:
             tech_str = ", ".join(proj.technologies) if proj.technologies else "documented stack"
             is_individual = proj.contribution_scope == ContributionScope.INDIVIDUAL_CONTRIBUTION
             if request.task_type == IntelligenceTaskType.PROJECT_ANALYSIS:
-                summary = (
-                    proj.summary
-                    or f"Project '{proj.title}' documented with {tech_str}."
-                )
+                summary = proj.summary or f"Project '{proj.title}' documented with {tech_str}."
                 candidates.append(
                     CandidateAssertion(
                         assertion_id=f"det_sum_{proj.project_id}",

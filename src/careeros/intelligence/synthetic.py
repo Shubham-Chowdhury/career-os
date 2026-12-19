@@ -5,8 +5,10 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 
 from careeros.knowledge.demo import build_synthetic_demo_snapshot
-from careeros.knowledge.entities import ApprovalRecord, CertificationRecord
+from careeros.knowledge.entities import ApprovalRecord, CertificationRecord, EvidenceRecord
 from careeros.knowledge.enums import (
+    ContributionScope,
+    EvidenceSourceType,
     PrivacyClassification,
     ProvenanceSource,
     PublicationDestination,
@@ -70,12 +72,20 @@ def build_synthetic_disclosable_snapshot(
 
     certs = list(base.certifications)
     if include_disclosable_cert:
-        ev_cert_pub = evidence[0].model_copy(
-            update={
-                "id": "ev_synth_cert_pub",
-                "ai_disclosure_allowed": True,
-                "privacy_tier": PrivacyClassification.PUBLIC_APPROVED,
-            }
+        ev_cert_pub = EvidenceRecord(
+            id="ev_synth_cert_issuer",
+            source_type=EvidenceSourceType.CREDENTIAL_ISSUER,
+            stable_source_id="issuer:synthetic-guild:cred-01",
+            source_digest="sha256:" + ("c" * 64),
+            observed_at=ts,
+            extraction_method="issuer_api",
+            verification_state=VerificationState.ISSUER_VERIFIED,
+            contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+            privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+            ai_disclosure_allowed=True,
+            provenance=ProvenanceSource.OWNER_MANUAL,
+            created_at=ts,
+            updated_at=ts,
         )
         evidence.append(ev_cert_pub)
         certs.append(
@@ -90,8 +100,8 @@ def build_synthetic_disclosable_snapshot(
                 issuer="Synthetic Engineering Guild",
                 issue_date=date(2026, 6, 1),
                 expiry_date=date(2028, 6, 1),
-                verification_state=VerificationState.OWNER_CONFIRMED,
-                evidence_ids=["ev_synth_cert_pub"],
+                verification_state=VerificationState.ISSUER_VERIFIED,
+                evidence_ids=["ev_synth_cert_issuer"],
             )
         )
 

@@ -297,30 +297,50 @@ class GeminiFreeTierProvider:
         for attempt in range(max_attempts):
             remaining = deadline_monotonic - self._clock()
             if remaining <= 0:
-                raise InferenceError("Inference deadline expired.", code="PROVIDER_TIMEOUT")
+                raise InferenceError(
+                    "Inference deadline expired.",
+                    code="PROVIDER_TIMEOUT",
+                    requests_used=requests_used,
+                )
 
             timeout = min(request.budget.request_timeout_seconds, remaining)
             requests_used += 1
             cred_header = self._credential.header_value()
-            status, headers, raw_body = self._transport.post_json(
-                url=url,
-                api_key=cred_header,
-                body=body,
-                timeout_seconds=timeout,
-                max_response_bytes=max_wire,
-            )
+            try:
+                status, headers, raw_body = self._transport.post_json(
+                    url=url,
+                    api_key=cred_header,
+                    body=body,
+                    timeout_seconds=timeout,
+                    max_response_bytes=max_wire,
+                )
+            except InferenceError as exc:
+                raise InferenceError(
+                    exc.message,
+                    code=exc.code,
+                    requests_used=requests_used,
+                ) from None
 
             if status in {401, 403}:
-                raise InferenceError("Gemini authentication failed.", code="PROVIDER_AUTH_ERROR")
+                raise InferenceError(
+                    "Gemini authentication failed.",
+                    code="PROVIDER_AUTH_ERROR",
+                    requests_used=requests_used,
+                )
             if status == 404:
                 raise InferenceError(
                     "Configured Gemini model unavailable.",
                     code="MODEL_UNAVAILABLE",
+                    requests_used=requests_used,
                 )
             if status == 429 or status >= 500:
                 if attempt + 1 >= max_attempts:
                     code = "PROVIDER_RATE_LIMITED" if status == 429 else "PROVIDER_SERVER_ERROR"
-                    raise InferenceError("Gemini free-tier request failed.", code=code)
+                    raise InferenceError(
+                        "Gemini free-tier request failed.",
+                        code=code,
+                        requests_used=requests_used,
+                    )
                 wait = request.budget.base_backoff_seconds * (2**attempt)
                 if "retry-after" in headers:
                     try:
@@ -334,37 +354,59 @@ class GeminiFreeTierProvider:
                     or self._clock() + wait >= deadline_monotonic
                 ):
                     code = "PROVIDER_RATE_LIMITED" if status == 429 else "PROVIDER_SERVER_ERROR"
-                    raise InferenceError("Retry wait budget exceeded.", code=code)
+                    raise InferenceError(
+                        "Retry wait budget exceeded.",
+                        code=code,
+                        requests_used=requests_used,
+                    )
                 total_waited += wait
                 self._sleeper(wait)
                 continue
             if status != 200:
-                raise InferenceError(f"Gemini returned HTTP {status}.", code="PROVIDER_HTTP_ERROR")
+                raise InferenceError(
+                    f"Gemini returned HTTP {status}.",
+                    code="PROVIDER_HTTP_ERROR",
+                    requests_used=requests_used,
+                )
 
-            envelope = _strict_json_loads(raw_body)
+            try:
+                envelope = _strict_json_loads(raw_body)
+            except InferenceError as exc:
+                raise InferenceError(
+                    exc.message, code=exc.code, requests_used=requests_used
+                ) from None
             candidates_raw = envelope.get("candidates")
             if not isinstance(candidates_raw, list) or not candidates_raw:
                 raise InferenceError(
-                    "Gemini returned no candidates.", code="EMPTY_PROVIDER_RESPONSE"
+                    "Gemini returned no candidates.",
+                    code="EMPTY_PROVIDER_RESPONSE",
+                    requests_used=requests_used,
                 )
             first = candidates_raw[0]
             if not isinstance(first, dict):
                 raise InferenceError(
                     "Gemini candidate entry must be an object.",
                     code="INVALID_PROVIDER_JSON",
+                    requests_used=requests_used,
                 )
             finish_reason = str(first.get("finishReason", ""))
             if finish_reason == "SAFETY":
-                raise InferenceError("Gemini blocked response for safety.", code="SAFETY_BLOCKED")
+                raise InferenceError(
+                    "Gemini blocked response for safety.",
+                    code="SAFETY_BLOCKED",
+                    requests_used=requests_used,
+                )
             if finish_reason == "MAX_TOKENS":
                 raise InferenceError(
                     "Gemini response truncated at token limit.",
                     code="TRUNCATED_RESPONSE",
+                    requests_used=requests_used,
                 )
             if finish_reason != "STOP":
                 raise InferenceError(
                     "Gemini returned unsupported finishReason.",
                     code="UNSUPPORTED_FINISH_REASON",
+                    requests_used=requests_used,
                 )
 
             content_obj = first.get("content")
@@ -372,31 +414,41 @@ class GeminiFreeTierProvider:
                 raise InferenceError(
                     "Gemini candidate missing content object.",
                     code="INVALID_PROVIDER_JSON",
+                    requests_used=requests_used,
                 )
             content_parts = content_obj.get("parts")
             if not isinstance(content_parts, list) or len(content_parts) != 1:
                 raise InferenceError(
                     "Gemini candidate must contain exactly one content part.",
                     code="INVALID_PROVIDER_JSON",
+                    requests_used=requests_used,
                 )
             first_part = content_parts[0]
             if not isinstance(first_part, dict) or not isinstance(first_part.get("text"), str):
                 raise InferenceError(
                     "Gemini content part must contain string text.",
                     code="INVALID_PROVIDER_JSON",
+                    requests_used=requests_used,
                 )
             inner_text = first_part["text"]
             if len(inner_text) > request.budget.max_output_chars:
                 raise InferenceError(
                     "Gemini output text exceeded max_output_chars.",
                     code="RESPONSE_TOO_LARGE",
+                    requests_used=requests_used,
                 )
 
-            inner_obj = _strict_json_loads(inner_text.encode("utf-8"))
+            try:
+                inner_obj = _strict_json_loads(inner_text.encode("utf-8"))
+            except InferenceError as exc:
+                raise InferenceError(
+                    exc.message, code=exc.code, requests_used=requests_used
+                ) from None
             if inner_obj.get("output_schema_version") != request.output_schema_version:
                 raise InferenceError(
                     "Gemini output_schema_version mismatch.",
                     code="SCHEMA_VERSION_MISMATCH",
+                    requests_used=requests_used,
                 )
 
             raw_candidates_list = inner_obj.get("candidates")
@@ -404,6 +456,7 @@ class GeminiFreeTierProvider:
                 raise InferenceError(
                     "Gemini inner candidates must be a list.",
                     code="INVALID_PROVIDER_JSON",
+                    requests_used=requests_used,
                 )
             missing_raw = inner_obj.get("missing_information", [])
             if not isinstance(missing_raw, list) or not all(
@@ -412,6 +465,7 @@ class GeminiFreeTierProvider:
                 raise InferenceError(
                     "Gemini missing_information must be a list of strings.",
                     code="INVALID_PROVIDER_JSON",
+                    requests_used=requests_used,
                 )
 
             try:
@@ -422,6 +476,7 @@ class GeminiFreeTierProvider:
                 raise InferenceError(
                     "Gemini candidate failed schema validation.",
                     code="INVALID_PROVIDER_JSON",
+                    requests_used=requests_used,
                 ) from None
 
             return InferenceResponse(

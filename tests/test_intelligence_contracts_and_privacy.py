@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from io import StringIO
 
 import pytest
@@ -23,8 +24,11 @@ from careeros.intelligence.disclosure import (
     build_disclosable_inference_request,
 )
 from careeros.intelligence.models import (
+    ApprovedCertificationContext,
+    ApprovedProjectContext,
     InferenceBudget,
     InferenceProviderMetadata,
+    InferenceRequest,
     InferenceResponse,
     IntelligenceTaskType,
     PermittedCareerPreferences,
@@ -133,9 +137,7 @@ def test_group_b_sensitive_canaries_blocked_before_truncation(canary: str) -> No
         else a
         for a in snap.approvals
     ]
-    poisoned = snap.model_copy(
-        update={"projects": updated_projects, "approvals": fresh_approvals}
-    )
+    poisoned = snap.model_copy(update={"projects": updated_projects, "approvals": fresh_approvals})
     with pytest.raises(PrivacyViolationError):
         build_disclosable_inference_request(
             poisoned, task_type=IntelligenceTaskType.PROJECT_ANALYSIS
@@ -294,9 +296,7 @@ def test_group_h_cache_revalidates_destination_and_disclosure_revocation() -> No
 
     # Preference change alters fingerprint
     fp_pref = compute_inference_fingerprint(
-        req.model_copy(
-            update={"preferences": PermittedCareerPreferences(preference_version="v2")}
-        ),
+        req.model_copy(update={"preferences": PermittedCareerPreferences(preference_version="v2")}),
         provider=ProviderKind.DETERMINISTIC,
         model=DeterministicFallbackProvider.MODEL_ID,
         policy_version="2026.12.20",
@@ -333,3 +333,122 @@ def test_group_i_cli_intelligence_demo_and_error() -> None:
     rc_bad = cli_main(["intelligence"], stdout=out_bad, stderr=StringIO())
     assert rc_bad == 2
     assert json.loads(out_bad.getvalue())["error_code"] == "INPUT_VALIDATION_ERROR"
+
+
+def test_group_j_cache_bounds_eviction_budget_and_fallback_branches() -> None:
+    with pytest.raises(ValueError):
+        InMemoryInferenceCache(max_entries=0)
+    with pytest.raises(ValueError):
+        InMemoryInferenceCache(max_entries=10_001)
+
+    snap = build_synthetic_disclosable_snapshot(include_disclosable_cert=True)
+    req_proj = build_disclosable_inference_request(
+        snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS
+    )
+    req_bullet = build_disclosable_inference_request(
+        snap, task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION
+    )
+    req_cert = build_disclosable_inference_request(
+        snap, task_type=IntelligenceTaskType.CERTIFICATION_SUMMARY
+    )
+
+    prompt_proj = render_inference_prompt(req_proj)
+    prompt_bullet = render_inference_prompt(req_bullet)
+    prompt_cert = render_inference_prompt(req_cert)
+
+    fb = DeterministicFallbackProvider()
+    res_proj = fb.generate(req_proj, rendered_prompt=prompt_proj, deadline_monotonic=9999999999.0)
+    res_bullet = fb.generate(
+        req_bullet, rendered_prompt=prompt_bullet, deadline_monotonic=9999999999.0
+    )
+
+    fp_proj = compute_inference_fingerprint(
+        req_proj, provider=ProviderKind.DETERMINISTIC, model="det", policy_version="2026.12.20"
+    )
+    fp_bullet = compute_inference_fingerprint(
+        req_bullet, provider=ProviderKind.DETERMINISTIC, model="det", policy_version="2026.12.20"
+    )
+    assert fp_proj != fp_bullet
+
+    # Budget changes fingerprint
+    req_small_budget = req_proj.model_copy(update={"budget": InferenceBudget(max_output_chars=256)})
+    fp_small = compute_inference_fingerprint(
+        req_small_budget,
+        provider=ProviderKind.DETERMINISTIC,
+        model="det",
+        policy_version="2026.12.20",
+    )
+    assert fp_small != fp_proj
+
+    cache = InMemoryInferenceCache(max_entries=1)
+    cache.put(fp_proj, res_proj)
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is not None
+
+    # Evicts oldest when max_entries=1
+    cache.put(fp_bullet, res_bullet)
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is None
+    assert cache.get_validated(fp_bullet, request=req_bullet, snapshot=snap) is not None
+
+    # Oversized cached output is evicted when validated against tighter budget
+    big_claim = res_proj.candidates[0].model_copy(update={"text": "x" * 300})
+    res_big = res_proj.model_copy(update={"candidates": [big_claim]})
+    cache.put(fp_small, res_big)
+    assert cache.get_validated(fp_small, request=req_small_budget, snapshot=snap) is None
+
+    # Sensitive/rejected cached entry is rejected and evicted (returns None)
+    secret_claim = res_proj.candidates[0].model_copy(update={"text": "leak@example.com"})
+    res_secret = res_proj.model_copy(update={"candidates": [secret_claim]})
+    cache.put(fp_proj, res_secret)
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is None
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is None
+
+    # Fallback branches: missing project summary, missing project evidence, missing cert evidence
+    empty_proj_req = InferenceRequest(
+        task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
+        approved_projects=[
+            ApprovedProjectContext(
+                project_id="p_no_sum",
+                title="No Summary",
+                summary=None,
+                technologies=["Python"],
+                evidence_ids=["ev_1"],
+            ),
+            ApprovedProjectContext(
+                project_id="p_no_ev",
+                title="No Evidence",
+                summary="Has summary",
+                technologies=["Python"],
+                evidence_ids=[],
+            ),
+        ],
+    )
+    fb_proj = fb.generate(
+        empty_proj_req,
+        rendered_prompt=render_inference_prompt(empty_proj_req),
+        deadline_monotonic=9999999999.0,
+    )
+    assert len(fb_proj.candidates) == 1
+    assert "p_no_ev" in fb_proj.missing_information[0]
+
+    fb_cert = fb.generate(req_cert, rendered_prompt=prompt_cert, deadline_monotonic=9999999999.0)
+    assert len(fb_cert.candidates) == 1
+
+    no_ev_cert_req = InferenceRequest(
+        task_type=IntelligenceTaskType.CERTIFICATION_SUMMARY,
+        approved_certifications=[
+            ApprovedCertificationContext(
+                cert_id="c_no_ev",
+                title="Cert",
+                issuer="Issuer",
+                issue_date=date(2026, 1, 1),
+                evidence_ids=[],
+            )
+        ],
+    )
+    fb_no_cert_ev = fb.generate(
+        no_ev_cert_req,
+        rendered_prompt=render_inference_prompt(no_ev_cert_req),
+        deadline_monotonic=9999999999.0,
+    )
+    assert fb_no_cert_ev.candidates == []
+    assert len(fb_no_cert_ev.missing_information) == 1

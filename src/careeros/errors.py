@@ -77,6 +77,16 @@ class InferenceError(CareerOSError):
 
     default_code = "INFERENCE_ERROR"
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        requests_used: int = 0,
+    ) -> None:
+        super().__init__(message, code=code)
+        self.requests_used = requests_used
+
 
 class VaultUninitializedError(StorageError):
     """Raised when a prepared vault store has no CareerOS state files yet."""

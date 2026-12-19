@@ -87,6 +87,7 @@ def run_grounded_intelligence(
     used_fallback = False
     warnings: list[str] = []
     active_fp = primary_fp
+    primary_requests_used = 0
 
     try:
         raw_response = active_primary.generate(
@@ -98,6 +99,8 @@ def run_grounded_intelligence(
         if isinstance(active_primary, DeterministicFallbackProvider):
             raise
         code = exc.code if isinstance(exc, InferenceError) else "INVALID_PROVIDER_PAYLOAD"
+        if isinstance(exc, InferenceError):
+            primary_requests_used = exc.requests_used
         used_fallback = True
         warnings.append(f"Primary provider unavailable ({code}); used deterministic fallback.")
         raw_response = active_fallback.generate(
@@ -115,7 +118,11 @@ def run_grounded_intelligence(
 
     if used_fallback:
         updated_meta = raw_response.metadata.model_copy(
-            update={"used_fallback": True, "sanitised_warnings": warnings}
+            update={
+                "used_fallback": True,
+                "requests_used": primary_requests_used,
+                "sanitised_warnings": warnings,
+            }
         )
         raw_response = raw_response.model_copy(
             update={"metadata": updated_meta, "warnings": [*raw_response.warnings, *warnings]}

@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 008-A1 — INTELLIGENCE FOUNDATION CORRECTION AND SECURITY HARDENING`
-**Current Phase:** `Phase 5 — AI Intelligence Foundation (MOD-04: T-501, T-502)` (**`CI #35` Failed on `InferenceProvider` Export & Mypy Duplicate Module; `F-047`–`F-059` IMPLEMENTED — AWAITING CLOUD VERIFICATION IN `CI #36`**)
+**Last Reviewed Prompt:** `PROMPT 008-A2 — INTELLIGENCE QUALITY-GATE CLOSURE AND FACTUAL GROUNDING`
+**Current Phase:** `Phase 5 — AI Intelligence Foundation (MOD-04: T-501, T-502)` (**`CI #36` Verified `230` Passing Tests; `008-A2` `FIX-001`–`FIX-006` IMPLEMENTED — AWAITING CLOUD VERIFICATION IN `CI #37`; `CP-5` NOT YET COMPLETE**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -77,7 +77,13 @@
 ## 2D. AI Intelligence Foundation (`T-501`, `T-502`, `MOD-04`)
 
 - **Hosted CI #35 (`ec053ee4b60f237de01ed61dbafef1f9fbd73a52`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50530814832 (`23` locked packages & Docker build passed; failed on `InferenceProvider` vs `IntelligenceProvider` import error, mypy duplicate test module import, Ruff `F401`/`I001`/format, and CLI smoke `ImportError`).
-- **Prompt 008-A1 (`F-047`–`F-059`, IMPLEMENTED / AWAITING CLOUD VERIFICATION):** Fixed `IntelligenceProvider` export (`__init__.py`), eliminated cross-test import via `synthetic.py` (`build_synthetic_disclosable_snapshot` recomputing approval digests), added structured grounding & qualitative/personal-contribution enforcement (`grounding.py`, `fallback.py`), full entity `ai_disclosure_allowed` + `_ALLOWED_FACT_KEYS` + pre-truncation canary checks (`disclosure.py`), current-state cache revalidation (`cache.py`), `_NoRedirectHandler` + zero-cost activation gates + strict JSON depth/finishReason checks (`gemini.py`), and provider-bound fallback cache isolation (`service.py`).
+- **Hosted CI #36 (`8a8948d6599367722e023177de818f8dcf90b780`, FAILED on mypy/format/coverage gates):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50532578262 — `230` pytest tests passed in `24.44s` (`0` failed, all `8` Docker certificate tests passed), Ruff lint passed, `93.59%` aggregate protected coverage (`94%` overall), CLI smoke passed. Failed on: `1` mypy `HTTPError` header type error in `tests/test_intelligence_gemini_and_grounding.py`, `4` files Ruff formatting, and `4` intelligence modules `< 90%` (`cache.py` `83.33%`, `fallback.py` `86.67%`, `gemini.py` `80.85%`, `grounding.py` `89.87%`).
+- **Prompt 008-A2 (`FIX-001`–`FIX-006`, IMPLEMENTED / AWAITING CLOUD VERIFICATION IN `CI #37`):**
+  - `FIX-001`: Fixed `urllib.error.HTTPError` headers type (`email.message.Message()`).
+  - `FIX-002`: Applied Ruff formatting across `disclosure.py`, `fallback.py`, `test_intelligence_contracts_and_privacy.py`, and `test_intelligence_gemini_and_grounding.py`.
+  - `FIX-003` & `FIX-004`: Replaced keyword-only grounding with strict `AuthoritativeFact` + controlled rendering validation in `grounding.py` (separating provider proposal -> validated structured fact -> controlled rendering -> owner-approved claim; scrubbing `warnings` and `metadata.sanitised_warnings`), separated `CERTIFICATION_SUMMARY` vs project least-disclosure + aligned `_DISALLOWED_STATES`/`archived`/no dangling `evidence_ids` in `disclosure.py`, and updated `synthetic.py` `cert_synth_pub_01` to use `EvidenceSourceType.CREDENTIAL_ISSUER` (`VerificationState.ISSUER_VERIFIED`).
+  - `FIX-005`: Added `max_entries` bounds (`1..10_000`), safe eviction, budget binding in `compute_inference_fingerprint`, and output-char budget enforcement on `InMemoryInferenceCache.get_validated`; preserved failed primary `requests_used` on `InferenceError` across fallback in `gemini.py`/`service.py`.
+  - `FIX-006`: Added unit & adversarial tests targeting `>= 90%` coverage on `cache.py`, `fallback.py`, `gemini.py`, and `grounding.py`. `CP-5` remains pending until `CI #37` passes and `T-503`/`T-504` are completed.
 
 ---
 
