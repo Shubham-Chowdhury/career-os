@@ -103,3 +103,11 @@ sequenceDiagram
         end
     end
 ```
+
+---
+
+## Durable Vault & GitHub Git Data Transaction (`Prompt 006`)
+
+- **`VaultStorage` (`src/careeros/vault/store.py`):** Revision-checked persistence interface (`load_bundle`, `commit_bundle`) implemented by `InMemoryVaultStorage`, `FileVaultStorage` (for isolated Linux CI tests), and `GitHubVaultStorage` (`src/careeros/vault/github_store.py`).
+- **Atomic GitHub Commit Semantics:** `GitHubVaultStorage.commit_bundle()` reads from an immutable commit SHA, detects unchanged canonical data, creates a single tree (`POST /git/trees` with `base_tree` to preserve `certificates/raw/`), creates one commit (`POST /git/commits`), and updates the branch ref with `PATCH /git/refs/heads/{branch}` (`force: false`). `409`/`422` conflicts raise `StaleRevisionError`; ambiguous network failures re-read the authoritative branch ref before deciding.
+- **Orchestrator (`src/careeros/vault/orchestrator.py`):** `run_vault_collection_cycle()` loads `VaultStateBundle`, evaluates `evaluate_reconciliation_due()`, executes `GitHubCollector`, and commits updated state atomically.

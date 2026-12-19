@@ -67,3 +67,6 @@
 
 - **CI #20 (`7628a105ff599aef6cf76f16b0bd8f4f76d0200b`):** `133 passed, 1 warning in 1.37s`, `92%` overall combined coverage (`change_detection.py` `100%`, `knowledge/storage.py` `99%`, `collectors/models.py` `92%`, `collectors/github.py` `88%`, `collectors/transport.py` `86%`).
 - **`Prompt 005-D` Coverage Enforcement:** `.github/workflows/ci.yml` runs `pytest -v --cov=careeros --cov-branch --cov-report=term-missing` followed by `python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*" --precision=2 --fail-under=90` (awaiting hosted CI verification).
+
+- **CI #22 (`7fadca2fc7d8ce35b1fe8db5165399c531d43cc8`):** `140 passed in 1.59s` (`0` failed, `0` skipped, `0` warnings), `94%` overall, `93.93%` scoped `MOD-01`–`MOD-03` coverage (`CP-3` **VERIFIED**).
+- **`Prompt 006` Integration Suite (Awaiting Hosted CI):** Added deterministic tests in `tests/test_vault_storage_and_github.py` and `tests/test_vault_orchestrator_and_sqlite.py` covering initial state, digest/schema validation, `GitHubVaultStorage` atomic commits & `422` conflicts, interrupted continuation across destroyed collector instances, checkpoint invariants, and `EphemeralSQLiteIndex` (`MOD-01`–`MOD-03` + `src/careeros/vault/*` `--fail-under=90`).

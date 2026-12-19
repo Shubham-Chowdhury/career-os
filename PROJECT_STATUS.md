@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-19
-**Last Reviewed Prompt:** `PROMPT 005-D — FINAL COLLECTOR HARDENING AND CP-3 COVERAGE CLOSURE`
-**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CI #20` Verified at `7628a10`; `Prompt 005-D` Authored — Awaiting Hosted CI Verification**)
+**Last Reviewed Prompt:** `PROMPT 006 — DURABLE CAREER VAULT, EPHEMERAL SQLITE AND CLOUD STATE INTEGRATION`
+**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CP-3` Verified at `CI #22`; `Prompt 006` Vault/SQLite/Orchestrator Authored — Awaiting Hosted CI**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -56,11 +56,13 @@
   - `F-006`: Added `CollectionContinuationState` for bounded budget resume (durable `career-vault` persistence pending Prompt 006).
   - `F-007`–`F-009`: Strict `owner_provider_id` precedence, authoritative `max_requests`, `bytes_transferred` accounting, symlink/truncation rejection.
   - `F-010`: Added `pytest-cov>=7.0,<8.0` and `--cov=careeros --cov-branch --cov-report=term-missing` in CI; refreshed hash-verified `requirements-ci.lock` via `CareerOS Lock Dependencies (Bootstrap) #2` (`coverage==7.18.0`, `pytest-cov==7.1.0`).
-- **Hosted CI #20 (`7628a105ff599aef6cf76f16b0bd8f4f76d0200b`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50463369475 (`33s`) — **133 passed, 1 warning in 1.37s** (0 failed, 0 skipped), Ruff lint/format passed (`35` files), mypy strict passed (`35` files), `21` locked packages verified, CLI smoke passed; combined coverage: `92%` overall (`change_detection.py` `100%`, `knowledge/storage.py` `99%`, `collectors/models.py` `92%`, `collectors/github.py` `88%`, `collectors/transport.py` `86%`).
-- **Prompt 005-D (`F-019`, `F-020` & `CP-3` Closure, Pending Hosted CI):**
-  - `F-019`: Initialized `complete_inventory = discovery_complete and not blocked_or_inaccessible` and handled `403`/`404` during mutable analysis refresh & content collection without infinite continuation loops; added Scenarios A–D regression tests.
-  - `F-020`: Updated `JsonFileKnowledgeStorage.save()` to use `snapshot.model_dump(mode="python", warnings="error")` and catch `PydanticSerializationError` into sanitized `KnowledgeValidationError`; added zero-warning privacy-canary test.
-  - Added mocked `UrllibGitHubTransport`, collector validation/permission, and `MOD-01`–`MOD-03` `--precision=2 --fail-under=90` CI coverage enforcement.
+- **Hosted CI #22 (`7fadca2fc7d8ce35b1fe8db5165399c531d43cc8`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50464697685 (`34s`) — **140 passed in 1.59s** (`0` failed, `0` skipped, `0` warnings), all quality gates passed, `21` locked packages verified, `94%` overall combined coverage, **`93.93%` scoped `MOD-01`–`MOD-03` coverage** (`collectors/github.py` `91.51%`, `collectors/transport.py` `92.81%`, `collectors/models.py` `93.42%`, `change_detection.py` `100.00%`, `knowledge/storage.py` `98.85%`, `knowledge/privacy.py` `90.34%`, `knowledge/snapshot.py` `91.92%`). **`CP-3` unit & mocked-integration checkpoint VERIFIED.**
+- **Prompt 006 (`src/careeros/vault/`, Authored — Awaiting Hosted CI):**
+  - `vault/models.py`: Versioned `VaultStateBundle`, `VaultStateManifest` (`SHA-256` file digests), `ExecutionStateRecord` (`state/execution_state.json`), and `VaultRevisionHandle`.
+  - `vault/store.py`: `VaultStorage` protocol + `InMemoryVaultStorage` + atomic `FileVaultStorage` with `ALLOWED_VAULT_WRITE_PATHS` enforcement.
+  - `vault/github_store.py`: `GitHubVaultStorage` atomic single-commit Git Data API adapter (`force: false`, `422`/`409` -> `StaleRevisionError`, ambiguous network ref re-read).
+  - `vault/sqlite_index.py`: `EphemeralSQLiteIndex` (`:memory:`, `PRAGMA foreign_keys = ON`, `FTS5` with parameterized `LIKE` fallback).
+  - `vault/orchestrator.py`: `run_vault_collection_cycle` integrating `VaultStorage`, `evaluate_reconciliation_due`, and `GitHubCollector` (advances `last_successful_full_reconciliation` only on `complete_inventory and reconciliation is not None`).
 
 ---
 
@@ -75,4 +77,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: Verify `Prompt 005-D` on hosted `CareerOS Foundation CI`; then resolve `OQ-02`, provision real GitHub credentials, and implement durable `career-vault` persistence (`T-301` live integration). Do not begin Phase 4 until `CP-3` is verified.**
+**Next: Verify `Prompt 006` on hosted `CareerOS Foundation CI`; then await owner approval of `OQ-02` / `OQ-06` before Phase 4 (`T-401`/`T-402` Certificate Engine). Live `career-vault` repo creation and real credentials remain governed by `T-801`.**

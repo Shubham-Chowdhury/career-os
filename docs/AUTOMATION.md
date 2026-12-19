@@ -29,3 +29,10 @@
 * **Execution Identifiers:** Deterministic `run_YYYYMMDDTHHMMSSZ` IDs are for synthetic evaluation tests only; production runs must pass an explicit unique controller ID (e.g., `run_gh_<workflow_run_id>_<attempt>`).
 * **Missed / Delayed Runs:** $\Delta t \ge 240\text{h}$ automatically triggers catch-up on the next daily check.
 * **Release State Transitions:** Governed by the 13-state machine in [DEPLOYMENT.md](DEPLOYMENT.md).
+
+---
+
+## Cloud Restart, Continuation & Checkpoint Semantics (`Prompt 006`)
+
+- **Interrupted Runner Recovery:** `CollectionContinuationState` is persisted at `state/collection_continuation.json` inside the atomic `VaultStateBundle` commit, enabling a fresh GitHub-hosted runner to resume pending discovery, head lookups, revalidation, and evidence fetches without losing work.
+- **Checkpoint Invariants:** `last_successful_full_reconciliation` advances **only** when `result.complete_inventory is True` and `result.reconciliation is not None`. Partial scans, inaccessible repositories, and failed runs update `last_attempted_execution` and `state/execution_state.json` without advancing `last_successful_full_reconciliation` or altering `last_successful_publication`.

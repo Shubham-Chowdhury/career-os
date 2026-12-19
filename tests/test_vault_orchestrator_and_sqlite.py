@@ -1,0 +1,227 @@
+"""Integration tests for vault orchestration, continuation, checkpoints, and SQLite (D-G)."""
+
+import base64
+import json
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from careeros.collectors.github import GitHubCollector
+from careeros.collectors.models import DiscoveryPolicy, GitHubTokenCredential, TokenScheme
+from careeros.collectors.transport import HttpResponse, RateLimitedGitHubClient
+from careeros.errors import InputValidationError, KnowledgeValidationError
+from careeros.knowledge.demo import build_synthetic_demo_snapshot
+from careeros.models.run import TriggerType
+from careeros.vault import (
+    EphemeralSQLiteIndex,
+    InMemoryVaultStorage,
+    VaultStateBundle,
+    run_vault_collection_cycle,
+)
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+T0 = datetime(2026, 12, 19, 0, 0, 0, tzinfo=UTC)
+
+
+def _ok(payload: Any) -> HttpResponse:
+    return HttpResponse(status_code=200, body=json.dumps(payload).encode("utf-8"))
+
+
+def _file_item(path: str, text: str) -> dict[str, Any]:
+    raw = text.encode("utf-8")
+    return {
+        "type": "file",
+        "path": path,
+        "size": len(raw),
+        "encoding": "base64",
+        "content": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def _repo(node_id: str, full_name: str, visibility: str = "public") -> dict[str, Any]:
+    owner = full_name.split("/")[0]
+    return {
+        "id": 1001,
+        "node_id": node_id,
+        "full_name": full_name,
+        "owner": {"login": owner, "id": 42},
+        "description": "Synthetic repo",
+        "topics": ["python"],
+        "default_branch": "main",
+        "visibility": visibility,
+        "private": visibility != "public",
+        "fork": False,
+        "archived": False,
+        "pushed_at": "2026-12-18T00:00:00Z",
+    }
+
+
+class _Router:
+    def __init__(self, routes: dict[str, HttpResponse]) -> None:
+        self._routes = routes
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_seconds: float,
+        max_response_bytes: int,
+    ) -> HttpResponse:
+        return self._routes.get(url, HttpResponse(status_code=404, body=b'{"message":"Not Found"}'))
+
+
+def _collector(routes: dict[str, HttpResponse], policy: DiscoveryPolicy) -> GitHubCollector:
+    client = RateLimitedGitHubClient.from_policy(
+        transport=_Router(routes),
+        credential=GitHubTokenCredential(
+            "ghp_synthetic_secret_canary", scheme=TokenScheme.FINE_GRAINED_PAT
+        ),
+        policy=policy,
+        sleeper=lambda _: None,
+    )
+    return GitHubCollector(client=client, policy=policy)
+
+
+def test_group_d_e_f_interrupted_reconciliation_checkpoints_and_revocation() -> None:
+    """Groups D, E, F: Budget pause -> destroy collector -> fresh collector resumes."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo("R_1", "synth-owner/one")
+    r2 = _repo("R_2", "synth-owner/two")
+
+    storage = InMemoryVaultStorage()
+    pub_ts = datetime(2026, 12, 1, 0, 0, 0, tzinfo=UTC)
+    init_bundle = VaultStateBundle.empty(now=T0)
+    init_bundle = init_bundle.model_copy(
+        update={
+            "checkpoint": init_bundle.checkpoint.model_copy(
+                update={
+                    "last_successful_publication": pub_ts,
+                    "pending_candidate_release": "rel_cand_001",
+                }
+            )
+        }
+    ).with_updated_manifest(revision=0, updated_at=T0)
+    storage.commit_bundle(init_bundle, expected_revision="0")
+
+    # Run 1: budget pauses after R_1; partial scan must NOT advance full reconciliation
+    c1 = _collector(
+        {
+            u1: _ok([r1, r2]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(
+                _file_item("README.md", "one")
+            ),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({"Python": 10}),
+            f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_A}&per_page=20": _ok(
+                []
+            ),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True, max_requests=16),
+    )
+    sum1 = run_vault_collection_cycle(
+        storage=storage,
+        collector=c1,
+        now=T0,
+        run_id="run_cycle_001",
+    )
+    assert sum1.executed is True
+    assert sum1.status == "partial"
+    assert sum1.pending_continuation is True
+    assert sum1.last_successful_full_reconciliation is None
+    assert sum1.last_successful_publication == pub_ts
+    assert "ghp_synthetic_secret_canary" not in sum1.model_dump_json()
+
+    del c1  # Destroy original collector instance
+
+    # Policy mismatch on resume fails closed
+    c_bad_policy = _collector({}, DiscoveryPolicy(owner="other-owner", include_public=True))
+    with pytest.raises(InputValidationError):
+        run_vault_collection_cycle(
+            storage=storage,
+            collector=c_bad_policy,
+            now=T0 + timedelta(hours=1),
+            run_id="run_cycle_bad",
+            trigger=TriggerType.WORKFLOW_DISPATCH,
+        )
+
+    # Run 2: fresh collector resumes and completes -> advances last_successful_full_reconciliation
+    t2 = T0 + timedelta(hours=1)
+    c2 = _collector(
+        {
+            "https://api.github.com/repos/synth-owner/one": _ok(r1),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            "https://api.github.com/repos/synth-owner/two": _ok(r2),
+            "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/two/readme?ref={SHA_B}": _ok(
+                _file_item("README.md", "two")
+            ),
+            "https://api.github.com/repos/synth-owner/two/languages": _ok({"Python": 20}),
+            f"https://api.github.com/repos/synth-owner/two/commits?sha={SHA_B}&per_page=20": _ok(
+                []
+            ),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True, max_requests=25),
+    )
+    sum2 = run_vault_collection_cycle(
+        storage=storage,
+        collector=c2,
+        now=t2,
+        run_id="run_cycle_002",
+        trigger=TriggerType.WORKFLOW_DISPATCH,
+    )
+    assert sum2.status == "completed"
+    assert sum2.complete_inventory is True
+    assert sum2.pending_continuation is False
+    assert sum2.last_successful_full_reconciliation == t2
+    assert sum2.last_successful_publication == pub_ts
+
+    # Run 3: schedule not due after 10 hours -> idle no-op
+    sum3 = run_vault_collection_cycle(
+        storage=storage,
+        collector=c2,
+        now=t2 + timedelta(hours=10),
+        run_id="run_cycle_003",
+        trigger=TriggerType.SCHEDULE,
+    )
+    assert sum3.executed is False
+    assert sum3.status == "idle"
+
+
+def test_group_g_ephemeral_sqlite_index_queries_rebuild_and_validation() -> None:
+    """Group G: Deterministic SQLite rebuild, FK integrity, queries, FTS/LIKE, and rejection."""
+    snap = build_synthetic_demo_snapshot()
+    idx = EphemeralSQLiteIndex()
+    try:
+        idx.rebuild_from_snapshot(snap)
+        # Rebuild a second time to verify idempotency
+        idx.rebuild_from_snapshot(snap)
+
+        proj_rows = idx.list_projects_with_repositories()
+        assert len(proj_rows) == 1
+        assert proj_rows[0]["project_id"] == snap.projects[0].id
+        assert proj_rows[0]["privacy_tier"] == snap.projects[0].privacy_tier.value
+
+        assert len(idx.list_verified_skills()) == len(snap.skills)
+        assert len(idx.list_certifications()) == len(snap.certifications)
+        assert idx.list_certifications(expiring_before="2020-01-01") == []
+        assert len(idx.list_educations()) == len(snap.educations)
+        assert len(idx.list_evidence_backed_claims()) == len(snap.claims)
+        assert len(idx.list_pinned_and_excluded_projects()) == len(
+            [p for p in snap.projects if p.pinned or p.excluded]
+        )
+        assert len(idx.list_approvals(destination="public_portfolio")) == len(snap.approvals)
+        assert len(idx.search_projects("Telemetry")) == 1
+        assert idx.search_projects("") == []
+
+        # Invalid snapshot rejected without corrupting index
+        bad_snap = snap.model_copy(update={"projects": ["invalid-project"]})
+        with pytest.raises(KnowledgeValidationError):
+            idx.rebuild_from_snapshot(bad_snap)
+    finally:
+        idx.close()

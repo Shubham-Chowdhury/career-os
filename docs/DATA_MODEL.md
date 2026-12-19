@@ -132,3 +132,17 @@ All entities include `schema_version` (`semver`), `created_at` (ISO-8601 UTC), `
 2. **Pre-Migration Snapshot:** Before any `MAJOR` schema migration, `MOD-03` records the current `career-vault` Git commit SHA and copies affected JSON files to a tagged pre-migration ref.
 3. **Deterministic Migration:** A pure Python migration function transforms `vN` $\rightarrow$ `vN+1`, validates 100% of migrated records against the new JSON Schema, and aborts without committing if any record fails.
 4. **Rollback:** If post-migration validation or CI tests fail, `MOD-08` reverts `career-vault` to the pre-migration commit SHA (`git revert` / branch restore) without data loss.
+
+---
+
+## Vault State Bundle & Ephemeral SQLite (`Prompt 006`)
+
+- **Canonical Vault Files (`VAULT_SCHEMA_VERSION = "1.0.0"`):**
+  - `state/knowledge_snapshot.json` (`KnowledgeSnapshot`)
+  - `state/repository_sync_state.json` (`SyncState`)
+  - `state/collection_continuation.json` (`CollectionContinuationState | null`)
+  - `state/synchronisation_checkpoint.json` (`SynchronisationCheckpoint`)
+  - `state/execution_state.json` (`ExecutionStateRecord`)
+  - `state/vault_manifest.json` (`VaultStateManifest` with SHA-256 `file_digests` for all 5 data files)
+- **Preserved Read-Only Input Prefix:** `certificates/raw/` (excluded from `ALLOWED_VAULT_WRITE_PATHS`).
+- **Ephemeral SQLite Index (`src/careeros/vault/sqlite_index.py`):** Disposable `:memory:` `sqlite3` database with `PRAGMA foreign_keys = ON`, relational tables/indexes for repositories, projects, evidence, skills, certifications, educations, claims, and approvals, plus `FTS5` search with parameterized `LIKE` fallback.

@@ -54,6 +54,23 @@ class HttpTransport(Protocol):
         ...
 
 
+class WriteHttpTransport(HttpTransport, Protocol):
+    """Extended transport protocol supporting optional request bodies for Git writes."""
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_seconds: float,
+        max_response_bytes: int,
+        body: bytes | None = None,
+    ) -> HttpResponse:
+        """Execute an HTTP request with an optional body and return an HttpResponse."""
+        ...
+
+
 def validate_trusted_github_url(url: str, *, allowed_host: str = DEFAULT_GITHUB_API_HOST) -> str:
     """Enforce HTTPS, no embedded credentials, and exact trusted GitHub API host."""
     parsed = urllib.parse.urlsplit(url)
@@ -104,9 +121,10 @@ class UrllibGitHubTransport:
         headers: Mapping[str, str],
         timeout_seconds: float,
         max_response_bytes: int,
+        body: bytes | None = None,
     ) -> HttpResponse:
         validate_trusted_github_url(url, allowed_host=self._allowed_host)
-        req = urllib.request.Request(url, method=method.upper(), headers=dict(headers))
+        req = urllib.request.Request(url, data=body, method=method.upper(), headers=dict(headers))
         try:
             with self._opener.open(req, timeout=timeout_seconds) as resp:
                 raw_body = resp.read(max_response_bytes + 1)
@@ -300,6 +318,33 @@ class RateLimitedGitHubClient:
         resp = self._request_with_retry("GET", url, allow_404=False, allow_409=True)
         return resp.status_code, self._decode_json(resp.body), resp.headers
 
+    def post_json(self, url: str, payload: Any) -> tuple[Any, dict[str, str]]:
+        """Execute a non-retried JSON POST request for GitHub Git Data creation."""
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        resp = self._request_with_retry(
+            "POST",
+            url,
+            allow_404=False,
+            allow_409=False,
+            body=encoded,
+            retry_network_errors=False,
+        )
+        return self._decode_json(resp.body), resp.headers
+
+    def patch_json(self, url: str, payload: Any) -> tuple[int, Any, dict[str, str]]:
+        """Execute a non-retried JSON PATCH request preserving 409/422 conflict statuses."""
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        resp = self._request_with_retry(
+            "PATCH",
+            url,
+            allow_404=False,
+            allow_409=True,
+            allow_422=True,
+            body=encoded,
+            retry_network_errors=False,
+        )
+        return resp.status_code, self._decode_json(resp.body), resp.headers
+
     def _sleep_within_budget(self, wait_seconds: float) -> None:
         if not math.isfinite(wait_seconds) or wait_seconds < 0:
             raise GitHubRateLimitError("Invalid non-finite or negative retry delay.")
@@ -318,6 +363,9 @@ class RateLimitedGitHubClient:
         *,
         allow_404: bool,
         allow_409: bool,
+        allow_422: bool = False,
+        body: bytes | None = None,
+        retry_network_errors: bool = True,
     ) -> HttpResponse:
         validate_trusted_github_url(url, allowed_host=self._allowed_host)
         attempt = 0
@@ -325,18 +373,32 @@ class RateLimitedGitHubClient:
             if self._requests_used >= self._max_requests:
                 raise GitHubBudgetExhaustedError("GitHub API request budget exhausted.")
             self._requests_used += 1
+            headers = self._base_headers()
+            if body is not None:
+                headers["Content-Type"] = "application/json"
             try:
-                resp = self._transport.request(
-                    method,
-                    url,
-                    headers=self._base_headers(),
-                    timeout_seconds=self._timeout_seconds,
-                    max_response_bytes=self._max_response_bytes,
-                )
+                if body is None:
+                    resp = self._transport.request(
+                        method,
+                        url,
+                        headers=headers,
+                        timeout_seconds=self._timeout_seconds,
+                        max_response_bytes=self._max_response_bytes,
+                    )
+                else:
+                    write_transport: Any = self._transport
+                    resp = write_transport.request(
+                        method,
+                        url,
+                        headers=headers,
+                        timeout_seconds=self._timeout_seconds,
+                        max_response_bytes=self._max_response_bytes,
+                        body=body,
+                    )
             except (TransportSecurityError, GitHubResponseError):
                 raise
             except GitHubCollectorError:
-                if attempt >= self._max_retries:
+                if not retry_network_errors or attempt >= self._max_retries:
                     raise
                 self._sleep_within_budget(min(self._base_backoff * (2**attempt), self._max_backoff))
                 attempt += 1
@@ -361,6 +423,8 @@ class RateLimitedGitHubClient:
                 if allow_409:
                     return resp
                 raise GitHubResponseError("Unexpected GitHub conflict response (HTTP 409).")
+            if status == 422 and allow_422:
+                return resp
 
             wait_seconds = self._rate_limit_wait_seconds(resp)
             if wait_seconds is not None:

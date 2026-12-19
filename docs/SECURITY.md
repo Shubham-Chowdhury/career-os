@@ -121,3 +121,18 @@ flowchart TB
 | **Insecure Pull Request Execution** | Never use `pull_request_target` with untrusted forks; workflows run on `pull_request` without secrets or via `workflow_dispatch` on `main`. |
 | **Excessive Write Permissions** | `permissions: contents: read` default at workflow top-level; grant `contents: write` only to `Job 9`, `Job 10`, and `Job 11`. |
 | **Unapproved Public Disclosure** | `MOD-07` privacy gate blocks any `PRIVATE`/`CONFIDENTIAL`/`RESTRICTED`/`UNKNOWN` field or portfolio layout diff from reaching `Job 9`. |
+
+---
+
+## `OQ-02` Role Permission Matrix & Vault Confidentiality (`Prompt 006`)
+
+- **Approved Owner Account:** `Shubham-Chowdhury` (`OQ-02` private repository allowlist remains pending explicit owner approval; `career-os` and `career-vault` are excluded from portfolio project ingestion).
+- **Minimum Necessary Permissions per Role (Future `T-801` Provisioning):**
+  - **Public project collector:** Read-only public repository metadata/contents (`metadata:read`, `contents:read` on approved public scope; zero write permissions).
+  - **Private project collector:** Read-only access scoped strictly to owner-approved immutable `node_id`s (`metadata:read`, `contents:read`; zero write permissions).
+  - **Vault reader:** `contents:read` on private `career-vault` only.
+  - **Vault writer:** `contents:write` on private `career-vault` scoped to `ALLOWED_VAULT_WRITE_PATHS` (`state/*.json` only; `.github/workflows/`, `secrets`, and `certificates/raw/` rejected in application code).
+  - **Certificate processor:** `contents:read` on `certificates/raw/` + `state/*.json` write via `VaultStorage`.
+  - **Portfolio publisher:** `contents:write` on approved portfolio content paths only (never `career-vault` or `career-os`).
+  - **Recovery worker:** `contents:write` on `career-vault` `state/*.json` and portfolio rollback ref only.
+- **Confidential Source Documents:** Private repository storage alone is insufficient for highly confidential raw documents (e.g. government IDs or sensitive transcripts); such documents require future client-side/age/KMS envelope encryption before upload and must never be stored unencrypted in `career-os` or sent to unpaid AI providers.
