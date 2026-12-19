@@ -196,9 +196,7 @@ def acquire_immutable_certificate_input(
 
     provenance_incomplete = source_commit_sha is None
     provenance_note = (
-        "source_commit_sha unavailable; provenance incomplete"
-        if provenance_incomplete
-        else None
+        "source_commit_sha unavailable; provenance incomplete" if provenance_incomplete else None
     )
 
     validated = ValidatedCertificateInput(

@@ -11,7 +11,6 @@ from datetime import UTC, date, datetime
 from io import BytesIO, StringIO
 from pathlib import Path
 
-import pytest
 from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader, PdfWriter
 
@@ -35,6 +34,7 @@ from careeros.certificates.sandbox import (
     SandboxExtractionResult,
 )
 from careeros.cli import main as cli_main
+from careeros.errors import CertificateProcessingError
 from careeros.knowledge.demo import build_synthetic_demo_snapshot
 from careeros.knowledge.entities import ApprovalRecord, CertificationRecord
 from careeros.knowledge.enums import (
@@ -214,27 +214,35 @@ def test_f039_recipient_mismatch_and_missing_require_review(tmp_path: Path) -> N
 
 def test_f038_expiry_semantics_and_public_projection_suppression() -> None:
     eval_day = date(2026, 12, 18)
-    assert assess_certificate_lifecycle(None, evaluation_date=eval_day).status == (
-        CertificateLifecycleStatus.EXPIRY_UNKNOWN
+    assert (
+        assess_certificate_lifecycle(None, evaluation_date=eval_day).status
+        == CertificateLifecycleStatus.EXPIRY_UNKNOWN
     )
-    assert assess_certificate_lifecycle(
-        None,
-        evaluation_date=eval_day,
-        explicit_no_expiry=True,
-        no_expiry_evidence="Does not expire",
-    ).status == CertificateLifecycleStatus.EXPLICIT_NO_EXPIRY
-    assert assess_certificate_lifecycle(
-        date(2026, 12, 18), evaluation_date=eval_day
-    ).status == CertificateLifecycleStatus.EXPIRED
-    assert assess_certificate_lifecycle(
-        date(2027, 1, 10), evaluation_date=eval_day
-    ).status == CertificateLifecycleStatus.EXPIRING_SOON
-    assert assess_certificate_lifecycle(
-        date(2027, 6, 1), evaluation_date=eval_day
-    ).status == CertificateLifecycleStatus.VALID
-    assert assess_certificate_lifecycle(
-        None, evaluation_date=eval_day, conflicting_dates=True
-    ).status == CertificateLifecycleStatus.CONFLICTING_DATES
+    assert (
+        assess_certificate_lifecycle(
+            None,
+            evaluation_date=eval_day,
+            explicit_no_expiry=True,
+            no_expiry_evidence="Does not expire",
+        ).status
+        == CertificateLifecycleStatus.EXPLICIT_NO_EXPIRY
+    )
+    assert (
+        assess_certificate_lifecycle(date(2026, 12, 18), evaluation_date=eval_day).status
+        == CertificateLifecycleStatus.EXPIRED
+    )
+    assert (
+        assess_certificate_lifecycle(date(2027, 1, 10), evaluation_date=eval_day).status
+        == CertificateLifecycleStatus.EXPIRING_SOON
+    )
+    assert (
+        assess_certificate_lifecycle(date(2027, 6, 1), evaluation_date=eval_day).status
+        == CertificateLifecycleStatus.VALID
+    )
+    assert (
+        assess_certificate_lifecycle(None, evaluation_date=eval_day, conflicting_dates=True).status
+        == CertificateLifecycleStatus.CONFLICTING_DATES
+    )
 
     base = build_synthetic_demo_snapshot()
     now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
@@ -251,7 +259,20 @@ def test_f038_expiry_semantics_and_public_projection_suppression() -> None:
         verification_state=VerificationState.OWNER_CONFIRMED,
         evidence_ids=[base.evidence[0].id],
     )
-    approval = ApprovalRecord(
+    valid_cert = CertificationRecord(
+        id="cert_valid_01",
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=now,
+        updated_at=now,
+        title="Valid Public Cert",
+        issuer="Synthetic Guild",
+        issue_date=date(2026, 1, 1),
+        expiry_date=date(2028, 1, 1),
+        verification_state=VerificationState.OWNER_CONFIRMED,
+        evidence_ids=[base.evidence[0].id],
+    )
+    approval_expired = ApprovalRecord(
         id="appr_exp_01",
         privacy_tier=PrivacyClassification.PRIVATE,
         provenance=ProvenanceSource.OWNER_MANUAL,
@@ -262,20 +283,41 @@ def test_f038_expiry_semantics_and_public_projection_suppression() -> None:
         destination=PublicationDestination.PUBLIC_PORTFOLIO,
         decision="approved",
         approved_at=now,
-        approved_by="owner",
+        approver="owner",
+    )
+    approval_valid = ApprovalRecord(
+        id="appr_val_01",
+        privacy_tier=PrivacyClassification.PRIVATE,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=now,
+        updated_at=now,
+        target_id=valid_cert.id,
+        target_digest=record_content_digest(valid_cert),
+        destination=PublicationDestination.PUBLIC_PORTFOLIO,
+        decision="approved",
+        approved_at=now,
+        approver="owner",
     )
     snap = base.model_copy(
         update={
-            "certifications": [*base.certifications, expired_cert],
-            "approvals": [*base.approvals, approval],
+            "certifications": [*base.certifications, expired_cert, valid_cert],
+            "approvals": [*base.approvals, approval_expired, approval_valid],
         }
     )
-    proj = project_public_knowledge(
+    proj_portfolio = project_public_knowledge(
         snap,
         destination=PublicationDestination.PUBLIC_PORTFOLIO,
         evaluation_date=date(2026, 12, 18),
     )
-    assert all(c.id != "cert_expired_01" for c in proj.certifications)
+    assert all(c.id != "cert_expired_01" for c in proj_portfolio.certifications)
+    assert any(c.id == "cert_valid_01" for c in proj_portfolio.certifications)
+
+    proj_cv = project_public_knowledge(
+        snap,
+        destination=PublicationDestination.PUBLIC_CV,
+        evaluation_date=date(2026, 12, 18),
+    )
+    assert all(c.id != "cert_valid_01" for c in proj_cv.certifications)
 
 
 def test_f041_f044_conflicting_fields_url_and_truncation_require_review(tmp_path: Path) -> None:
@@ -409,111 +451,150 @@ def test_group_j_docker_isolation_blocks_network_and_secrets() -> None:
     assert res.returncode == 0, res.stderr
 
 
-def test_group_j_real_hosted_docker_pipeline_all_formats(tmp_path: Path) -> None:
-    worker = DockerContainerSandboxWorker()
-    cert_lines = [
-        "Title: Synthetic Cloud Security Credential",
-        "Issuer: Synthetic Cloud Academy",
-        "Recipient: Synthetic Owner",
-        "Issue Date: 2026-08-15",
-        "Expiry Date: 2028-08-15",
-        "Credential ID: SCSC-2026-777",
-    ]
-    owner_names = ["Synthetic Owner"]
-    observed = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
-    eval_day = date(2026, 12, 18)
+_SYNTH_CERT_LINES = [
+    "Title: Synthetic Cloud Security Credential",
+    "Issuer: Synthetic Cloud Academy",
+    "Recipient: Synthetic Owner",
+    "Issue Date: 2026-08-15",
+    "Expiry Date: 2028-08-15",
+    "Credential ID: SCSC-2026-777",
+]
 
-    # A. Text-based PDF
+
+def _assert_real_cert_outcome(
+    outcome: object,
+    *,
+    expected_method: PageExtractionMethod,
+) -> None:
+    from careeros.certificates.models import ProcessedCertificateOutcome
+
+    assert isinstance(outcome, ProcessedCertificateOutcome)
+    assert outcome.status == CertificateProcessingStatus.PROCESSED
+    assert outcome.fields is not None
+    assert outcome.fields.title == "Synthetic Cloud Security Credential"
+    assert outcome.fields.issuer == "Synthetic Cloud Academy"
+    assert outcome.fields.recipient_verified is True
+    assert outcome.fields.issue_date == date(2026, 8, 15)
+    assert outcome.fields.expiry_date == date(2028, 8, 15)
+    assert outcome.fields.credential_id == "SCSC-2026-777"
+    assert outcome.lifecycle is not None
+    assert outcome.lifecycle.status == CertificateLifecycleStatus.VALID
+    assert outcome.certification_record is not None
+    assert outcome.certification_record.privacy_tier == PrivacyClassification.PRIVATE
+    assert outcome.evidence_record is not None
+    assert outcome.evidence_record.privacy_tier == PrivacyClassification.RESTRICTED
+    assert outcome.evidence_record.extraction_method == expected_method.value
+
+
+def test_group_j_real_docker_text_pdf(tmp_path: Path) -> None:
     text_pdf = tmp_path / "a_text.pdf"
-    text_pdf.write_bytes(_build_minimal_pdf_with_text(cert_lines))
-    res_a = process_certificate_file(
+    text_pdf.write_bytes(_build_minimal_pdf_with_text(_SYNTH_CERT_LINES))
+    res = process_certificate_file(
         text_pdf,
         root_dir=tmp_path,
-        authorized_owner_names=owner_names,
-        observed_at=observed,
-        evaluation_date=eval_day,
-        sandbox_worker=worker,
+        authorized_owner_names=["Synthetic Owner"],
+        observed_at=datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+        evaluation_date=date(2026, 12, 18),
+        sandbox_worker=DockerContainerSandboxWorker(),
     )
-    assert res_a.status == CertificateProcessingStatus.PROCESSED
-    assert res_a.fields is not None
-    assert res_a.fields.title == "Synthetic Cloud Security Credential"
-    assert res_a.fields.issuer == "Synthetic Cloud Academy"
-    assert res_a.fields.recipient_verified is True
-    assert res_a.fields.issue_date == date(2026, 8, 15)
-    assert res_a.fields.credential_id == "SCSC-2026-777"
-    assert res_a.evidence_record is not None
-    assert res_a.evidence_record.extraction_method == PageExtractionMethod.DIGITAL_PDF_TEXT.value
+    _assert_real_cert_outcome(res, expected_method=PageExtractionMethod.DIGITAL_PDF_TEXT)
 
-    # B. PNG certificate
+
+def test_group_j_real_docker_png_certificate(tmp_path: Path) -> None:
     png_cert = tmp_path / "b_cert.png"
-    png_cert.write_bytes(_render_synthetic_cert_image(cert_lines, fmt="PNG"))
-    res_b = process_certificate_file(
+    png_cert.write_bytes(_render_synthetic_cert_image(_SYNTH_CERT_LINES, fmt="PNG"))
+    res = process_certificate_file(
         png_cert,
         root_dir=tmp_path,
-        authorized_owner_names=owner_names,
-        observed_at=observed,
-        evaluation_date=eval_day,
-        sandbox_worker=worker,
+        authorized_owner_names=["Synthetic Owner"],
+        observed_at=datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+        evaluation_date=date(2026, 12, 18),
+        sandbox_worker=DockerContainerSandboxWorker(),
     )
-    assert res_b.fields is not None
-    assert res_b.fields.title == "Synthetic Cloud Security Credential"
-    assert res_b.fields.issue_date == date(2026, 8, 15)
-    assert res_b.evidence_record is not None
-    assert res_b.evidence_record.extraction_method == PageExtractionMethod.OCR_IMAGE.value
-    assert res_b.evidence_record.privacy_tier == PrivacyClassification.RESTRICTED
+    _assert_real_cert_outcome(res, expected_method=PageExtractionMethod.OCR_IMAGE)
 
-    # C. JPEG certificate
+
+def test_group_j_real_docker_jpeg_certificate(tmp_path: Path) -> None:
     jpg_cert = tmp_path / "c_cert.jpg"
-    jpg_cert.write_bytes(_render_synthetic_cert_image(cert_lines, fmt="JPEG"))
-    res_c = process_certificate_file(
+    jpg_cert.write_bytes(_render_synthetic_cert_image(_SYNTH_CERT_LINES, fmt="JPEG"))
+    res = process_certificate_file(
         jpg_cert,
         root_dir=tmp_path,
-        authorized_owner_names=owner_names,
-        observed_at=observed,
-        evaluation_date=eval_day,
-        sandbox_worker=worker,
+        authorized_owner_names=["Synthetic Owner"],
+        observed_at=datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+        evaluation_date=date(2026, 12, 18),
+        sandbox_worker=DockerContainerSandboxWorker(),
     )
-    assert res_c.fields is not None
-    assert res_c.fields.issuer == "Synthetic Cloud Academy"
-    assert res_c.evidence_record is not None
-    assert res_c.evidence_record.extraction_method == PageExtractionMethod.OCR_IMAGE.value
+    _assert_real_cert_outcome(res, expected_method=PageExtractionMethod.OCR_IMAGE)
 
-    # D. Raster-image scanned PDF
+
+def test_group_j_real_docker_scanned_pdf(tmp_path: Path) -> None:
+    png_bytes = _render_synthetic_cert_image(_SYNTH_CERT_LINES, fmt="PNG")
     raster_buf = BytesIO()
-    Image.open(BytesIO(png_cert.read_bytes())).save(raster_buf, format="PDF")
+    Image.open(BytesIO(png_bytes)).save(raster_buf, format="PDF")
     scanned_pdf = tmp_path / "d_scanned.pdf"
     scanned_pdf.write_bytes(raster_buf.getvalue())
-    res_d = process_certificate_file(
+    res = process_certificate_file(
         scanned_pdf,
         root_dir=tmp_path,
-        authorized_owner_names=owner_names,
-        observed_at=observed,
-        evaluation_date=eval_day,
-        sandbox_worker=worker,
+        authorized_owner_names=["Synthetic Owner"],
+        observed_at=datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+        evaluation_date=date(2026, 12, 18),
+        sandbox_worker=DockerContainerSandboxWorker(),
     )
-    assert res_d.fields is not None
-    assert res_d.fields.title == "Synthetic Cloud Security Credential"
-    assert res_d.evidence_record is not None
-    assert res_d.evidence_record.extraction_method == PageExtractionMethod.OCR_RENDERED_PDF.value
+    _assert_real_cert_outcome(res, expected_method=PageExtractionMethod.OCR_RENDERED_PDF)
 
-    # E. Mixed digital/scanned PDF
+
+def test_group_j_real_docker_mixed_pdf(tmp_path: Path) -> None:
+    text_pdf_bytes = _build_minimal_pdf_with_text(_SYNTH_CERT_LINES)
+    png_bytes = _render_synthetic_cert_image(_SYNTH_CERT_LINES, fmt="PNG")
+    raster_buf = BytesIO()
+    Image.open(BytesIO(png_bytes)).save(raster_buf, format="PDF")
+
     writer = PdfWriter()
-    writer.append(PdfReader(BytesIO(text_pdf.read_bytes())))
-    writer.append(PdfReader(BytesIO(scanned_pdf.read_bytes())))
+    writer.append(PdfReader(BytesIO(text_pdf_bytes)))
+    writer.append(PdfReader(BytesIO(raster_buf.getvalue())))
     mixed_pdf = tmp_path / "e_mixed.pdf"
     mixed_buf = BytesIO()
     writer.write(mixed_buf)
     mixed_pdf.write_bytes(mixed_buf.getvalue())
-    res_e = process_certificate_file(
+
+    res = process_certificate_file(
         mixed_pdf,
         root_dir=tmp_path,
-        authorized_owner_names=owner_names,
-        observed_at=observed,
-        evaluation_date=eval_day,
-        sandbox_worker=worker,
+        authorized_owner_names=["Synthetic Owner"],
+        observed_at=datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+        evaluation_date=date(2026, 12, 18),
+        sandbox_worker=DockerContainerSandboxWorker(),
     )
-    assert res_e.input_summary is not None
-    assert res_e.input_summary.page_count == 2
-    assert res_e.fields is not None
-    assert res_e.fields.credential_id == "SCSC-2026-777"
-    assert time.monotonic() > 0
+    assert res.input_summary is not None
+    assert res.input_summary.page_count == 2
+    _assert_real_cert_outcome(res, expected_method=PageExtractionMethod.DIGITAL_PDF_TEXT)
+
+
+def test_group_j_real_docker_hanging_container_cleanup() -> None:
+    docker_bin = shutil.which("docker")
+    assert docker_bin is not None
+    worker = DockerContainerSandboxWorker()
+    png_bytes = _render_synthetic_cert_image(["Timeout Test"], fmt="PNG")
+    # Deadline 0.2s forces container timeout cleanup on real Docker
+    try:
+        worker.process_document(
+            png_bytes,
+            detected_format=CertificateDocumentFormat.PNG,
+            policy=CertificateProcessingPolicy(),
+            deadline_monotonic=time.monotonic() + 0.2,
+        )
+    except CertificateProcessingError as exc:
+        assert exc.code == "DOCUMENT_OCR_TIMEOUT"
+    else:
+        raise AssertionError("Expected DOCUMENT_OCR_TIMEOUT for 0.2s deadline.")
+
+    ps = subprocess.run(
+        [docker_bin, "ps", "-a", "--filter", "name=careeros-cert-", "--format", "{{.Names}}"],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=True,
+    )
+    assert ps.stdout.strip() == ""

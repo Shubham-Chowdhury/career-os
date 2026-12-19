@@ -1,17 +1,32 @@
-"""Isolated container sandbox worker for untrusted certificate document processing."""
+"""Isolated container sandbox worker with strict lifecycle and JSON validation."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    model_validator,
+)
 
 from careeros.certificates.models import (
     CertificateDocumentFormat,
@@ -24,6 +39,69 @@ from careeros.errors import CertificateProcessingError, CertificateQuarantineErr
 DEFAULT_WORKER_IMAGE = "careeros-cert-worker:ci"
 _MAX_CONTAINER_STDIO_BYTES = 65_536
 _MAX_RESULT_JSON_BYTES = 1_048_576
+_CLEANUP_TIMEOUT_SECONDS = 10.0
+
+_QUARANTINE_CODES = frozenset(
+    {
+        "ENCRYPTED_PDF",
+        "MALFORMED_PDF",
+        "EMPTY_PDF",
+        "PDF_PAGE_LIMIT_EXCEEDED",
+        "MALFORMED_IMAGE",
+        "DECOMPRESSION_BOMB_REJECTED",
+        "INVALID_IMAGE_DIMENSIONS",
+        "IMAGE_PIXEL_LIMIT_EXCEEDED",
+        "IMAGE_DIMENSION_LIMIT_EXCEEDED",
+    }
+)
+_ALLOWED_WORKER_ERROR_CODES = _QUARANTINE_CODES | frozenset(
+    {
+        "OCR_BINARY_MISSING",
+        "OCR_EXECUTION_FAILED",
+        "PDF_RENDERER_MISSING",
+        "PDF_RENDER_FAILED",
+        "PDF_RENDER_EMPTY",
+        "RENDERED_DIMENSION_EXCEEDED",
+        "WORKER_TIMEOUT",
+        "WORKER_RESOURCE_LIMIT",
+        "OUTPUT_SIZE_EXCEEDED",
+        "WORKER_RUNTIME_ERROR",
+        "WORKER_FAILED",
+    }
+)
+
+
+class _WorkerPagePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    page_number: StrictInt = Field(ge=1)
+    method: PageExtractionMethod
+    raw_text: StrictStr = Field(default="", max_length=50_000)
+    char_count: StrictInt = Field(ge=0)
+    mean_confidence: StrictFloat = Field(ge=0.0, le=1.0)
+    word_count: StrictInt = Field(ge=0)
+    low_confidence_words: StrictInt = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _check_finite_and_len(self) -> _WorkerPagePayload:
+        if not math.isfinite(self.mean_confidence):
+            raise ValueError("mean_confidence must be finite.")
+        if self.char_count != len(self.raw_text):
+            raise ValueError("char_count must match raw_text length.")
+        return self
+
+
+class _WorkerResultPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["ok", "quarantined", "error"]
+    code: StrictStr | None = Field(default=None, min_length=1, max_length=64)
+    page_count: StrictInt | None = Field(default=None, ge=1)
+    image_width: StrictInt | None = Field(default=None, ge=1)
+    image_height: StrictInt | None = Field(default=None, ge=1)
+    truncated: StrictBool = False
+    incomplete_pages: StrictBool = False
+    pages: list[_WorkerPagePayload] = Field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +140,218 @@ def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
         except (ProcessLookupError, OSError):
             pass
     proc.kill()
+
+
+def _cleanup_container(docker_bin: str, container_name: str) -> None:
+    """Idempotently force-remove a specific worker container and confirm it is not running."""
+    try:
+        subprocess.run(
+            [docker_bin, "rm", "-f", container_name],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_CLEANUP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CertificateProcessingError(
+            "Worker container cleanup failed.",
+            code="CONTAINER_CLEANUP_FAILED",
+        ) from exc
+
+    try:
+        check = subprocess.run(
+            [docker_bin, "inspect", "-f", "{{.State.Running}}", container_name],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=_CLEANUP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CertificateProcessingError(
+            "Worker container cleanup verification failed.",
+            code="CONTAINER_CLEANUP_FAILED",
+        ) from exc
+
+    if check.returncode == 0 and check.stdout.strip().lower() == "true":
+        raise CertificateProcessingError(
+            "Worker container remained running after cleanup.",
+            code="CONTAINER_CLEANUP_FAILED",
+        )
+
+
+def _read_bounded_result_file(result_path: Path) -> dict[str, Any]:
+    """Read and parse worker result JSON safely without following symlinks or special files."""
+    try:
+        st = os.lstat(result_path)
+    except OSError as exc:
+        raise CertificateProcessingError(
+            "Isolated worker exited without a readable result file.",
+            code="WORKER_NO_OUTPUT",
+        ) from exc
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise CertificateProcessingError(
+            "Isolated worker result path is not a regular file.",
+            code="WORKER_INVALID_OUTPUT",
+        )
+    if st.st_size > _MAX_RESULT_JSON_BYTES:
+        raise CertificateProcessingError(
+            "Isolated worker output JSON exceeded size limit.",
+            code="WORKER_OUTPUT_LIMIT",
+        )
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        fd = os.open(result_path, flags)
+    except OSError as exc:
+        raise CertificateProcessingError(
+            "Isolated worker result file could not be opened safely.",
+            code="WORKER_INVALID_OUTPUT",
+        ) from exc
+
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            while True:
+                chunk = handle.read(65_536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_RESULT_JSON_BYTES:
+                    raise CertificateProcessingError(
+                        "Isolated worker output JSON exceeded size limit.",
+                        code="WORKER_OUTPUT_LIMIT",
+                    )
+                chunks.append(chunk)
+    except CertificateProcessingError:
+        raise
+    except OSError as exc:
+        raise CertificateProcessingError(
+            "Isolated worker result file could not be read.",
+            code="WORKER_INVALID_OUTPUT",
+        ) from exc
+
+    try:
+        text = b"".join(chunks).decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise CertificateProcessingError(
+            "Isolated worker produced invalid UTF-8 output.",
+            code="WORKER_INVALID_OUTPUT",
+        ) from exc
+
+    def _reject_nonfinite(constant: str) -> Any:
+        raise ValueError(f"Invalid JSON numeric constant: {constant}")
+
+    try:
+        parsed = json.loads(text, parse_constant=_reject_nonfinite)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise CertificateProcessingError(
+            "Isolated worker produced malformed JSON output.",
+            code="WORKER_INVALID_OUTPUT",
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise CertificateProcessingError(
+            "Isolated worker output root must be a JSON object.",
+            code="WORKER_INVALID_OUTPUT",
+        )
+    return parsed
+
+
+def validate_worker_result_payload(
+    raw_result: dict[str, Any],
+    *,
+    return_code: int,
+    detected_format: CertificateDocumentFormat,
+    policy: CertificateProcessingPolicy,
+) -> SandboxExtractionResult:
+    """Validate untrusted worker JSON strictly against policy bounds and exit status."""
+    try:
+        payload = _WorkerResultPayload.model_validate(raw_result)
+    except ValidationError as exc:
+        raise CertificateProcessingError(
+            "Isolated worker output failed schema validation.",
+            code="WORKER_INVALID_OUTPUT",
+        ) from exc
+
+    if payload.status == "quarantined":
+        if payload.pages or payload.code not in _QUARANTINE_CODES:
+            raise CertificateProcessingError(
+                "Isolated worker returned invalid quarantine payload.",
+                code="WORKER_INVALID_OUTPUT",
+            )
+        raise CertificateQuarantineError(
+            f"Quarantined by isolated worker ({payload.code}).",
+            code=payload.code,
+        )
+
+    if payload.status == "error":
+        if payload.pages or payload.code not in _ALLOWED_WORKER_ERROR_CODES:
+            raise CertificateProcessingError(
+                "Isolated worker returned invalid error payload.",
+                code="WORKER_INVALID_OUTPUT",
+            )
+        raise CertificateProcessingError(
+            f"Isolated worker failed ({payload.code}).",
+            code=payload.code,
+        )
+
+    # status == "ok"
+    if return_code != 0 or payload.code is not None or payload.page_count is None:
+        raise CertificateProcessingError(
+            "Isolated worker reported inconsistent success state.",
+            code="WORKER_INVALID_OUTPUT",
+        )
+
+    max_pages = 1 if detected_format != CertificateDocumentFormat.PDF else policy.max_pages_per_pdf
+    if payload.page_count > max_pages or len(payload.pages) > payload.page_count:
+        raise CertificateProcessingError(
+            "Isolated worker page counts exceed policy limits.",
+            code="WORKER_INVALID_OUTPUT",
+        )
+
+    seen_pages: set[int] = set()
+    total_chars = 0
+    pages_out: list[PageExtractionResult] = []
+    for p in payload.pages:
+        if p.page_number in seen_pages or p.page_number > payload.page_count:
+            raise CertificateProcessingError(
+                "Isolated worker returned duplicate or out-of-range page numbers.",
+                code="WORKER_INVALID_OUTPUT",
+            )
+        seen_pages.add(p.page_number)
+        total_chars += len(p.raw_text)
+        if total_chars > policy.max_extracted_chars_per_document:
+            raise CertificateProcessingError(
+                "Isolated worker extracted text exceeds policy character limit.",
+                code="WORKER_INVALID_OUTPUT",
+            )
+        pages_out.append(
+            PageExtractionResult(
+                page_number=p.page_number,
+                method=p.method,
+                raw_text=p.raw_text,
+                char_count=p.char_count,
+                mean_confidence=p.mean_confidence,
+                word_count=p.word_count,
+                low_confidence_words=p.low_confidence_words,
+            )
+        )
+
+    return SandboxExtractionResult(
+        page_count=payload.page_count,
+        image_width=payload.image_width,
+        image_height=payload.image_height,
+        pages=pages_out,
+        truncated=payload.truncated,
+        incomplete_pages=payload.incomplete_pages,
+    )
 
 
 class DockerContainerSandboxWorker:
@@ -136,6 +426,7 @@ class DockerContainerSandboxWorker:
                 code="DOCUMENT_OCR_TIMEOUT",
             )
 
+        container_name = f"careeros-cert-{uuid.uuid4().hex[:12]}"
         with tempfile.TemporaryDirectory(prefix="careeros_sandbox_") as base_tmp:
             base_path = Path(base_tmp)
             in_dir = base_path / "input"
@@ -173,6 +464,8 @@ class DockerContainerSandboxWorker:
                 "run",
                 "--rm",
                 "--init",
+                "--name",
+                container_name,
                 "--network=none",
                 "--read-only",
                 "--cap-drop=ALL",
@@ -225,86 +518,45 @@ class DockerContainerSandboxWorker:
             t_out.start()
             t_err.start()
 
-            wait_budget = max(0.1, deadline_monotonic - time.monotonic())
+            needs_cleanup = False
             try:
-                rc = proc.wait(timeout=wait_budget)
-            except subprocess.TimeoutExpired as exc:
-                _kill_proc_group(proc)
-                proc.wait()
+                wait_budget = max(0.1, deadline_monotonic - time.monotonic())
+                try:
+                    rc = proc.wait(timeout=wait_budget)
+                except subprocess.TimeoutExpired as exc:
+                    needs_cleanup = True
+                    _kill_proc_group(proc)
+                    proc.wait(timeout=5.0)
+                    raise CertificateProcessingError(
+                        "Isolated document container exceeded wall-clock deadline.",
+                        code="DOCUMENT_OCR_TIMEOUT",
+                    ) from exc
+
+                if overflow.is_set():
+                    needs_cleanup = True
+                    raise CertificateProcessingError(
+                        "Isolated document container exceeded stdio output limit.",
+                        code="WORKER_OUTPUT_LIMIT",
+                    )
+            except BaseException:
+                needs_cleanup = True
+                raise
+            finally:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
                 t_out.join(timeout=1.0)
                 t_err.join(timeout=1.0)
-                raise CertificateProcessingError(
-                    "Isolated document container exceeded wall-clock deadline.",
-                    code="DOCUMENT_OCR_TIMEOUT",
-                ) from exc
+                if needs_cleanup:
+                    _cleanup_container(docker_bin, container_name)
 
-            t_out.join(timeout=1.0)
-            t_err.join(timeout=1.0)
-            if overflow.is_set():
-                raise CertificateProcessingError(
-                    "Isolated document container exceeded stdio output limit.",
-                    code="WORKER_OUTPUT_LIMIT",
-                )
-
-            result_path = out_dir / "result.json"
-            if not result_path.exists() or result_path.is_symlink():
-                raise CertificateProcessingError(
-                    f"Isolated worker exited ({rc}) without valid output.",
-                    code="WORKER_NO_OUTPUT",
-                )
-            if result_path.stat().st_size > _MAX_RESULT_JSON_BYTES:
-                raise CertificateProcessingError(
-                    "Isolated worker output JSON exceeded size limit.",
-                    code="WORKER_OUTPUT_LIMIT",
-                )
-
-            try:
-                raw_result = json.loads(result_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise CertificateProcessingError(
-                    "Isolated worker produced unreadable output.",
-                    code="WORKER_INVALID_OUTPUT",
-                ) from exc
-
-            status = raw_result.get("status")
-            if status == "quarantined":
-                code = str(raw_result.get("code", "MALFORMED_DOCUMENT"))
-                raise CertificateQuarantineError(
-                    f"Quarantined by isolated worker ({code}).",
-                    code=code,
-                )
-            if status != "ok":
-                code = str(raw_result.get("code", "WORKER_FAILED"))
-                raise CertificateProcessingError(
-                    f"Isolated worker failed ({code}).",
-                    code=code,
-                )
-
-            pages = [
-                PageExtractionResult(
-                    page_number=int(p["page_number"]),
-                    method=PageExtractionMethod(str(p["method"])),
-                    raw_text=str(p["raw_text"]),
-                    char_count=int(p["char_count"]),
-                    mean_confidence=float(p["mean_confidence"]),
-                    word_count=int(p["word_count"]),
-                    low_confidence_words=int(p["low_confidence_words"]),
-                )
-                for p in raw_result.get("pages", [])
-            ]
-            return SandboxExtractionResult(
-                page_count=int(raw_result["page_count"]),
-                image_width=(
-                    int(raw_result["image_width"])
-                    if raw_result.get("image_width") is not None
-                    else None
-                ),
-                image_height=(
-                    int(raw_result["image_height"])
-                    if raw_result.get("image_height") is not None
-                    else None
-                ),
-                pages=pages,
-                truncated=bool(raw_result.get("truncated", False)),
-                incomplete_pages=bool(raw_result.get("incomplete_pages", False)),
+            raw_result = _read_bounded_result_file(out_dir / "result.json")
+            return validate_worker_result_payload(
+                raw_result,
+                return_code=rc,
+                detected_format=detected_format,
+                policy=policy,
             )

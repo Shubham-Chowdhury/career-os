@@ -35,7 +35,7 @@ def _apply_posix_rlimits() -> None:
         return
     try:
         resource.setrlimit(resource.RLIMIT_CPU, (120, 120))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024 * 1024, 32 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (4 * 1024 * 1024, 4 * 1024 * 1024))
     except (OSError, ValueError):
         pass
 
@@ -101,6 +101,13 @@ def _run_bounded_subprocess(
         t_out.join(timeout=1.0)
         t_err.join(timeout=1.0)
         raise TimeoutError("Subprocess exceeded wall-clock timeout.") from exc
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
     t_out.join(timeout=1.0)
     t_err.join(timeout=1.0)
@@ -290,10 +297,14 @@ def _process_request(input_dir: Path) -> dict[str, Any]:
                         truncated = True
                         incomplete_pages = True
                         break
-                    rem_doc = doc_deadline - time.monotonic()
-                    if rem_doc <= 0:
+                    now_mono = time.monotonic()
+                    if now_mono >= doc_deadline:
                         incomplete_pages = True
                         break
+
+                    # FIX-008: Single shared monotonic deadline for all stages of this page
+                    page_deadline = min(doc_deadline, now_mono + page_timeout_cap)
+
                     raw_text = reader.pages[idx].extract_text() or ""
                     norm_digital = _normalize(raw_text)
                     non_ws = sum(1 for ch in norm_digital if not ch.isspace())
@@ -317,7 +328,7 @@ def _process_request(input_dir: Path) -> dict[str, Any]:
                         )
                         continue
 
-                    render_budget = min(page_timeout_cap, doc_deadline - time.monotonic())
+                    render_budget = page_deadline - time.monotonic()
                     if render_budget <= 0:
                         incomplete_pages = True
                         break
@@ -330,7 +341,7 @@ def _process_request(input_dir: Path) -> dict[str, Any]:
                         max_height=int(req["max_rendered_height"]),
                         timeout_seconds=render_budget,
                     )
-                    ocr_budget = min(page_timeout_cap, doc_deadline - time.monotonic())
+                    ocr_budget = page_deadline - time.monotonic()
                     if ocr_budget <= 0:
                         incomplete_pages = True
                         break

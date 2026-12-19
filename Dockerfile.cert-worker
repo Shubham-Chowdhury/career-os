@@ -2,14 +2,27 @@ FROM python:3.12-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3-pil \
-        python3-pypdf \
         tesseract-ocr \
         poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+COPY requirements-cert-worker.lock /app/requirements-cert-worker.lock
+RUN python -m pip install --require-hashes --no-deps --no-cache-dir \
+    -r /app/requirements-cert-worker.lock
+
 COPY src/careeros/certificates/worker_entry.py /app/worker_entry.py
 
+RUN python -B -c "import os, shutil, sys, PIL, pypdf; \
+assert sys.version_info[:2] == (3, 12), sys.version; \
+assert PIL.__version__ == '12.3.0', PIL.__version__; \
+assert pypdf.__version__ == '6.21.4', pypdf.__version__; \
+assert shutil.which('tesseract'), 'missing tesseract'; \
+assert shutil.which('pdftoppm'), 'missing pdftoppm'; \
+assert os.path.isfile('/app/worker_entry.py'), 'missing worker_entry.py'; \
+print('worker build check OK:', sys.version_info[:2], PIL.__version__, pypdf.__version__)"
+
 USER 65534:65534
-ENTRYPOINT ["python3", "/app/worker_entry.py"]
+RUN python -B -c "import sys; sys.path.insert(0, '/app'); import worker_entry; assert callable(worker_entry.main)"
+
+ENTRYPOINT ["python", "-B", "/app/worker_entry.py"]

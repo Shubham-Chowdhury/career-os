@@ -70,6 +70,11 @@ jobs:
           expected = {}
           expected.update(parse_lock("requirements-build.lock"))
           expected.update(parse_lock("requirements-ci.lock"))
+          worker_lock = parse_lock("requirements-cert-worker.lock")
+          assert worker_lock, "requirements-cert-worker.lock must not be empty"
+          for pkg, ver in worker_lock.items():
+              assert pkg in expected, f"Worker package missing from CI lock: {pkg}"
+              assert expected[pkg] == ver, f"Worker version mismatch for {pkg}"
           installed = {
               d.metadata["Name"].lower().replace("_", "-"): d.version
               for d in md.distributions()
@@ -101,7 +106,7 @@ jobs:
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
         run: |
           pytest -v --cov=careeros --cov-branch --cov-report=term-missing
-          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*" --omit="src/careeros/certificates/worker_entry.py" --precision=2 --fail-under=90
+          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*" --precision=2 --fail-under=90
           python -m coverage json -o /tmp/coverage.json
           python -c '
           import json
@@ -118,7 +123,6 @@ jobs:
           )
           exempt = {
               "src/careeros/certificates/__init__.py",
-              "src/careeros/certificates/worker_entry.py",
               "src/careeros/collectors/__init__.py",
               "src/careeros/knowledge/__init__.py",
               "src/careeros/vault/__init__.py",
