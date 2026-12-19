@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-19
-**Last Reviewed Prompt:** `PROMPT 006-E — FINAL VAULT VALIDATION BOUNDARY AND CI CLOSURE`
-**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CI #27` Failed on `53f5942`; `Prompt 006-E` Fixes Authored — Awaiting Hosted CI**)
+**Last Reviewed Prompt:** `PROMPT 006-F — FINAL VAULT QUALITY GATE CORRECTION`
+**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CI #28` Failed Solely on 1 Unused Import (`F401`); `Prompt 006-F` Fix Authored — Awaiting `CI #29`**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -57,10 +57,8 @@
   - `F-007`–`F-009`: Strict `owner_provider_id` precedence, authoritative `max_requests`, `bytes_transferred` accounting, symlink/truncation rejection.
   - `F-010`: Added `pytest-cov>=7.0,<8.0` and `--cov=careeros --cov-branch --cov-report=term-missing` in CI; refreshed hash-verified `requirements-ci.lock` via `CareerOS Lock Dependencies (Bootstrap) #2` (`coverage==7.18.0`, `pytest-cov==7.1.0`).
 - **Hosted CI #22 (`7fadca2fc7d8ce35b1fe8db5165399c531d43cc8`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50464697685 (`34s`) — **140 passed in 1.59s** (`0` failed, `0` skipped, `0` warnings), all quality gates passed, `21` locked packages verified, `94%` overall combined coverage, **`93.93%` scoped `MOD-01`–`MOD-03` coverage** (`collectors/github.py` `91.51%`, `collectors/transport.py` `92.81%`, `collectors/models.py` `93.42%`, `change_detection.py` `100.00%`, `knowledge/storage.py` `98.85%`, `knowledge/privacy.py` `90.34%`, `knowledge/snapshot.py` `91.92%`). **`CP-3` unit & mocked-integration checkpoint VERIFIED.**
-- **Hosted CI #27 (`53f5942bd832f6e0086268b3d2fc01936372b0c1`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50475375245 — Lock parity, Ruff lint/format, and CLI smoke passed; Pytest `156 passed, 1 failed` (`1.93s`, `94%` overall; `github_store.py` `98%`, `materializer.py` `92%`, `models.py` `93%`, `orchestrator.py` `91%`, `sqlite_index.py` `91%`, `store.py` `90%`); Mypy strict (`1` error) and Pytest (`AttributeError`) failed on `bad_snap` in `test_f034_materializer_branch_coverage_and_lifecycle_edges`.
-- **Prompt 006-E (`FIX-001`–`FIX-003` & `store.py` Coverage, Authored — Awaiting Hosted CI):**
-  - `FIX-001`–`FIX-003`: Replaced `model_construct` with `model_copy(update=...)`, added entry `KnowledgeSnapshot.model_validate(..., warnings="error")` boundary in `materialize_collection_into_knowledge()`, and verified zero `AttributeError`, zero warnings, and zero canary leakage.
-  - Added `test_f034_store_contract_edge_cases` covering `decode_bundle_from_files`, `InMemoryVaultStorage`, and `FileVaultStorage` error/revision branches.
+- **Hosted CI #28 (`2b1022e4ea2b3452571b4e6f84dacc06ba618361`, FAILED solely on 1 `F401` lint error):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50476971513 — Lock parity (`21` packages), Ruff format, Mypy strict (`44` files), CLI smoke, and Pytest (**158 passed, 0 failed, 0 skipped in 1.57s**) all passed; **94.56% scoped coverage** (`95%` overall), with every substantive scoped module exceeding `90.00%` (`github_store.py` `97.86%`, `materializer.py` `92.53%`, `models.py` `93.10%`, `orchestrator.py` `90.62%`, `sqlite_index.py` `91.43%`, `store.py` `99.47%`).
+- **Prompt 006-F (`FIX-001`, Authored — Awaiting `CI #29`):** Removed the single unused `KnowledgeSnapshot` import (`F401`) in `tests/test_vault_orchestrator_and_sqlite.py`. Final Phase 006 closure remains pending an all-green hosted CI run.
 
 ---
 

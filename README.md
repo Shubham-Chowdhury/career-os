@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71f2c7b83a209ba61e3a6997f5791cbeec3`) is **Complete** and Phase 3 `CP-3` is **Verified** (`CI #22` at `7fadca2`: `140 passed`, `94%` overall / `93.93%` scoped `MOD-01`–`MOD-03` coverage). `Prompt 006` (`src/careeros/vault/` durable vault contract, GitHub Git Data adapter, ephemeral SQLite index, and collection orchestrator) is **Authored — Awaiting Hosted CI**. Live `career-vault`, `OQ-02`, real GitHub credentials, Gemini API, CV/Portfolio generation, and production scheduling are **not** connected yet.
+> **Current Status:** Phase 2 (`c1cae71f2c7b83a209ba61e3a6997f5791cbeec3`) is **Complete** and Phase 3 `CP-3` is **Verified** (`CI #22` at `7fadca2`: `140 passed`, `94%` overall / `93.93%` scoped `MOD-01`–`MOD-03` coverage). `Prompt 006` (`src/careeros/vault/` durable vault contract, GitHub Git Data adapter, ephemeral SQLite index, and collection orchestrator) passed all `158` tests and `94.56%` scoped coverage in `CI #28` (`2b1022e`, failed solely on 1 `F401` unused import); `Prompt 006-F` is **Authored — Awaiting `CI #29`**. Live `career-vault`, `OQ-02`, real GitHub credentials, Gemini API, CV/Portfolio generation, and production scheduling are **not** connected yet.
 
 ---
 

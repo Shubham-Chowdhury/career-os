@@ -886,7 +886,6 @@ def test_f034_materializer_branch_coverage_and_lifecycle_edges() -> None:
         RepositoryMetadataSnapshot,
     )
     from careeros.knowledge.entities import RepositoryRecord
-    from careeros.knowledge.snapshot import KnowledgeSnapshot
     from careeros.vault.materializer import (
         _sanitise_excerpt,
         materialize_collection_into_knowledge,
