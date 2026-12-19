@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 from pydantic import Field, StrictInt
 
-from careeros.collectors.models import GitHubTokenCredential
+from careeros.collectors.models import DiscoveryPolicy, GitHubTokenCredential
 from careeros.errors import (
     ConfigValidationError,
     GitHubAuthError,
@@ -174,6 +174,17 @@ class RateLimitedGitHubClient:
             raise ConfigValidationError("Invalid transport resource budget configuration.")
         if max_transferred_bytes < max_response_bytes:
             raise ConfigValidationError("max_transferred_bytes must be >= max_response_bytes.")
+        if (
+            not math.isfinite(base_backoff_seconds)
+            or base_backoff_seconds < 0
+            or not math.isfinite(max_backoff_seconds)
+            or max_backoff_seconds < base_backoff_seconds
+            or not math.isfinite(max_total_wait_seconds)
+            or max_total_wait_seconds < 0
+            or not math.isfinite(secondary_rate_limit_fallback_seconds)
+            or secondary_rate_limit_fallback_seconds < 0
+        ):
+            raise ConfigValidationError("Invalid retry or backoff configuration.")
         self._transport = transport
         self._credential = credential
         self._allowed_host = allowed_host
@@ -192,6 +203,31 @@ class RateLimitedGitHubClient:
         self._bytes_transferred = 0
         self._total_wait_seconds = 0.0
 
+    @classmethod
+    def from_policy(
+        cls,
+        *,
+        transport: HttpTransport,
+        credential: GitHubTokenCredential,
+        policy: DiscoveryPolicy,
+        allowed_host: str = DEFAULT_GITHUB_API_HOST,
+        epoch_clock: Callable[[], float] = time.time,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> "RateLimitedGitHubClient":
+        """Construct a RateLimitedGitHubClient whose limits match DiscoveryPolicy."""
+        return cls(
+            transport=transport,
+            credential=credential,
+            allowed_host=allowed_host,
+            timeout_seconds=policy.timeout_seconds,
+            max_response_bytes=policy.max_response_bytes,
+            max_transferred_bytes=policy.max_transferred_bytes,
+            max_requests=policy.max_requests,
+            max_retries=policy.max_retries,
+            epoch_clock=epoch_clock,
+            sleeper=sleeper,
+        )
+
     @property
     def credential(self) -> GitHubTokenCredential:
         """Return injected credential metadata (token remains redacted)."""
@@ -201,6 +237,26 @@ class RateLimitedGitHubClient:
     def max_requests(self) -> int:
         """Return authoritative request budget for this client."""
         return self._max_requests
+
+    @property
+    def max_transferred_bytes(self) -> int:
+        """Return authoritative aggregate transfer budget for this client."""
+        return self._max_transferred_bytes
+
+    @property
+    def max_response_bytes(self) -> int:
+        """Return authoritative per-response byte limit for this client."""
+        return self._max_response_bytes
+
+    @property
+    def timeout_seconds(self) -> float:
+        """Return authoritative per-request timeout in seconds."""
+        return self._timeout_seconds
+
+    @property
+    def max_retries(self) -> int:
+        """Return authoritative retry limit for this client."""
+        return self._max_retries
 
     @property
     def requests_used(self) -> int:
@@ -286,11 +342,11 @@ class RateLimitedGitHubClient:
                 attempt += 1
                 continue
 
-            if len(resp.body) > self._max_response_bytes:
-                raise GitHubResponseError("GitHub API response exceeded max_response_bytes.")
             self._bytes_transferred += len(resp.body)
             if self._bytes_transferred > self._max_transferred_bytes:
                 raise GitHubBudgetExhaustedError("GitHub API aggregate transfer budget exceeded.")
+            if len(resp.body) > self._max_response_bytes:
+                raise GitHubResponseError("GitHub API response exceeded max_response_bytes.")
 
             status = resp.status_code
             if 200 <= status < 300:

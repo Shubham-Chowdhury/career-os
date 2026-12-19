@@ -154,3 +154,29 @@ def test_change_detection_handles_partial_scans_archival_and_evidence_invalidati
     assert full_diff.visibility_changes == ["proj_telemetry"]
     full_by_id = {c.entity_id: c for c in full_diff.changes}
     assert full_by_id["proj_telemetry"].change == ChangeKind.ARCHIVED
+
+
+def test_storage_revision_increment_missing_expected_revision_and_invalid_schema(
+    tmp_path: Path,
+) -> None:
+    """Cover storage.path, missing-store revision mismatch, increment, and bad JSON."""
+    store_path = tmp_path / "kb.json"
+    storage = JsonFileKnowledgeStorage(store_path)
+    assert storage.path == store_path
+
+    snap = build_synthetic_demo_snapshot()
+    with pytest.raises(StaleRevisionError):
+        storage.save(snap, expected_revision=1)
+
+    saved1 = storage.save(snap)
+    assert saved1.revision == snap.revision
+
+    # Modifying snapshot increments revision
+    updated = saved1.model_copy(update={"owner_handle": "updated-owner"})
+    saved2 = storage.save(updated, expected_revision=saved1.revision)
+    assert saved2.revision == saved1.revision + 1
+
+    # Invalid snapshot fields on load raise KnowledgeValidationError
+    store_path.write_text('{"schema_version": "1.0.0", "unknown": true}', encoding="utf-8")
+    with pytest.raises(KnowledgeValidationError):
+        storage.load()

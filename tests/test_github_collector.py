@@ -11,7 +11,12 @@ from careeros.change_detection import SyncState
 from careeros.collectors.github import GitHubCollector
 from careeros.collectors.models import DiscoveryPolicy, GitHubTokenCredential, TokenScheme
 from careeros.collectors.transport import HttpResponse, RateLimitedGitHubClient
-from careeros.errors import ConfigValidationError, GitHubResponseError
+from careeros.errors import (
+    ConfigValidationError,
+    GitHubBudgetExhaustedError,
+    GitHubResponseError,
+    TransportSecurityError,
+)
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -101,11 +106,10 @@ def _make_collector(
     scheme: TokenScheme = TokenScheme.FINE_GRAINED_PAT,
 ) -> tuple[GitHubCollector, RouterTransport]:
     transport = RouterTransport(routes)
-    client = RateLimitedGitHubClient(
+    client = RateLimitedGitHubClient.from_policy(
         transport=transport,
         credential=GitHubTokenCredential("ghp_synthetic_test", scheme=scheme),
-        max_requests=policy.max_requests,
-        max_transferred_bytes=policy.max_transferred_bytes,
+        policy=policy,
         sleeper=lambda _: None,
     )
     return GitHubCollector(client=client, policy=policy), transport
@@ -323,3 +327,217 @@ def test_f009_symlink_and_size_mismatch_and_sha_race_rejected() -> None:
     r_race = c_race.collect_and_reconcile(SyncState())
     assert r_race.reconciliation is None
     assert any("GITHUB_RESPONSE_ERROR" in f for f in r_race.partial_failures)
+
+
+def test_discovery_policies_public_private_allowlist_exclusions_forks_archives() -> None:
+    """F-018 restored: Exclusions, forks, archives, and visibility filters behave strictly."""
+    u1 = "https://api.github.com/user/repos?per_page=100&affiliation=owner&sort=updated"
+    pub_ok = _repo_dict(node_id="R_pub", full_name="synth-owner/pub-ok")
+    priv_ok = _repo_dict(node_id="R_priv", full_name="synth-owner/priv-ok", visibility="private")
+    priv_no = _repo_dict(node_id="R_no", full_name="synth-owner/priv-no", visibility="private")
+    excl = _repo_dict(node_id="R_ex", full_name="synth-owner/excluded")
+    fork_repo = _repo_dict(node_id="R_fk", full_name="synth-owner/forked", fork=True)
+    arch_repo = _repo_dict(node_id="R_ar", full_name="synth-owner/archived", archived=True)
+
+    routes: dict[str, HttpResponse | list[HttpResponse]] = {
+        u1: _ok([pub_ok, priv_ok, priv_no, excl, fork_repo, arch_repo]),
+        "https://api.github.com/repos/synth-owner/pub-ok/commits/main": _ok({"sha": SHA_A}),
+        f"https://api.github.com/repos/synth-owner/pub-ok/readme?ref={SHA_A}": _ok(
+            _file_item("README.md", "pub")
+        ),
+        "https://api.github.com/repos/synth-owner/pub-ok/languages": _ok({}),
+        f"https://api.github.com/repos/synth-owner/pub-ok/commits?sha={SHA_A}&per_page=20": _ok(
+            []
+        ),
+        "https://api.github.com/repos/synth-owner/priv-ok/commits/main": _ok({"sha": SHA_B}),
+        f"https://api.github.com/repos/synth-owner/priv-ok/readme?ref={SHA_B}": _ok(
+            _file_item("README.md", "priv")
+        ),
+        "https://api.github.com/repos/synth-owner/priv-ok/languages": _ok({}),
+        f"https://api.github.com/repos/synth-owner/priv-ok/commits?sha={SHA_B}&per_page=20": _ok(
+            []
+        ),
+    }
+    policy = DiscoveryPolicy(
+        owner="synth-owner",
+        include_public=True,
+        private_allowlist=frozenset({"R_priv"}),
+        excluded_repos=frozenset({"synth-owner/excluded"}),
+    )
+    c, _ = _make_collector(routes, policy)
+    res = c.collect_and_reconcile(SyncState())
+    assert res.complete_inventory is True
+    assert [o.node_id for o in res.observations] == ["R_priv", "R_pub"]
+
+
+def test_pagination_duplicates_and_repeated_cursor_detection() -> None:
+    """F-018 restored + pagination safety: Deduplicates IDs, rejects loops/bad endpoints."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    u2 = (
+        "https://api.github.com/users/synth-owner/repos"
+        "?per_page=100&type=owner&sort=updated&page=2"
+    )
+    r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
+    r2 = _repo_dict(node_id="R_2", full_name="synth-owner/two")
+
+    # Multi-page with duplicate node_id across pages -> deduplicated cleanly
+    c_ok, _ = _make_collector(
+        {
+            u1: _ok([r1], headers={"link": f'<{u2}>; rel="next"'}),
+            u2: _ok([r1, r2]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(
+                _file_item("README.md", "1")
+            ),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({}),
+            f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_A}&per_page=20": _ok(
+                []
+            ),
+            f"https://api.github.com/repos/synth-owner/two/readme?ref={SHA_B}": _ok(
+                _file_item("README.md", "2")
+            ),
+            "https://api.github.com/repos/synth-owner/two/languages": _ok({}),
+            f"https://api.github.com/repos/synth-owner/two/commits?sha={SHA_B}&per_page=20": _ok(
+                []
+            ),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    res_ok = c_ok.collect_and_reconcile(SyncState())
+    assert res_ok.complete_inventory is True
+    assert [o.node_id for o in res_ok.observations] == ["R_1", "R_2"]
+
+    # Repeated cursor loop rejected
+    c_loop, _ = _make_collector(
+        {u1: _ok([r1], headers={"link": f'<{u1}>; rel="next"'})},
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    with pytest.raises(GitHubResponseError, match="Repeated pagination URL"):
+        c_loop.collect_and_reconcile(SyncState())
+
+    # Unexpected same-origin pagination endpoint rejected
+    bad_next = "https://api.github.com/organizations"
+    c_bad_ep, _ = _make_collector(
+        {u1: _ok([r1], headers={"link": f'<{bad_next}>; rel="next"'})},
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    with pytest.raises(TransportSecurityError):
+        c_bad_ep.collect_and_reconcile(SyncState())
+
+
+def test_empty_repo_and_url_encoded_branch_and_content_and_contributions() -> None:
+    """F-018 restored: URL-encoded branch names, genuine absent optional files, and contributions."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo_dict(
+        node_id="R_1",
+        full_name="synth-owner/app",
+        default_branch="release/v1.0+rc1",
+    )
+    c, _ = _make_collector(
+        {
+            u1: _ok([r1]),
+            "https://api.github.com/repos/synth-owner/app/commits/release%2Fv1.0%2Brc1": _ok(
+                {"sha": SHA_A}
+            ),
+            # No readme, no manifests, no languages -> genuine 404s handled cleanly
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    res = c.collect_and_reconcile(SyncState())
+    assert res.complete_inventory is True
+    assert res.fetched_evidence["R_1"].fetched_files == {}
+
+
+def test_invalid_base64_oversized_file_rejected() -> None:
+    """F-018 restored: Invalid base64 and oversized files rejected."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo_dict(node_id="R_1", full_name="synth-owner/app")
+    head_url = "https://api.github.com/repos/synth-owner/app/commits/main"
+    readme_url = f"https://api.github.com/repos/synth-owner/app/readme?ref={SHA_A}"
+    policy = DiscoveryPolicy(owner="synth-owner", include_public=True, max_file_bytes=256)
+
+    c_b64, _ = _make_collector(
+        {
+            u1: _ok([r1]),
+            head_url: _ok({"sha": SHA_A}),
+            readme_url: _ok(
+                {"type": "file", "size": 4, "encoding": "base64", "content": "!!!bad!!!"}
+            ),
+        },
+        policy,
+    )
+    assert c_b64.collect_and_reconcile(SyncState()).reconciliation is None
+
+    big = b"x" * 300
+    c_big, _ = _make_collector(
+        {
+            u1: _ok([r1]),
+            head_url: _ok({"sha": SHA_A}),
+            readme_url: _ok(
+                {
+                    "type": "file",
+                    "size": len(big),
+                    "encoding": "base64",
+                    "content": base64.b64encode(big).decode("ascii"),
+                }
+            ),
+        },
+        policy,
+    )
+    assert c_big.collect_and_reconcile(SyncState()).reconciliation is None
+
+
+@pytest.mark.parametrize(
+    "bad_repo",
+    [
+        {"id": 1, "full_name": "synth-owner/app"},
+        {"id": 1, "node_id": "R_1"},
+        {"id": 1, "node_id": "R_1", "full_name": "badname"},
+        {
+            "id": 1,
+            "node_id": "R_1",
+            "full_name": "synth-owner/app",
+            "owner": {"login": "synth-owner"},
+            "visibility": "public",
+            "pushed_at": "not-a-timestamp",
+            "default_branch": "main",
+        },
+    ],
+)
+def test_malformed_metadata_rejected(bad_repo: dict[str, Any]) -> None:
+    """F-018 restored: Malformed repository metadata fails closed."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    c, _ = _make_collector(
+        {
+            u1: _ok([bad_repo]),
+            "https://api.github.com/repos/synth-owner/app/commits/main": _ok({"sha": SHA_A}),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    with pytest.raises(GitHubResponseError):
+        c.collect_and_reconcile(SyncState())
+
+
+def test_f017_unified_resource_limits_and_continuation_bounds() -> None:
+    """F-017: Client/policy limit mismatches and oversized continuation state fail closed."""
+    policy = DiscoveryPolicy(owner="synth-owner", include_public=True, max_transferred_bytes=4096)
+    mismatched_client = RateLimitedGitHubClient(
+        transport=RouterTransport({}),
+        credential=GitHubTokenCredential("ghp_test", scheme=TokenScheme.FINE_GRAINED_PAT),
+        max_requests=policy.max_requests,
+        max_transferred_bytes=8192,
+    )
+    with pytest.raises(ConfigValidationError):
+        GitHubCollector(client=mismatched_client, policy=policy)
+
+    # Continuation exceeding max_staged_repos fails closed
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
+    r2 = _repo_dict(node_id="R_2", full_name="synth-owner/two")
+    c_cap, _ = _make_collector(
+        {u1: _ok([r1, r2])},
+        DiscoveryPolicy(owner="synth-owner", include_public=True, max_staged_repos=1),
+    )
+    with pytest.raises(GitHubBudgetExhaustedError):
+        c_cap.collect_and_reconcile(SyncState())

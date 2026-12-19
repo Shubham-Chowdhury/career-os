@@ -50,6 +50,7 @@ class RepositorySyncEntry(StrictBaseModel):
     observation: RepositoryObservation
     content_digest: Sha256Digest
     metadata_digest: Sha256Digest | None = None
+    analysis_policy_digest: Sha256Digest | None = None
     availability: Availability = Availability.OBSERVED
 
 
@@ -176,6 +177,7 @@ def reconcile(
     *,
     complete_inventory: bool,
     fetched_metadata_digests: Mapping[str, str] | None = None,
+    fetched_analysis_policy_digests: Mapping[str, str] | None = None,
 ) -> ReconciliationResult:
     """Commit a new checkpoint in memory only after every planned fetch succeeded.
 
@@ -229,20 +231,29 @@ def reconcile(
             if fetched_metadata_digests is not None
             else (prior.metadata_digest if prior is not None else None)
         )
+        policy_digest = (
+            fetched_analysis_policy_digests.get(node_id)
+            if fetched_analysis_policy_digests is not None
+            else (prior.analysis_policy_digest if prior is not None else None)
+        )
         entry = RepositorySyncEntry(
             observation=observation,
             content_digest=digest,
             metadata_digest=meta_digest,
+            analysis_policy_digest=policy_digest,
         )
         entries.append(entry)
         reasons = [ChangeReason.ADDED] if prior is None else _metadata_reasons(prior, observation)
         if prior is not None and prior.content_digest != digest:
             reasons.append(ChangeReason.CONTENT_CHANGED)
+        if prior is not None and meta_digest is not None and prior.metadata_digest != meta_digest:
+            reasons.append(ChangeReason.METADATA_CHANGED)
         if (
             prior is not None
-            and prior.metadata_digest is not None
-            and meta_digest is not None
-            and prior.metadata_digest != meta_digest
+            and prior.analysis_policy_digest is not None
+            and policy_digest is not None
+            and prior.analysis_policy_digest != policy_digest
+            and ChangeReason.METADATA_CHANGED not in reasons
         ):
             reasons.append(ChangeReason.METADATA_CHANGED)
         # A commit-only change may leave analysed bytes identical. Security and

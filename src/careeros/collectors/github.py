@@ -2,6 +2,8 @@
 
 import base64
 import binascii
+import hashlib
+import json
 import urllib.parse
 from datetime import datetime
 from typing import Any, Literal
@@ -19,25 +21,33 @@ from careeros.change_detection import (
     reconcile,
 )
 from careeros.collectors.models import (
+    CONTINUATION_SCHEMA_VERSION,
     CollectedRepositoryEvidence,
     CollectionContinuationState,
     ContributionEvidence,
     DiscoveryPolicy,
     GitHubCollectionResult,
+    MutableAnalysisRefresh,
+    RepositoryMetadataSnapshot,
+    StagedRepositorySummary,
     TokenScheme,
 )
 from careeros.collectors.transport import (
     DEFAULT_GITHUB_API_HOST,
     RateLimitedGitHubClient,
     parse_next_link,
+    validate_trusted_github_url,
 )
 from careeros.errors import (
     ConfigValidationError,
     GitHubAuthError,
     GitHubBudgetExhaustedError,
     GitHubCollectorError,
+    GitHubNotFoundError,
+    GitHubPermissionError,
     GitHubResponseError,
     InputValidationError,
+    TransportSecurityError,
 )
 
 ANALYSIS_SCHEMA_VERSION = "1.0.0"
@@ -52,6 +62,56 @@ MANIFEST_CANDIDATES: tuple[str, ...] = (
     "build.gradle",
     "Dockerfile",
 )
+
+
+def _canonical_sha256(payload: Any) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def compute_analysis_policy_digest(policy: DiscoveryPolicy) -> str:
+    """Return canonical digest of mutable analysis-policy inputs."""
+    return _canonical_sha256(
+        {
+            "analysis_schema_version": ANALYSIS_SCHEMA_VERSION,
+            "owner": policy.owner.lower(),
+            "owner_provider_id": policy.owner_provider_id,
+            "collect_releases": policy.collect_releases,
+            "max_commits_sample": policy.max_commits_sample,
+        }
+    )
+
+
+def compute_policy_fingerprint(
+    policy: DiscoveryPolicy,
+    *,
+    credential_scheme: TokenScheme,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+) -> str:
+    """Return non-secret canonical fingerprint binding continuation to authz policy."""
+    return _canonical_sha256(
+        {
+            "continuation_schema_version": CONTINUATION_SCHEMA_VERSION,
+            "analysis_schema_version": ANALYSIS_SCHEMA_VERSION,
+            "api_host": api_host.lower(),
+            "credential_scheme": credential_scheme.value,
+            "owner": policy.owner.lower(),
+            "owner_provider_id": policy.owner_provider_id,
+            "include_public": policy.include_public,
+            "private_allowlist": sorted(policy.private_allowlist),
+            "private_allowlist_numeric_ids": sorted(policy.private_allowlist_numeric_ids),
+            "excluded_repos": sorted(item.lower() for item in policy.excluded_repos),
+            "include_forks": policy.include_forks,
+            "include_archived": policy.include_archived,
+            "collect_releases": policy.collect_releases,
+            "max_commits_sample": policy.max_commits_sample,
+        }
+    )
+
+
+def compute_sync_state_digest(state: SyncState) -> str:
+    """Return canonical digest of the starting MOD-02 SyncState."""
+    return _canonical_sha256(state.model_dump(mode="json"))
 
 
 def _parse_github_timestamp(raw: Any, field_name: str) -> datetime | None:
@@ -89,6 +149,21 @@ def _validate_owner_repo(full_name: str) -> tuple[str, str]:
     if len(parts) != 2 or not parts[0] or not parts[1]:
         raise GitHubResponseError(f"Invalid repository full_name: '{full_name}'.")
     return parts[0], parts[1]
+
+
+def _sanitise_https_url(raw: Any) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        return None
+    parsed = urllib.parse.urlsplit(raw.strip())
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    return raw.strip()
 
 
 def _is_repo_authorised(raw_repo: dict[str, Any], policy: DiscoveryPolicy) -> bool:
@@ -153,21 +228,99 @@ def _decode_content_payload(raw_content: Any, *, max_file_bytes: int) -> bytes |
     return decoded
 
 
-def _build_metadata_digest(
-    raw_repo: dict[str, Any],
-    *,
-    max_commits_sample: int,
-) -> str:
+def _build_metadata_digest(raw_repo: dict[str, Any]) -> str:
     topics_raw = raw_repo.get("topics") or []
     topics = sorted({str(t) for t in topics_raw if isinstance(t, str)})
     payload = {
         "analysis_schema_version": ANALYSIS_SCHEMA_VERSION,
         "description": raw_repo.get("description"),
-        "homepage": raw_repo.get("homepage") or None,
+        "homepage": _sanitise_https_url(raw_repo.get("homepage")),
         "topics": topics,
-        "max_commits_sample": max_commits_sample,
     }
     return metadata_digest(payload)
+
+
+def _extract_staged_summary(
+    raw_repo: dict[str, Any],
+    *,
+    head_sha: str | None = None,
+) -> StagedRepositorySummary:
+    full_name = raw_repo.get("full_name")
+    if not isinstance(full_name, str) or not full_name:
+        raise GitHubResponseError("Repository metadata missing full_name.")
+    owner, _ = _validate_owner_repo(full_name)
+    default_branch = raw_repo.get("default_branch")
+    if not isinstance(default_branch, str) or not default_branch:
+        raise GitHubResponseError(f"Repository '{full_name}' missing default_branch.")
+    node_id = raw_repo.get("node_id")
+    if not isinstance(node_id, str) or not node_id:
+        raise GitHubResponseError("Repository metadata missing immutable node_id.")
+
+    raw_id = raw_repo.get("id")
+    numeric_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+    topics_raw = raw_repo.get("topics") or []
+    topics = tuple(sorted({str(t) for t in topics_raw if isinstance(t, str)}))
+
+    try:
+        return StagedRepositorySummary(
+            node_id=node_id,
+            numeric_id=numeric_id,
+            full_name=full_name,
+            owner=owner,
+            default_branch=default_branch,
+            visibility=_parse_visibility(raw_repo),
+            archived=bool(raw_repo.get("archived", False)),
+            fork=bool(raw_repo.get("fork", False)),
+            pushed_at=_parse_github_timestamp(raw_repo.get("pushed_at"), "pushed_at"),
+            created_at=_parse_github_timestamp(raw_repo.get("created_at"), "created_at"),
+            updated_at=_parse_github_timestamp(raw_repo.get("updated_at"), "updated_at"),
+            description=raw_repo.get("description")
+            if isinstance(raw_repo.get("description"), str)
+            else None,
+            html_url=_sanitise_https_url(raw_repo.get("html_url")),
+            homepage=_sanitise_https_url(raw_repo.get("homepage")),
+            topics=topics,
+            head_sha=head_sha,
+            metadata_digest=_build_metadata_digest(raw_repo),
+        )
+    except ValidationError as exc:
+        raise GitHubResponseError("Invalid repository metadata fields.") from exc
+
+
+def _observation_from_summary(summary: StagedRepositorySummary) -> RepositoryObservation:
+    try:
+        return RepositoryObservation(
+            node_id=summary.node_id,
+            full_name=summary.full_name,
+            default_branch=summary.default_branch,
+            head_sha=summary.head_sha,
+            pushed_at=summary.pushed_at,
+            visibility=summary.visibility,
+            archived=summary.archived,
+            fork=summary.fork,
+        )
+    except ValidationError as exc:
+        raise GitHubResponseError("Invalid repository observation metadata.") from exc
+
+
+def _metadata_snapshot_from_summary(
+    summary: StagedRepositorySummary,
+    *,
+    is_empty: bool,
+) -> RepositoryMetadataSnapshot:
+    return RepositoryMetadataSnapshot(
+        node_id=summary.node_id,
+        numeric_id=summary.numeric_id,
+        full_name=summary.full_name,
+        owner=summary.owner,
+        description=summary.description,
+        html_url=summary.html_url,
+        homepage=summary.homepage,
+        topics=summary.topics,
+        pushed_at=summary.pushed_at,
+        metadata_digest=summary.metadata_digest,
+        is_empty=is_empty,
+    )
 
 
 class GitHubCollector:
@@ -180,9 +333,15 @@ class GitHubCollector:
         policy: DiscoveryPolicy,
         api_host: str = DEFAULT_GITHUB_API_HOST,
     ) -> None:
-        if client.max_requests != policy.max_requests:
+        if (
+            client.max_requests != policy.max_requests
+            or client.max_transferred_bytes != policy.max_transferred_bytes
+            or client.max_response_bytes != policy.max_response_bytes
+            or client.timeout_seconds != policy.timeout_seconds
+            or client.max_retries != policy.max_retries
+        ):
             raise ConfigValidationError(
-                "RateLimitedGitHubClient.max_requests must match DiscoveryPolicy.max_requests."
+                "RateLimitedGitHubClient resource limits must match DiscoveryPolicy."
             )
         self._client = client
         self._policy = policy
@@ -211,31 +370,55 @@ class GitHubCollector:
             )
         raise GitHubAuthError("Unsupported GitHub credential scheme.")
 
+    def _validate_discovery_url(self, url: str) -> str:
+        validate_trusted_github_url(url, allowed_host=self._api_host)
+        parsed = urllib.parse.urlsplit(url)
+        scheme = self._client.credential.scheme
+        expected_path = urllib.parse.urlsplit(self._initial_discovery_url()).path
+        if parsed.path != expected_path:
+            raise TransportSecurityError(
+                f"Unexpected discovery pagination endpoint for {scheme.value}."
+            )
+        return url
+
     def _extract_repo_list(self, payload: Any) -> list[Any]:
         if self._client.credential.scheme == TokenScheme.GITHUB_APP:
             if not isinstance(payload, dict) or not isinstance(payload.get("repositories"), list):
                 raise GitHubResponseError(
                     "Expected object with 'repositories' array from /installation/repositories."
                 )
-            total_count = payload.get("total_count")
-            if total_count is not None and (
-                isinstance(total_count, bool) or not isinstance(total_count, int)
-            ):
-                raise GitHubResponseError("Invalid total_count in installation repositories.")
             repos_list: list[Any] = payload["repositories"]
+            total_count = payload.get("total_count")
+            if total_count is not None:
+                if (
+                    isinstance(total_count, bool)
+                    or not isinstance(total_count, int)
+                    or total_count < 0
+                    or (total_count == 0 and len(repos_list) > 0)
+                ):
+                    raise GitHubResponseError("Invalid total_count in installation repositories.")
             return repos_list
         if not isinstance(payload, list):
             raise GitHubResponseError("Expected JSON array from repository discovery endpoint.")
         return payload
 
     def _discover_repositories(
-        self, start_url: str | None = None
-    ) -> tuple[list[dict[str, Any]], bool, str | None, list[str]]:
-        next_url: str | None = start_url or self._initial_discovery_url()
+        self,
+        *,
+        start_url: str | None = None,
+        existing_summaries: dict[str, StagedRepositorySummary] | None = None,
+    ) -> tuple[list[StagedRepositorySummary], bool, str | None, list[str]]:
+        next_url: str | None = (
+            self._validate_discovery_url(start_url)
+            if start_url is not None
+            else self._initial_discovery_url()
+        )
         seen_urls: set[str] = set()
-        seen_node_ids: set[str] = set()
-        seen_names: dict[str, str] = {}
-        discovered: list[dict[str, Any]] = []
+        seen_node_ids: set[str] = set(existing_summaries or {})
+        seen_names: dict[str, str] = {
+            s.full_name.lower(): s.node_id for s in (existing_summaries or {}).values()
+        }
+        discovered: list[StagedRepositorySummary] = []
         failures: list[str] = []
         discovery_complete = True
         pages = 0
@@ -275,9 +458,12 @@ class GitHubCollector:
                     continue
                 seen_node_ids.add(node_id)
                 if _is_repo_authorised(raw_repo, self._policy):
-                    discovered.append(raw_repo)
+                    if len(seen_node_ids) > self._policy.max_staged_repos:
+                        raise GitHubBudgetExhaustedError("Configured max_staged_repos exceeded.")
+                    discovered.append(_extract_staged_summary(raw_repo))
 
-            next_url = parse_next_link(headers.get("link"), allowed_host=self._api_host)
+            raw_next = parse_next_link(headers.get("link"), allowed_host=self._api_host)
+            next_url = self._validate_discovery_url(raw_next) if raw_next is not None else None
 
         return discovered, discovery_complete, next_url, failures
 
@@ -299,11 +485,45 @@ class GitHubCollector:
             raise GitHubResponseError("Branch head endpoint missing commit SHA.")
         return sha_val
 
+    def _fetch_single_repo_metadata(self, summary: StagedRepositorySummary) -> dict[str, Any]:
+        owner, repo_name = _validate_owner_repo(summary.full_name)
+        owner_q = urllib.parse.quote(owner, safe="")
+        repo_q = urllib.parse.quote(repo_name, safe="")
+        payload, _ = self._client.get_json(self._api_url(f"/repos/{owner_q}/{repo_q}"))
+        if not isinstance(payload, dict):
+            raise GitHubResponseError("Repository endpoint returned non-object payload.")
+        return payload
+
+    def _collect_languages(self, owner_q: str, repo_q: str) -> dict[str, int]:
+        lang_resp = self._client.get_optional_file_json(
+            self._api_url(f"/repos/{owner_q}/{repo_q}/languages")
+        )
+        if lang_resp is None or not isinstance(lang_resp[0], dict):
+            return {}
+        return {
+            str(k): int(v)
+            for k, v in lang_resp[0].items()
+            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+        }
+
+    def _collect_release_tag(self, owner_q: str, repo_q: str) -> str | None:
+        if not self._policy.collect_releases:
+            return None
+        rel_resp = self._client.get_optional_file_json(
+            self._api_url(f"/repos/{owner_q}/{repo_q}/releases/latest")
+        )
+        if rel_resp is not None and isinstance(rel_resp[0], dict):
+            tag = rel_resp[0].get("tag_name")
+            if isinstance(tag, str):
+                return tag
+        return None
+
     def _collect_repo_evidence(
         self,
-        raw_repo: dict[str, Any],
+        summary: StagedRepositorySummary,
         obs: RepositoryObservation,
         bytes_remaining: int,
+        analysis_policy_digest: str,
     ) -> tuple[CollectedRepositoryEvidence, int]:
         assert obs.head_sha is not None
         owner, repo_name = _validate_owner_repo(obs.full_name)
@@ -347,28 +567,9 @@ class GitHubCollector:
             if manifest_bytes is not None:
                 _record_file(manifest_path, manifest_bytes)
 
-        lang_resp = self._client.get_optional_file_json(
-            self._api_url(f"/repos/{owner_q}/{repo_q}/languages")
-        )
-        languages: dict[str, int] = {}
-        if lang_resp is not None and isinstance(lang_resp[0], dict):
-            languages = {
-                str(k): int(v)
-                for k, v in lang_resp[0].items()
-                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
-            }
-
+        languages = self._collect_languages(owner_q, repo_q)
         contrib = self._collect_contribution_evidence(owner_q, repo_q, sha)
-
-        release_tag: str | None = None
-        if self._policy.collect_releases:
-            rel_resp = self._client.get_optional_file_json(
-                self._api_url(f"/repos/{owner_q}/{repo_q}/releases/latest")
-            )
-            if rel_resp is not None and isinstance(rel_resp[0], dict):
-                tag = rel_resp[0].get("tag_name")
-                if isinstance(tag, str):
-                    release_tag = tag
+        release_tag = self._collect_release_tag(owner_q, repo_q)
 
         # Verify branch head did not move mid-collection (stale SHA race check)
         rechecked_sha = self._resolve_head_sha(owner, repo_name, obs.default_branch)
@@ -386,40 +587,53 @@ class GitHubCollector:
         if release_tag is not None:
             digest_inputs["__meta__/release_tag.txt"] = release_tag.encode("utf-8")
         digest = content_digest(digest_inputs)
-        meta_digest = _build_metadata_digest(
-            raw_repo,
-            max_commits_sample=self._policy.max_commits_sample,
-        )
-
-        topics_raw = raw_repo.get("topics") or []
-        topics = tuple(sorted({str(t) for t in topics_raw if isinstance(t, str)}))
-        raw_id = raw_repo.get("id")
-        numeric_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
 
         try:
             evidence = CollectedRepositoryEvidence(
                 node_id=obs.node_id,
-                numeric_id=numeric_id,
+                numeric_id=summary.numeric_id,
                 full_name=obs.full_name,
-                owner=owner,
-                description=raw_repo.get("description"),
-                html_url=raw_repo.get("html_url"),
-                homepage=raw_repo.get("homepage") or None,
-                topics=topics,
+                owner=summary.owner,
+                description=summary.description,
+                html_url=summary.html_url,
+                homepage=summary.homepage,
+                topics=summary.topics,
                 languages=languages,
-                created_at=_parse_github_timestamp(raw_repo.get("created_at"), "created_at"),
-                updated_at=_parse_github_timestamp(raw_repo.get("updated_at"), "updated_at"),
+                created_at=summary.created_at,
+                updated_at=summary.updated_at,
                 pushed_at=obs.pushed_at,
                 commit_sha=sha,
                 fetched_files=fetched_files,
                 content_digest=digest,
-                metadata_digest=meta_digest,
+                metadata_digest=summary.metadata_digest,
+                analysis_policy_digest=analysis_policy_digest,
                 contribution_evidence=contrib,
                 release_tag=release_tag,
             )
         except ValidationError as exc:
             raise GitHubResponseError("Invalid collected repository evidence.") from exc
         return evidence, bytes_used
+
+    def _collect_mutable_analysis_inputs(
+        self,
+        obs: RepositoryObservation,
+        analysis_policy_digest: str,
+    ) -> MutableAnalysisRefresh:
+        assert obs.head_sha is not None
+        owner, repo_name = _validate_owner_repo(obs.full_name)
+        owner_q = urllib.parse.quote(owner, safe="")
+        repo_q = urllib.parse.quote(repo_name, safe="")
+        languages = self._collect_languages(owner_q, repo_q)
+        contrib = self._collect_contribution_evidence(owner_q, repo_q, obs.head_sha)
+        release_tag = self._collect_release_tag(owner_q, repo_q)
+        return MutableAnalysisRefresh(
+            node_id=obs.node_id,
+            commit_sha=obs.head_sha,
+            languages=languages,
+            contribution_evidence=contrib,
+            release_tag=release_tag,
+            analysis_policy_digest=analysis_policy_digest,
+        )
 
     def _collect_contribution_evidence(
         self, owner_q: str, repo_q: str, sha: str
@@ -484,119 +698,245 @@ class GitHubCollector:
         continuation: CollectionContinuationState | None = None,
     ) -> GitHubCollectionResult:
         """Discover authorised repos, fetch planned content, and reconcile with MOD-02."""
-        if continuation is not None and continuation.discovery_complete:
-            raw_repos: list[dict[str, Any]] = []
-            discovery_complete = True
-            next_disc_url: str | None = None
-            failures: list[str] = []
-        else:
+        expected_policy_fp = compute_policy_fingerprint(
+            self._policy,
+            credential_scheme=self._client.credential.scheme,
+            api_host=self._api_host,
+        )
+        expected_state_digest = compute_sync_state_digest(previous_state)
+        analysis_policy_digest = compute_analysis_policy_digest(self._policy)
+
+        summaries_by_node: dict[str, StagedRepositorySummary] = {}
+        obs_by_node: dict[str, RepositoryObservation] = {}
+        staged_evidence: dict[str, CollectedRepositoryEvidence] = {}
+        blocked_or_inaccessible: set[str] = set()
+        pending_head: list[str] = []
+        pending_revalidation: list[str] = []
+        failures: list[str] = []
+
+        if continuation is not None:
+            if continuation.policy_fingerprint != expected_policy_fp:
+                raise InputValidationError(
+                    "Continuation state does not match current authorisation policy."
+                )
+            if continuation.base_state_digest != expected_state_digest:
+                raise InputValidationError(
+                    "Continuation state does not match starting SyncState."
+                )
+            summaries_by_node = dict(continuation.staged_summaries)
+            for prev_obs in continuation.discovered_observations:
+                obs_by_node[prev_obs.node_id] = prev_obs
+            staged_evidence = dict(continuation.staged_evidence)
+            blocked_or_inaccessible = set(continuation.blocked_or_inaccessible_node_ids)
+            pending_head = list(continuation.pending_head_node_ids)
+            if continuation.pending_revalidation_node_ids:
+                pending_revalidation = list(continuation.pending_revalidation_node_ids)
+            else:
+                pending_revalidation = sorted(
+                    nid
+                    for nid in summaries_by_node
+                    if nid not in blocked_or_inaccessible and nid not in pending_head
+                )
+
+        if continuation is None or not continuation.discovery_complete:
             start_url = (
                 continuation.next_discovery_url
                 if continuation is not None and not continuation.discovery_complete
                 else None
             )
-            raw_repos, discovery_complete, next_disc_url, failures = self._discover_repositories(
-                start_url=start_url
+            new_summaries, discovery_complete, next_disc_url, disc_failures = (
+                self._discover_repositories(
+                    start_url=start_url,
+                    existing_summaries=summaries_by_node,
+                )
             )
+            failures.extend(disc_failures)
+            for summary in new_summaries:
+                summaries_by_node[summary.node_id] = summary
+                pending_head.append(summary.node_id)
+        else:
+            discovery_complete = True
+            next_disc_url = None
+
         complete_inventory = discovery_complete
 
-        obs_by_node: dict[str, RepositoryObservation] = {}
-        raw_by_node: dict[str, dict[str, Any]] = {}
-        if continuation is not None:
-            for prev_obs in continuation.discovered_observations:
-                obs_by_node[prev_obs.node_id] = prev_obs
-            for k_raw, v_raw in continuation.staged_raw_repos.items():
-                raw_by_node[k_raw] = dict(v_raw)
-        for raw_repo in raw_repos:
-            full_name = str(raw_repo["full_name"])
-            owner, repo_name = _validate_owner_repo(full_name)
-            default_branch = raw_repo.get("default_branch")
-            if not isinstance(default_branch, str) or not default_branch:
-                raise GitHubResponseError(f"Repository '{full_name}' missing default_branch.")
-            node_id = str(raw_repo["node_id"])
-            raw_by_node[node_id] = raw_repo
+        # Revalidate staged repositories when resuming after completed discovery (F-011)
+        remaining_revalidation: list[str] = []
+        revalidation_failed = False
+        for idx, node_id in enumerate(pending_revalidation):
+            if node_id in blocked_or_inaccessible:
+                continue
+            summary = summaries_by_node[node_id]
             try:
-                head_sha = self._resolve_head_sha(owner, repo_name, default_branch)
+                fresh_raw = self._fetch_single_repo_metadata(summary)
+                if fresh_raw.get("node_id") != node_id or not _is_repo_authorised(
+                    fresh_raw, self._policy
+                ):
+                    blocked_or_inaccessible.add(node_id)
+                    obs_by_node.pop(node_id, None)
+                    staged_evidence.pop(node_id, None)
+                    failures.append(f"{node_id}:AUTHORISATION_REVOKED")
+                    continue
+                fresh_summary = _extract_staged_summary(fresh_raw)
+                owner, repo_name = _validate_owner_repo(fresh_summary.full_name)
+                fresh_sha = self._resolve_head_sha(owner, repo_name, fresh_summary.default_branch)
+                fresh_summary = fresh_summary.model_copy(update={"head_sha": fresh_sha})
+                summaries_by_node[node_id] = fresh_summary
+                obs_by_node[node_id] = _observation_from_summary(fresh_summary)
+                if node_id in pending_head:
+                    pending_head.remove(node_id)
+                prev_ev = staged_evidence.get(node_id)
+                if prev_ev is not None and (fresh_sha is None or prev_ev.commit_sha != fresh_sha):
+                    staged_evidence.pop(node_id, None)
+            except (GitHubNotFoundError, GitHubPermissionError) as exc:
+                blocked_or_inaccessible.add(node_id)
+                obs_by_node.pop(node_id, None)
+                staged_evidence.pop(node_id, None)
+                failures.append(f"{node_id}:{exc.code}")
             except GitHubCollectorError as exc:
+                revalidation_failed = True
                 complete_inventory = False
                 failures.append(f"{node_id}:{exc.code}")
+                remaining_revalidation.extend(pending_revalidation[idx:])
+                break
+
+        # Resolve head SHA for any newly discovered or previously pending-head repos (F-014)
+        remaining_head: list[str] = []
+        head_failed = False
+        for idx, node_id in enumerate(pending_head):
+            if node_id in blocked_or_inaccessible:
                 continue
+            summary = summaries_by_node[node_id]
+            owner, repo_name = _validate_owner_repo(summary.full_name)
             try:
-                obs_by_node[node_id] = RepositoryObservation(
-                    node_id=node_id,
-                    full_name=full_name,
-                    default_branch=default_branch,
-                    head_sha=head_sha,
-                    pushed_at=_parse_github_timestamp(raw_repo.get("pushed_at"), "pushed_at"),
-                    visibility=_parse_visibility(raw_repo),
-                    archived=bool(raw_repo.get("archived", False)),
-                    fork=bool(raw_repo.get("fork", False)),
-                )
-            except ValidationError as exc:
-                raise GitHubResponseError("Invalid repository observation metadata.") from exc
+                head_sha = self._resolve_head_sha(owner, repo_name, summary.default_branch)
+            except (GitHubNotFoundError, GitHubPermissionError) as exc:
+                blocked_or_inaccessible.add(node_id)
+                obs_by_node.pop(node_id, None)
+                staged_evidence.pop(node_id, None)
+                failures.append(f"{node_id}:{exc.code}")
+                continue
+            except GitHubCollectorError as exc:
+                head_failed = True
+                complete_inventory = False
+                failures.append(f"{node_id}:{exc.code}")
+                remaining_head.extend(pending_head[idx:])
+                break
+            updated = summary.model_copy(update={"head_sha": head_sha})
+            summaries_by_node[node_id] = updated
+            obs_by_node[node_id] = _observation_from_summary(updated)
 
         obs_tuple = tuple(obs_by_node[k] for k in sorted(obs_by_node))
         planned_ids = plan_content_fetch(previous_state, obs_tuple)
 
-        staged_evidence: dict[str, CollectedRepositoryEvidence] = {}
-        staged_meta_digests: dict[str, str] = {}
-        if continuation is not None:
-            for node_id, ev in continuation.staged_evidence.items():
-                cur_obs = obs_by_node.get(node_id)
-                if cur_obs is not None and cur_obs.head_sha == ev.commit_sha:
-                    staged_evidence[node_id] = ev
-                    staged_meta_digests[node_id] = ev.metadata_digest
+        valid_staged_evidence: dict[str, CollectedRepositoryEvidence] = {}
+        for node_id, ev in staged_evidence.items():
+            cur_obs = obs_by_node.get(node_id)
+            if (
+                cur_obs is not None
+                and node_id not in blocked_or_inaccessible
+                and cur_obs.head_sha == ev.commit_sha
+            ):
+                valid_staged_evidence[node_id] = ev
 
-        fetched_evidence: dict[str, CollectedRepositoryEvidence] = dict(staged_evidence)
-        fetched_digests: dict[str, str] = {k: v.content_digest for k, v in staged_evidence.items()}
-        fetched_meta_digests: dict[str, str] = dict(staged_meta_digests)
+        fetched_evidence: dict[str, CollectedRepositoryEvidence] = dict(valid_staged_evidence)
+        fetched_digests: dict[str, str] = {
+            k: v.content_digest for k, v in valid_staged_evidence.items()
+        }
+        fetched_meta_digests: dict[str, str] = {}
+        fetched_policy_digests: dict[str, str] = {}
+        metadata_results: dict[str, RepositoryMetadataSnapshot] = {}
 
-        # Compute metadata digest for already-observed repos without re-downloading READMEs
-        prior_by_node = {e.observation.node_id: e for e in previous_state.entries}
-        for node_id, raw_repo in raw_by_node.items():
-            if node_id not in planned_ids and node_id not in fetched_meta_digests:
-                prior = prior_by_node.get(node_id)
-                if prior is not None and prior.metadata_digest is not None:
-                    fetched_meta_digests[node_id] = _build_metadata_digest(
-                        raw_repo,
-                        max_commits_sample=self._policy.max_commits_sample,
-                    )
+        for node_id, obs in obs_by_node.items():
+            summary = summaries_by_node[node_id]
+            fetched_meta_digests[node_id] = summary.metadata_digest
+            fetched_policy_digests[node_id] = analysis_policy_digest
+            metadata_results[node_id] = _metadata_snapshot_from_summary(
+                summary,
+                is_empty=(obs.head_sha is None),
+            )
 
         total_bytes = sum(
-            sum(len(b) for b in ev.fetched_files.values()) for ev in staged_evidence.values()
+            sum(len(b) for b in ev.fetched_files.values())
+            for ev in valid_staged_evidence.values()
         )
-        pending: list[str] = []
+        pending_evidence: list[str] = []
         fetch_failed = False
 
         for idx, node_id in enumerate(planned_ids):
-            if node_id in staged_evidence:
+            if node_id in valid_staged_evidence:
                 continue
-            if node_id not in raw_by_node:
-                fetch_failed = True
-                complete_inventory = False
-                pending.extend(planned_ids[idx:])
-                break
+            if node_id in remaining_revalidation or node_id in remaining_head:
+                continue
             bytes_left = self._policy.max_total_bytes - total_bytes
             try:
                 ev, used = self._collect_repo_evidence(
-                    raw_by_node[node_id], obs_by_node[node_id], bytes_left
+                    summaries_by_node[node_id],
+                    obs_by_node[node_id],
+                    bytes_left,
+                    analysis_policy_digest,
                 )
+            except (GitHubNotFoundError, GitHubPermissionError) as exc:
+                blocked_or_inaccessible.add(node_id)
+                obs_by_node.pop(node_id, None)
+                fetched_evidence.pop(node_id, None)
+                fetched_digests.pop(node_id, None)
+                metadata_results.pop(node_id, None)
+                fetched_meta_digests.pop(node_id, None)
+                fetched_policy_digests.pop(node_id, None)
+                failures.append(f"{node_id}:{exc.code}")
+                fetch_failed = True
+                complete_inventory = False
+                continue
             except GitHubCollectorError as exc:
                 fetch_failed = True
                 complete_inventory = False
                 failures.append(f"{node_id}:{exc.code}")
                 if isinstance(exc, GitHubBudgetExhaustedError):
-                    pending.extend(planned_ids[idx:])
+                    pending_evidence.extend(planned_ids[idx:])
                     break
+                pending_evidence.append(node_id)
                 continue
             fetched_evidence[node_id] = ev
             fetched_digests[node_id] = ev.content_digest
-            fetched_meta_digests[node_id] = ev.metadata_digest
             total_bytes += used
 
+        # Refresh mutable analysis inputs when policy changed but head SHA did not (F-016)
+        mutable_refreshes: dict[str, MutableAnalysisRefresh] = {}
+        prior_by_node = {e.observation.node_id: e for e in previous_state.entries}
+        for node_id in sorted(obs_by_node):
+            if node_id in planned_ids or node_id in blocked_or_inaccessible:
+                continue
+            obs = obs_by_node[node_id]
+            if obs.head_sha is None:
+                continue
+            prior = prior_by_node.get(node_id)
+            if (
+                prior is not None
+                and prior.analysis_policy_digest is not None
+                and prior.analysis_policy_digest != analysis_policy_digest
+            ):
+                try:
+                    mutable_refreshes[node_id] = self._collect_mutable_analysis_inputs(
+                        obs, analysis_policy_digest
+                    )
+                except GitHubCollectorError as exc:
+                    fetch_failed = True
+                    complete_inventory = False
+                    failures.append(f"{node_id}:{exc.code}")
+
+        obs_tuple = tuple(obs_by_node[k] for k in sorted(obs_by_node))
+        has_pending = bool(remaining_head or remaining_revalidation or pending_evidence)
         reconciliation: ReconciliationResult | None = None
         next_continuation: CollectionContinuationState | None = None
-        if not fetch_failed and discovery_complete:
+
+        if (
+            not fetch_failed
+            and not head_failed
+            and not revalidation_failed
+            and discovery_complete
+            and not has_pending
+        ):
             try:
                 reconciliation = reconcile(
                     previous_state,
@@ -604,30 +944,46 @@ class GitHubCollector:
                     fetched_digests,
                     complete_inventory=complete_inventory,
                     fetched_metadata_digests=fetched_meta_digests,
+                    fetched_analysis_policy_digests=fetched_policy_digests,
                 )
             except InputValidationError:
                 reconciliation = None
         else:
+            if len(summaries_by_node) > self._policy.max_staged_repos:
+                raise GitHubBudgetExhaustedError("Continuation exceeds max_staged_repos.")
             next_continuation = CollectionContinuationState(
+                policy_fingerprint=expected_policy_fp,
+                base_state_digest=expected_state_digest,
                 discovery_complete=discovery_complete,
                 next_discovery_url=next_disc_url if not discovery_complete else None,
+                staged_summaries=summaries_by_node,
                 discovered_observations=obs_tuple,
-                staged_raw_repos=raw_by_node,
                 staged_evidence=fetched_evidence,
                 staged_metadata_digests=fetched_meta_digests,
-                pending_node_ids=tuple(pending),
+                pending_head_node_ids=tuple(remaining_head),
+                pending_revalidation_node_ids=tuple(remaining_revalidation),
+                pending_evidence_node_ids=tuple(pending_evidence),
+                blocked_or_inaccessible_node_ids=frozenset(blocked_or_inaccessible),
             )
+            cont_bytes = len(next_continuation.model_dump_json().encode("utf-8"))
+            if cont_bytes > self._policy.max_continuation_bytes:
+                raise GitHubBudgetExhaustedError(
+                    "Continuation state exceeds max_continuation_bytes."
+                )
 
         return GitHubCollectionResult(
             observations=obs_tuple,
+            metadata_results=metadata_results,
             fetched_evidence=fetched_evidence,
+            mutable_refreshes=mutable_refreshes,
             reconciliation=reconciliation,
             continuation=next_continuation,
-            complete_inventory=complete_inventory,
+            complete_inventory=complete_inventory and not has_pending,
             discovery_complete=discovery_complete,
             requests_used=self._client.requests_used,
             total_bytes_fetched=total_bytes,
             bytes_transferred=self._client.bytes_transferred,
             partial_failures=tuple(failures),
             prior_node_ids=frozenset(e.observation.node_id for e in previous_state.entries),
+            inaccessible_node_ids=frozenset(blocked_or_inaccessible),
         )

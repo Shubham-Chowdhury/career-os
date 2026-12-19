@@ -249,3 +249,66 @@ def test_5xx_retries_exhaustion_timeout_invalid_json_and_transfer_budget() -> No
     c_bytes.get_json("https://api.github.com/user/repos")
     with pytest.raises(GitHubBudgetExhaustedError):
         c_bytes.get_json("https://api.github.com/user/repos")
+
+
+def test_transport_config_validation_link_parsing_and_rate_limit_fallbacks() -> None:
+    """Cover config validation, RFC 8288 edge cases, and rate-limit fallbacks."""
+    from careeros.collectors.transport import parse_next_link
+
+    assert parse_next_link(None, allowed_host="api.github.com") is None
+    assert parse_next_link("malformed-segment", allowed_host="api.github.com") is None
+    assert (
+        parse_next_link(
+            '<https://api.github.com/user/repos>; rel="prev"',
+            allowed_host="api.github.com",
+        )
+        is None
+    )
+
+    cred = GitHubTokenCredential("ghp_test", scheme=TokenScheme.FINE_GRAINED_PAT)
+    with pytest.raises(ConfigValidationError):
+        RateLimitedGitHubClient(
+            transport=FakeTransport([]),
+            credential=cred,
+            timeout_seconds=0.0,
+        )
+    with pytest.raises(ConfigValidationError):
+        RateLimitedGitHubClient(
+            transport=FakeTransport([]),
+            credential=cred,
+            base_backoff_seconds=5.0,
+            max_backoff_seconds=1.0,
+        )
+
+    # x-ratelimit-remaining=0 without x-ratelimit-reset uses secondary_fallback
+    sleeps: list[float] = []
+    client_fb = RateLimitedGitHubClient(
+        transport=FakeTransport(
+            [
+                HttpResponse(status_code=403, headers={"x-ratelimit-remaining": "0"}, body=b"{}"),
+                HttpResponse(status_code=200, body=b'{"ok": true}'),
+            ]
+        ),
+        credential=cred,
+        secondary_rate_limit_fallback_seconds=1.5,
+        sleeper=sleeps.append,
+    )
+    data, _ = client_fb.get_json("https://api.github.com/user/repos")
+    assert data == {"ok": True}
+    assert sleeps == [1.5]
+
+    # Malformed x-ratelimit-reset rejected
+    client_bad = RateLimitedGitHubClient(
+        transport=FakeTransport(
+            [
+                HttpResponse(
+                    status_code=403,
+                    headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "not-a-number"},
+                    body=b"{}",
+                )
+            ]
+        ),
+        credential=cred,
+    )
+    with pytest.raises(GitHubRateLimitError):
+        client_bad.get_json("https://api.github.com/user/repos")
