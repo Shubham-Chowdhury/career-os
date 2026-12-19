@@ -52,6 +52,15 @@ def materialize_collection_into_knowledge(
     now: datetime,
 ) -> KnowledgeSnapshot:
     """Persist collected repository evidence and metadata into KnowledgeSnapshot without AI."""
+    try:
+        knowledge = KnowledgeSnapshot.model_validate(
+            knowledge.model_dump(mode="python", warnings="error")
+        )
+    except (ValidationError, PydanticSerializationError):
+        raise KnowledgeValidationError(
+            "Invalid knowledge snapshot supplied to materializer."
+        ) from None
+
     repos_by_node: dict[str, RepositoryRecord] = {
         r.github_node_id: r for r in knowledge.repositories
     }

@@ -975,16 +975,27 @@ def test_f034_materializer_branch_coverage_and_lifecycle_edges() -> None:
     assert by_n[r_arch.github_node_id].availability_status == "archived"
     assert by_n[r_priv.github_node_id].languages == {"Python": 99}
 
-    # Invalid snapshot during materialization raises sanitized KnowledgeValidationError
-    bad_snap = KnowledgeSnapshot.model_construct(
-        repositories=[],
-        evidence=[],
-        claims=["bad-claim"],
-    )
+    # FIX-001..FIX-003: Malformed snapshots fail at entry validation without leaking canaries
+    import warnings
+
+    orig_digest = snap.compute_digest()
     empty_res = GitHubCollectionResult(
         complete_inventory=True,
         requests_used=0,
         total_bytes_fetched=0,
     )
-    with pytest.raises(KnowledgeValidationError):
-        materialize_collection_into_knowledge(bad_snap, empty_res, now=T0)
+    for field_name, canary in (
+        ("claims", "SYNTHETIC_PRIVATE_CANARY_001"),
+        ("repositories", "SYNTHETIC_PRIVATE_CANARY_002"),
+        ("evidence", "SYNTHETIC_PRIVATE_CANARY_003"),
+    ):
+        bad_snap = snap.model_copy(update={field_name: [canary]})
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(KnowledgeValidationError) as exc_info:
+                materialize_collection_into_knowledge(bad_snap, empty_res, now=T0)
+        assert caught == []
+        assert canary not in str(exc_info.value)
+        assert canary not in exc_info.value.message
+
+    assert snap.compute_digest() == orig_digest

@@ -136,3 +136,4 @@ flowchart TB
   - **Portfolio publisher:** `contents:write` on approved portfolio content paths only (never `career-vault` or `career-os`).
   - **Recovery worker:** `contents:write` on `career-vault` `state/*.json` and portfolio rollback ref only.
 - **Confidential Source Documents:** Private repository storage alone is insufficient for highly confidential raw documents (e.g. government IDs or sensitive transcripts); such documents require future client-side/age/KMS envelope encryption before upload and must never be stored unencrypted in `career-os` or sent to unpaid AI providers.
+- **Materializer Entry Validation (`Prompt 006-E`):** `materialize_collection_into_knowledge()` validates incoming `KnowledgeSnapshot` via `model_dump(mode="python", warnings="error")` + `model_validate()` before accessing nested records, raising a sanitized `KnowledgeValidationError` without leaking malformed values or emitting raw warnings.

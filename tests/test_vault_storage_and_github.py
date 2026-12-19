@@ -640,3 +640,54 @@ def test_f034_github_vault_constructor_decoding_and_stale_branches() -> None:
     # Unchanged bundle returns current handle without POST
     handle_noop = v_ok.commit_bundle(empty, expected_revision=sha_0)
     assert handle_noop.revision_id == sha_0
+
+
+def test_f034_store_contract_edge_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover decode_bundle_from_files, InMemoryVaultStorage, and FileVaultStorage edges."""
+    from careeros.vault.models import VAULT_PATH_SYNC_STATE
+    from careeros.vault.store import decode_bundle_from_files
+
+    empty = VaultStateBundle.empty(now=NOW)
+    files = empty.all_files()
+
+    # Missing required file in decode_bundle_from_files -> StorageError
+    incomplete = dict(files)
+    incomplete.pop(VAULT_PATH_SYNC_STATE)
+    with pytest.raises(StorageError, match="missing required file"):
+        decode_bundle_from_files(incomplete)
+
+    # Non-dict JSON root on knowledge and sync_state -> KnowledgeValidationError
+    for bad_key in (VAULT_PATH_KNOWLEDGE, VAULT_PATH_SYNC_STATE):
+        bad_root = dict(files)
+        bad_root[bad_key] = "[]"
+        with pytest.raises(KnowledgeValidationError, match="JSON object"):
+            decode_bundle_from_files(bad_root)
+
+    # InMemoryVaultStorage: wrong expected_revision on uninitialized & unchanged no-op commit
+    mem = InMemoryVaultStorage()
+    with pytest.raises(StaleRevisionError):
+        mem.commit_bundle(empty, expected_revision="1")
+    h0 = mem.commit_bundle(empty, expected_revision="0")
+    assert mem.commit_bundle(empty, expected_revision="0").revision_id == h0.revision_id
+
+    # FileVaultStorage: invalid bundle, wrong initial rev, stale rev, and OSError on read
+    fstore = FileVaultStorage(tmp_path / "fedges")
+    bad_bundle = empty.model_copy(update={"knowledge": "SYNTHETIC_CANARY"})
+    with pytest.raises(KnowledgeValidationError):
+        fstore.commit_bundle(bad_bundle, expected_revision="0")
+    with pytest.raises(StaleRevisionError):
+        fstore.commit_bundle(empty, expected_revision="1")
+
+    fstore.commit_bundle(empty, expected_revision="0")
+    with pytest.raises(StaleRevisionError):
+        fstore.commit_bundle(empty, expected_revision="99")
+
+    def _fail_read(self: Path, encoding: str = "utf-8") -> str:
+        raise OSError("simulated read error")
+
+    monkeypatch.setattr(Path, "read_text", _fail_read)
+    with pytest.raises(StorageError, match="Failed to read vault file"):
+        fstore.load_bundle()
