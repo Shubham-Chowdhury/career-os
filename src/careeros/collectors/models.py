@@ -293,8 +293,14 @@ class GitHubCollectionResult(StrictBaseModel):
         """Return blocked node IDs, or all known IDs if incomplete."""
         if self.reconciliation is not None:
             return self.reconciliation.blocked_node_ids | self.inaccessible_node_ids
+        staged_ids = (
+            frozenset(self.continuation.staged_summaries)
+            if self.continuation is not None
+            else frozenset()
+        )
         return (
             self.prior_node_ids
             | frozenset(obs.node_id for obs in self.observations)
             | self.inaccessible_node_ids
+            | staged_ids
         )

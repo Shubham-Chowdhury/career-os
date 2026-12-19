@@ -662,32 +662,26 @@ def test_collector_releases_page_cap_continuation_and_edge_cases() -> None:
         c_cont_cap.collect_and_reconcile(SyncState())
 
 
-def test_collector_malformed_payloads_and_permission_branches() -> None:
-    """Cover uncovered validation, authz, content, and reconciliation failure branches."""
+def test_collector_malformed_discovery_metadata_rejected() -> None:
+    """Cover non-object entries, conflicting names, invalid visibility, and owner_id filter."""
     u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
     r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
     r1_dup_name = _repo_dict(node_id="R_2", full_name="synth-owner/one")
 
-    # Non-object repo entry rejected
     c_non_obj, _ = _make_collector({u1: _ok(["not-a-dict"])}, DiscoveryPolicy(owner="synth-owner"))
     with pytest.raises(GitHubResponseError):
         c_non_obj.collect_and_reconcile(SyncState())
 
-    # Conflicting duplicate repo name rejected
-    c_dup, _ = _make_collector(
-        {u1: _ok([r1, r1_dup_name])}, DiscoveryPolicy(owner="synth-owner")
-    )
+    c_dup, _ = _make_collector({u1: _ok([r1, r1_dup_name])}, DiscoveryPolicy(owner="synth-owner"))
     with pytest.raises(GitHubResponseError, match="Conflicting duplicate"):
         c_dup.collect_and_reconcile(SyncState())
 
-    # Invalid visibility string rejected
     r_bad_vis = _repo_dict(node_id="R_1", full_name="synth-owner/one")
     r_bad_vis["visibility"] = "secret-tier"
     c_vis, _ = _make_collector({u1: _ok([r_bad_vis])}, DiscoveryPolicy(owner="synth-owner"))
     with pytest.raises(GitHubResponseError):
         c_vis.collect_and_reconcile(SyncState())
 
-    # Missing default_branch rejected
     r_no_br = _repo_dict(node_id="R_1", full_name="synth-owner/one")
     r_no_br["default_branch"] = ""
     c_br, _ = _make_collector(
@@ -696,7 +690,6 @@ def test_collector_malformed_payloads_and_permission_branches() -> None:
     with pytest.raises(GitHubResponseError, match="default_branch"):
         c_br.collect_and_reconcile(SyncState())
 
-    # Private boolean fallback when visibility omitted + owner_provider_id mismatch filtered
     r_bool_vis = _repo_dict(node_id="R_1", full_name="synth-owner/one", owner_id=99)
     del r_bool_vis["visibility"]
     r_bool_vis["private"] = False
@@ -707,25 +700,46 @@ def test_collector_malformed_payloads_and_permission_branches() -> None:
     res_filtered = c_filtered.collect_and_reconcile(SyncState())
     assert res_filtered.observations == ()
 
-    # Non-dict head payload and missing sha rejected
+
+@pytest.mark.parametrize("bad_head_payload", [["bad"], {"sha": 123}])
+def test_collector_malformed_branch_head_preserves_pending_and_blocks(
+    bad_head_payload: Any,
+) -> None:
+    """FIX-002: Malformed branch-head responses fail closed into pending continuation & block."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
     c_bad_head, _ = _make_collector(
         {
             u1: _ok([r1]),
-            "https://api.github.com/repos/synth-owner/one/commits/main": _ok(["bad"]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok(bad_head_payload),
         },
         DiscoveryPolicy(owner="synth-owner", include_public=True),
     )
-    with pytest.raises(GitHubResponseError):
-        c_bad_head.collect_and_reconcile(SyncState())
+    result = c_bad_head.collect_and_reconcile(SyncState())
+    assert result.discovery_complete is True
+    assert result.complete_inventory is False
+    assert result.reconciliation is None
+    assert result.continuation is not None
+    assert "R_1:GITHUB_RESPONSE_ERROR" in result.partial_failures
+    assert "R_1" in result.continuation.pending_head_node_ids
+    assert "R_1" in result.blocked_node_ids
+    assert result.fetched_evidence == {}
+    assert result.observations == ()
 
-    # Permission failure (403) during content collection marks repo inaccessible & incomplete
+
+def test_collector_403_and_malformed_content_during_fetch() -> None:
+    """FIX-003: 403 and malformed content/commits payloads during fetch fail conservatively."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
+    head_url = "https://api.github.com/repos/synth-owner/one/commits/main"
+    readme_url = f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}"
+    commits_url = f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_A}&per_page=20"
+
     c_perm, _ = _make_collector(
         {
             u1: _ok([r1]),
-            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
-            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": HttpResponse(
-                status_code=403, body=b"{}"
-            ),
+            head_url: _ok({"sha": SHA_A}),
+            readme_url: HttpResponse(status_code=403, body=b"{}"),
         },
         DiscoveryPolicy(owner="synth-owner", include_public=True, max_retries=0),
     )
@@ -734,15 +748,33 @@ def test_collector_malformed_payloads_and_permission_branches() -> None:
     assert res_perm.continuation is None
     assert res_perm.reconciliation is not None
     assert "R_1" in res_perm.inaccessible_node_ids
+    assert "R_1" in res_perm.blocked_node_ids
 
-    # Non-dict content payload & non-list commits rejected
     c_bad_readme, _ = _make_collector(
         {
             u1: _ok([r1]),
-            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
-            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(["bad"]),
+            head_url: _ok({"sha": SHA_A}),
+            readme_url: _ok(["bad"]),
         },
         DiscoveryPolicy(owner="synth-owner", include_public=True),
     )
     res_bad_readme = c_bad_readme.collect_and_reconcile(SyncState())
+    assert res_bad_readme.complete_inventory is False
     assert res_bad_readme.reconciliation is None
+    assert "R_1:GITHUB_RESPONSE_ERROR" in res_bad_readme.partial_failures
+    assert res_bad_readme.fetched_evidence == {}
+
+    c_bad_commits, _ = _make_collector(
+        {
+            u1: _ok([r1]),
+            head_url: _ok({"sha": SHA_A}),
+            readme_url: _ok(_file_item("README.md", "one")),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({}),
+            commits_url: _ok({"not": "a-list"}),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    res_bad_commits = c_bad_commits.collect_and_reconcile(SyncState())
+    assert res_bad_commits.complete_inventory is False
+    assert res_bad_commits.reconciliation is None
+    assert "R_1:GITHUB_RESPONSE_ERROR" in res_bad_commits.partial_failures
