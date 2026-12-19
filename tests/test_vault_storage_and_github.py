@@ -427,3 +427,93 @@ def test_f034_github_vault_error_and_bundle_size_boundaries() -> None:
     )
     with pytest.raises(StaleRevisionError, match="did not land"):
         v_amb.commit_bundle(updated, expected_revision=sha_0)
+
+
+def test_schema_v1_legacy_bundle_compatibility_and_github_vault_edge_cases() -> None:
+    """Sec 11 & F-034: Legacy 1.0.0 bundle compatibility and GitHubVaultStorage error branches."""
+    from careeros.errors import GitHubResponseError
+
+    # Legacy 1.0.0 bundle without new optional RepositoryRecord/EvidenceRecord fields loads cleanly
+    empty = VaultStateBundle.empty(now=NOW)
+    legacy_snap = build_synthetic_demo_snapshot().model_dump(mode="json")
+    for repo_d in legacy_snap["repositories"]:
+        repo_d.pop("availability_status", None)
+    for ev_d in legacy_snap["evidence"]:
+        for opt_k in (
+            "source_commit_sha",
+            "source_file_digest",
+            "source_path",
+            "analysis_policy_digest",
+            "release_tag",
+            "manifest_facts",
+            "retrieval_required",
+            "is_current",
+            "superseded_by",
+        ):
+            ev_d.pop(opt_k, None)
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    legacy_bundle = VaultStateBundle.build_validated(
+        knowledge=KnowledgeSnapshot.model_validate(legacy_snap),
+        sync_state=empty.sync_state,
+        continuation=None,
+        checkpoint=empty.checkpoint,
+        execution_state=empty.execution_state,
+        revision=1,
+        updated_at=NOW,
+    )
+    mem_legacy = InMemoryVaultStorage(legacy_bundle)
+    loaded_legacy, _ = mem_legacy.load_bundle()
+    assert loaded_legacy.knowledge.repositories[0].availability_status == "observed"
+    assert loaded_legacy.knowledge.evidence[0].is_current is True
+
+    # GitHubVaultStorage partial state (only 1 of 6 files) raises StorageError, not uninitialized
+    sha_0 = "0" * 40
+    tree_0 = "a" * 40
+    base = "https://api.github.com/repos/Shubham-Chowdhury/career-vault"
+
+    def _partial_handler(method: str, url: str, body: Any) -> HttpResponse:
+        if method == "GET" and url == f"{base}/git/ref/heads/main":
+            return _ok({"object": {"sha": sha_0}})
+        if method == "GET" and url == f"{base}/git/commits/{sha_0}":
+            return _ok({"tree": {"sha": tree_0}})
+        if method == "GET" and url == f"{base}/git/trees/{tree_0}?recursive=1":
+            return _ok({"tree": [{"path": VAULT_PATH_MANIFEST}]})
+        return HttpResponse(status_code=404, body=b"{}")
+
+    v_partial = GitHubVaultStorage(
+        client=RateLimitedGitHubClient(
+            transport=_GitHubVaultMockTransport(_partial_handler),
+            credential=GitHubTokenCredential("ghs_vault_test", scheme=TokenScheme.GITHUB_APP),
+            max_retries=0,
+        ),
+        owner="Shubham-Chowdhury",
+        repo="career-vault",
+    )
+    with pytest.raises(StorageError) as exc_partial:
+        v_partial.load_bundle()
+    assert not isinstance(exc_partial.value, VaultUninitializedError)
+
+    # Malformed POST /git/trees response (missing sha) raises GitHubResponseError
+    def _bad_tree_post(method: str, url: str, body: Any) -> HttpResponse:
+        if method == "GET" and url == f"{base}/git/ref/heads/main":
+            return _ok({"object": {"sha": sha_0}})
+        if method == "GET" and url == f"{base}/git/commits/{sha_0}":
+            return _ok({"tree": {"sha": tree_0}})
+        if method == "GET" and url == f"{base}/git/trees/{tree_0}?recursive=1":
+            return _ok({"tree": [{"path": "README.md"}]})
+        if method == "POST" and url == f"{base}/git/trees":
+            return _ok({})
+        return HttpResponse(status_code=404, body=b"{}")
+
+    v_bad_post = GitHubVaultStorage(
+        client=RateLimitedGitHubClient(
+            transport=_GitHubVaultMockTransport(_bad_tree_post),
+            credential=GitHubTokenCredential("ghs_vault_test", scheme=TokenScheme.GITHUB_APP),
+            max_retries=0,
+        ),
+        owner="Shubham-Chowdhury",
+        repo="career-vault",
+    )
+    with pytest.raises(GitHubResponseError, match="Git tree creation"):
+        v_bad_post.initialize_empty_vault(empty, expected_base_commit_sha=sha_0)

@@ -197,6 +197,8 @@ class EvidenceRecord(CareerEntityBase):
     verification_state: VerificationState = VerificationState.EXTRACTED
     contribution_scope: ContributionScope = ContributionScope.UNSPECIFIED
     excerpt: Annotated[StrictStr, Field(max_length=500)] | None = None
+    source_commit_sha: Annotated[StrictStr, Field(pattern=r"^[0-9a-fA-F]{7,64}$")] | None = None
+    source_file_digest: Sha256Digest | None = None
     source_path: StrictStr | None = None
     analysis_policy_digest: Sha256Digest | None = None
     release_tag: StrictStr | None = None

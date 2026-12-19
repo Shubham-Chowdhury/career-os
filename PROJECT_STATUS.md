@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-19
-**Last Reviewed Prompt:** `PROMPT 006-B — VAULT CORRECTNESS, EVIDENCE DURABILITY, PRIVACY LIFECYCLE AND QUALITY GATE CLOSURE`
-**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CI #24` Failed on `abb6819`; `Prompt 006-B` Fixes Authored — Awaiting Hosted CI**)
+**Last Reviewed Prompt:** `PROMPT 006-C — VAULT VERIFICATION CLOSURE AND FINAL REGRESSION HARDENING`
+**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CI #25` Failed on `f500c77`; `Prompt 006-C` Fixes Authored — Awaiting Hosted CI**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -57,11 +57,10 @@
   - `F-007`–`F-009`: Strict `owner_provider_id` precedence, authoritative `max_requests`, `bytes_transferred` accounting, symlink/truncation rejection.
   - `F-010`: Added `pytest-cov>=7.0,<8.0` and `--cov=careeros --cov-branch --cov-report=term-missing` in CI; refreshed hash-verified `requirements-ci.lock` via `CareerOS Lock Dependencies (Bootstrap) #2` (`coverage==7.18.0`, `pytest-cov==7.1.0`).
 - **Hosted CI #22 (`7fadca2fc7d8ce35b1fe8db5165399c531d43cc8`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50464697685 (`34s`) — **140 passed in 1.59s** (`0` failed, `0` skipped, `0` warnings), all quality gates passed, `21` locked packages verified, `94%` overall combined coverage, **`93.93%` scoped `MOD-01`–`MOD-03` coverage** (`collectors/github.py` `91.51%`, `collectors/transport.py` `92.81%`, `collectors/models.py` `93.42%`, `change_detection.py` `100.00%`, `knowledge/storage.py` `98.85%`, `knowledge/privacy.py` `90.34%`, `knowledge/snapshot.py` `91.92%`). **`CP-3` unit & mocked-integration checkpoint VERIFIED.**
-- **Hosted CI #24 (`abb68198758e96cb6fd82d1725f885230ecbef8a`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50468771649 — Mypy strict passed (`44` files), CLI smoke passed, Pytest `146 passed, 1 failed` in `2.83s` (`92%` overall; `github_store.py` `78%`, `materializer.py` `79%`, `models.py` `93%`, `orchestrator.py` `90%`, `sqlite_index.py` `58%`, `store.py` `90%`); Ruff lint/format failed on 3 lines; SQLite privacy test failed on `CONFIDENTIAL` vs `PRIVATE`.
-- **Prompt 006-B (`FIX-001`–`FIX-003`, `F-028`–`F-034`, Authored — Awaiting Hosted CI):**
-  - `FIX-001`–`FIX-003` & `F-028`: Fixed Ruff `UP012`/formatting, fixed `CONFIDENTIAL` expectation by exact project ID, and split SQLite tests.
-  - `F-029`–`F-033`: Added durable `EvidenceRecord` fields (`excerpt` with secret-pattern redaction, `source_path`, `manifest_facts`, `release_tag`, `analysis_policy_digest`, `is_current`, `superseded_by`), `internal` visibility support on `RepositoryRecord`, empty-repo `last_commit_sha=None` lifecycle, historical evidence & claim invalidation, and `availability_status` separation from owner-approved `privacy_tier`.
-  - `F-034` & Checkpoint Invariants: `MANUAL_PREVIEW` never advances `last_successful_full_reconciliation`; expanded `GitHubVaultStorage`, `materializer`, and `sqlite_index` branch coverage tests.
+- **Hosted CI #25 (`f500c77bd73bea0d295f3c009758171bf66e259c`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50472442316 — Lock parity, Ruff lint, Mypy strict, and CLI smoke passed; Pytest `149 passed, 3 failed` (`1.47s`, `92%` overall; `github_store.py` `81%`, `materializer.py` `68%`, `models.py` `93%`, `orchestrator.py` `86%`, `sqlite_index.py` `91%`, `store.py` `90%`); Ruff formatting failed on 3 lines; tests failed on `run_v1` ID, `FIRST_EXECUTION` idle expectation, and `proj_telemetry_public` ID.
+- **Prompt 006-C (`FIX-001`–`FIX-008`, Authored — Awaiting Hosted CI):**
+  - `FIX-001`–`FIX-006`: Applied exact Ruff formatting, fixed `run_v001`/`run_v002`, split `FIX-005` scheduling tests (and ensured pending continuation runs within 240h + `MANUAL_PREVIEW` reports `"completed"` without advancing full checkpoint), and fixed `proj_telemetry`/`proj_internal_grades` IDs.
+  - `FIX-007` & `FIX-008`: Enforced authoritative `SyncState`/incomplete-collection blocking in `materializer.py`, added explicit `source_commit_sha` & `source_file_digest` on `EvidenceRecord`, restricted `excerpt` retention to `PUBLIC_APPROVED` repos (`retrieval_required=True` otherwise), and verified backward-compatible `1.0.0` legacy bundle loading.
 
 ---
 

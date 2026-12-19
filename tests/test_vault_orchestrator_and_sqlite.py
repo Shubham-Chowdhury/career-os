@@ -150,19 +150,70 @@ def test_f022_f029_durable_evidence_and_secret_redaction_across_restarts() -> No
     assert len(bundle_1.knowledge.repositories) == 1
     ev = bundle_1.knowledge.evidence[0]
     assert ev.source_path == "README.md"
+    assert ev.source_commit_sha == SHA_A
+    assert ev.source_file_digest is not None
+    assert ev.source_file_digest != ev.source_digest
     assert ev.release_tag == "v1.0.0"
     assert ev.manifest_facts == {"pyproject.toml": "present"}
     assert ev.analysis_policy_digest is not None
-    assert ev.excerpt is not None
-    assert "ghp_1234567890abcdef" not in ev.excerpt
-    assert "[REDACTED]" in ev.excerpt
+    # Non-public (UNKNOWN) repo does not persist raw excerpt by default
+    assert ev.excerpt is None
+    assert ev.retrieval_required is True
     assert ev.privacy_tier == PrivacyClassification.UNKNOWN
 
-    t2 = T0 + timedelta(days=11)
+    # Once owner approves repo as PUBLIC_APPROVED, sanitized excerpt is retained on next collect
+    repo_pub = bundle_1.knowledge.repositories[0].model_copy(
+        update={"privacy_tier": PrivacyClassification.PUBLIC_APPROVED}
+    )
+    snap_pub = bundle_1.knowledge.model_copy(update={"repositories": [repo_pub]})
+    _, h1 = storage.load_bundle()
+    storage.commit_bundle(
+        VaultStateBundle.build_validated(
+            knowledge=snap_pub,
+            sync_state=bundle_1.sync_state,
+            continuation=None,
+            checkpoint=bundle_1.checkpoint,
+            execution_state=bundle_1.execution_state,
+            revision=bundle_1.manifest.revision,
+            updated_at=T0,
+        ),
+        expected_revision=h1.revision_id,
+    )
+    c_pub, _ = _collector(
+        {
+            u1: _ok([r1]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_B}": _ok(
+                _file_item("README.md", readme_text)
+            ),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({"Python": 10}),
+            f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_B}&per_page=20": _ok(
+                []
+            ),
+            "https://api.github.com/repos/synth-owner/one/releases/latest": _ok(
+                {"tag_name": "v1.0.0"}
+            ),
+        },
+        policy,
+    )
+    run_vault_collection_cycle(
+        storage=storage,
+        collector=c_pub,
+        now=T0 + timedelta(days=1),
+        run_id="run_pub_collect",
+        trigger=TriggerType.WORKFLOW_DISPATCH,
+    )
+    bundle_pub, _ = storage.load_bundle()
+    ev_pub = [e for e in bundle_pub.knowledge.evidence if e.is_current][0]
+    assert ev_pub.excerpt is not None
+    assert "ghp_1234567890abcdef" not in ev_pub.excerpt
+    assert "[REDACTED]" in ev_pub.excerpt
+
+    t2 = T0 + timedelta(days=12)
     c2, router2 = _collector(
         {
             u1: _ok([r1]),
-            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_B}),
         },
         policy,
     )
@@ -173,7 +224,8 @@ def test_f022_f029_durable_evidence_and_secret_redaction_across_restarts() -> No
     assert len(router2.requested_urls) == 2
 
     bundle_2, _ = storage.load_bundle()
-    assert bundle_2.knowledge.evidence[0].excerpt == ev.excerpt
+    ev_pub_2 = [e for e in bundle_2.knowledge.evidence if e.is_current][0]
+    assert ev_pub_2.excerpt == ev_pub.excerpt
 
 
 def test_f030_f031_internal_visibility_and_empty_to_active_lifecycle() -> None:
@@ -248,9 +300,7 @@ def test_f030_f031_internal_visibility_and_empty_to_active_lifecycle() -> None:
     c2, _ = _collector(
         {
             u1: _ok([r_empty, r_internal]),
-            "https://api.github.com/repos/synth-owner/new-empty/commits/main": _ok(
-                {"sha": SHA_B}
-            ),
+            "https://api.github.com/repos/synth-owner/new-empty/commits/main": _ok({"sha": SHA_B}),
             f"https://api.github.com/repos/synth-owner/new-empty/readme?ref={SHA_B}": _ok(
                 _file_item("README.md", "first commit")
             ),
@@ -293,7 +343,7 @@ def test_f032_f033_historical_evidence_claim_invalidation_and_availability() -> 
         policy,
     )
     run_vault_collection_cycle(
-        storage=storage, collector=c1, now=T0, run_id="run_v1", allow_initialize=True
+        storage=storage, collector=c1, now=T0, run_id="run_v001", allow_initialize=True
     )
     b1, h1 = storage.load_bundle()
     ev1 = b1.knowledge.evidence[0]
@@ -395,7 +445,7 @@ def test_f032_f033_historical_evidence_claim_invalidation_and_availability() -> 
         storage=storage,
         collector=c_v2,
         now=t_v2,
-        run_id="run_v2",
+        run_id="run_v002",
         trigger=TriggerType.WORKFLOW_DISPATCH,
     )
     b_v2, _ = storage.load_bundle()
@@ -449,39 +499,16 @@ def test_group_d_e_f_interrupted_reconciliation_and_manual_preview_invariants() 
         },
         DiscoveryPolicy(owner="synth-owner", include_public=True, max_requests=16),
     )
-    sum1 = run_vault_collection_cycle(
-        storage=storage, collector=c1, now=T0, run_id="run_cycle_001"
-    )
+    sum1 = run_vault_collection_cycle(storage=storage, collector=c1, now=T0, run_id="run_cycle_001")
     assert sum1.status == "partial"
     assert sum1.pending_continuation is True
     assert sum1.last_successful_full_reconciliation is None
     assert sum1.last_successful_publication == pub_ts
     assert "ghp_synthetic_secret_canary" not in sum1.model_dump_json()
 
-    # Idle schedule while continuation pending must report complete_inventory=False
-    sum_idle_pending = run_vault_collection_cycle(
-        storage=storage,
-        collector=c1,
-        now=T0 + timedelta(hours=1),
-        run_id="run_idle_pending",
-        trigger=TriggerType.SCHEDULE,
-    )
-    assert sum_idle_pending.executed is False
-    assert sum_idle_pending.complete_inventory is False
-
-    c_bad_policy, _ = _collector({}, DiscoveryPolicy(owner="other-owner", include_public=True))
-    with pytest.raises(InputValidationError):
-        run_vault_collection_cycle(
-            storage=storage,
-            collector=c_bad_policy,
-            now=T0 + timedelta(hours=1),
-            run_id="run_cycle_bad",
-            trigger=TriggerType.WORKFLOW_DISPATCH,
-        )
-
-    # MANUAL_PREVIEW completes collection without advancing last_successful_full_reconciliation
-    t2 = T0 + timedelta(hours=2)
-    c2, _ = _collector(
+    # FIX-005.C: Pending continuation within 240h is NOT ignored on scheduled execution
+    # Construct a fresh collector & client simulating an independent runner
+    c_resume_sched, _ = _collector(
         {
             "https://api.github.com/repos/synth-owner/one": _ok(r1),
             "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
@@ -497,15 +524,122 @@ def test_group_d_e_f_interrupted_reconciliation_and_manual_preview_invariants() 
         },
         DiscoveryPolicy(owner="synth-owner", include_public=True, max_requests=25),
     )
+    # Policy mismatch rejected before resume
+    c_bad_policy, _ = _collector({}, DiscoveryPolicy(owner="other-owner", include_public=True))
+    with pytest.raises(InputValidationError):
+        run_vault_collection_cycle(
+            storage=storage,
+            collector=c_bad_policy,
+            now=T0 + timedelta(hours=1),
+            run_id="run_cycle_bad",
+            trigger=TriggerType.WORKFLOW_DISPATCH,
+        )
+
+    # MANUAL_PREVIEW completes collection (status='completed') without advancing full checkpoint
+    t2 = T0 + timedelta(hours=2)
     sum_prev = run_vault_collection_cycle(
         storage=storage,
-        collector=c2,
+        collector=c_resume_sched,
         now=t2,
         run_id="run_preview_002",
         trigger=TriggerType.MANUAL_PREVIEW,
     )
+    assert sum_prev.status == "completed"
     assert sum_prev.last_successful_full_reconciliation is None
     assert sum_prev.last_successful_publication == pub_ts
+
+
+def test_fix005_idle_schedule_and_pending_continuation_within_240h() -> None:
+    """FIX-005.B & C: Clean schedule within 240h is idle; pending continuation still runs."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo("R_1", "synth-owner/one")
+    r2 = _repo("R_2", "synth-owner/two")
+    storage = InMemoryVaultStorage()
+
+    # Complete initial full reconciliation at T0
+    c_init, _ = _collector(
+        {
+            u1: _ok([r1]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(
+                _file_item("README.md", "one")
+            ),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({}),
+            f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_A}&per_page=20": _ok(
+                []
+            ),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    sum_init = run_vault_collection_cycle(
+        storage=storage,
+        collector=c_init,
+        now=T0,
+        run_id="run_init_001",
+        allow_initialize=True,
+    )
+    assert sum_init.last_successful_full_reconciliation == T0
+
+    # Schedule 10h later with NO pending continuation -> genuinely idle
+    c_unused, _ = _collector({}, DiscoveryPolicy(owner="synth-owner", include_public=True))
+    sum_idle = run_vault_collection_cycle(
+        storage=storage,
+        collector=c_unused,
+        now=T0 + timedelta(hours=10),
+        run_id="run_idle_002",
+        trigger=TriggerType.SCHEDULE,
+    )
+    assert sum_idle.executed is False
+    assert sum_idle.status == "idle"
+
+    # Simulate interrupted WORKFLOW_DISPATCH leaving continuation while last_full is within 240h
+    c_part, _ = _collector(
+        {
+            u1: _ok([r1, r2]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/two/readme?ref={SHA_B}": HttpResponse(
+                status_code=503, body=b"{}"
+            ),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True, max_retries=0),
+    )
+    sum_part = run_vault_collection_cycle(
+        storage=storage,
+        collector=c_part,
+        now=T0 + timedelta(hours=11),
+        run_id="run_part_003",
+        trigger=TriggerType.WORKFLOW_DISPATCH,
+    )
+    assert sum_part.pending_continuation is True
+
+    # Next SCHEDULE at +12h resumes pending continuation instead of sleeping 240h
+    c_res, _ = _collector(
+        {
+            "https://api.github.com/repos/synth-owner/one": _ok(r1),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            "https://api.github.com/repos/synth-owner/two": _ok(r2),
+            "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/two/readme?ref={SHA_B}": _ok(
+                _file_item("README.md", "two")
+            ),
+            "https://api.github.com/repos/synth-owner/two/languages": _ok({}),
+            f"https://api.github.com/repos/synth-owner/two/commits?sha={SHA_B}&per_page=20": _ok(
+                []
+            ),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    sum_res = run_vault_collection_cycle(
+        storage=storage,
+        collector=c_res,
+        now=T0 + timedelta(hours=12),
+        run_id="run_resume_004",
+        trigger=TriggerType.SCHEDULE,
+    )
+    assert sum_res.executed is True
+    assert sum_res.status == "completed"
+    assert sum_res.pending_continuation is False
 
 
 def test_f028_sqlite_projects_privacy_tiers_and_linked_repo_visibility() -> None:
@@ -515,15 +649,15 @@ def test_f028_sqlite_projects_privacy_tiers_and_linked_repo_visibility() -> None
     try:
         idx.rebuild_from_snapshot(snap)
         rows = {r["project_id"]: r for r in idx.list_projects_with_repositories()}
-        assert set(rows) == {"proj_telemetry_public", "proj_internal_draft"}
-        assert rows["proj_telemetry_public"]["privacy_tier"] == (
+        assert set(rows) == {"proj_telemetry", "proj_internal_grades"}
+        assert rows["proj_telemetry"]["privacy_tier"] == (
             PrivacyClassification.PUBLIC_APPROVED.value
         )
-        assert rows["proj_telemetry_public"]["visibility"] == "public"
-        assert rows["proj_internal_draft"]["privacy_tier"] == (
+        assert rows["proj_telemetry"]["visibility"] == "public"
+        assert rows["proj_internal_grades"]["privacy_tier"] == (
             PrivacyClassification.CONFIDENTIAL.value
         )
-        assert rows["proj_internal_draft"]["visibility"] == "private"
+        assert rows["proj_internal_grades"]["visibility"] == "private"
     finally:
         idx.close()
 
@@ -586,3 +720,134 @@ def test_f028_sqlite_certs_educations_approvals_search_and_rebuild_safety() -> N
         assert len(idx.list_projects_with_repositories()) == 2
     finally:
         idx.close()
+
+
+def test_fix007_visible_incomplete_and_persistent_missing_block_publication() -> None:
+    """FIX-007: Visible-but-incomplete & persistently missing repos stay blocked after reload."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo("R_1", "synth-owner/one")
+    r2 = _repo("R_2", "synth-owner/two")
+    policy = DiscoveryPolicy(owner="synth-owner", include_public=True, max_retries=0)
+    storage = InMemoryVaultStorage()
+
+    # Initial complete collection of R_1 and R_2, then approve R_1
+    c1, _ = _collector(
+        {
+            u1: _ok([r1, r2]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(
+                _file_item("README.md", "one")
+            ),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({}),
+            f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_A}&per_page=20": _ok(
+                []
+            ),
+            "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/two/readme?ref={SHA_B}": _ok(
+                _file_item("README.md", "two")
+            ),
+            "https://api.github.com/repos/synth-owner/two/languages": _ok({}),
+            f"https://api.github.com/repos/synth-owner/two/commits?sha={SHA_B}&per_page=20": _ok(
+                []
+            ),
+        },
+        policy,
+    )
+    run_vault_collection_cycle(
+        storage=storage, collector=c1, now=T0, run_id="run_fix007_1", allow_initialize=True
+    )
+    b1, h1 = storage.load_bundle()
+    repos_upd = [
+        r.model_copy(update={"privacy_tier": PrivacyClassification.PUBLIC_APPROVED})
+        if r.github_node_id == "R_1"
+        else r
+        for r in b1.knowledge.repositories
+    ]
+    r1_rec = next(r for r in repos_upd if r.github_node_id == "R_1")
+    proj = ProjectRecord(
+        id="proj_r1",
+        title="One",
+        repo_ids=[r1_rec.id],
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=T0,
+        updated_at=T0,
+    )
+    appr = ApprovalRecord(
+        id="appr_r1",
+        destination=PublicationDestination.PUBLIC_PORTFOLIO,
+        target_id=proj.id,
+        target_digest=record_content_digest(proj),
+        decision="approved",
+        approved_at=T0,
+        approver="owner",
+        privacy_tier=PrivacyClassification.RESTRICTED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=T0,
+        updated_at=T0,
+    )
+    storage.commit_bundle(
+        VaultStateBundle.build_validated(
+            knowledge=b1.knowledge.model_copy(
+                update={"repositories": repos_upd, "projects": [proj], "approvals": [appr]}
+            ),
+            sync_state=b1.sync_state,
+            continuation=None,
+            checkpoint=b1.checkpoint,
+            execution_state=b1.execution_state,
+            revision=b1.manifest.revision,
+            updated_at=T0,
+        ),
+        expected_revision=h1.revision_id,
+    )
+
+    # R_1 is visible in discovery (obs_by_node) at SHA_B, but README fails 503 & R_2 is missing
+    c2, _ = _collector(
+        {
+            u1: _ok([r1]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_B}": HttpResponse(
+                status_code=503, body=b"{}"
+            ),
+        },
+        policy,
+    )
+    run_vault_collection_cycle(
+        storage=storage,
+        collector=c2,
+        now=T0 + timedelta(days=11),
+        run_id="run_fix007_2",
+    )
+    b2, _ = storage.load_bundle()
+    by_node2 = {r.github_node_id: r for r in b2.knowledge.repositories}
+    assert by_node2["R_1"].privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+    assert by_node2["R_1"].availability_status == "unconfirmed"
+    assert project_public_knowledge(b2.knowledge).projects == []
+
+    # Authoritative restoration of R_1 while R_2 remains missing -> R_1 observed, R_2 missing
+    c3, _ = _collector(
+        {
+            "https://api.github.com/repos/synth-owner/one": _ok(r1),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_B}": _ok(
+                _file_item("README.md", "one-v2")
+            ),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({}),
+            f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_B}&per_page=20": _ok(
+                []
+            ),
+        },
+        policy,
+    )
+    run_vault_collection_cycle(
+        storage=storage,
+        collector=c3,
+        now=T0 + timedelta(days=12),
+        run_id="run_fix007_3",
+        trigger=TriggerType.WORKFLOW_DISPATCH,
+    )
+    b3, _ = storage.load_bundle()
+    by_node3 = {r.github_node_id: r for r in b3.knowledge.repositories}
+    assert by_node3["R_1"].availability_status == "observed"
+    assert by_node3["R_2"].availability_status == "missing"
+    assert len(project_public_knowledge(b3.knowledge).projects) == 1

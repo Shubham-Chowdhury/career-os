@@ -7,7 +7,7 @@ from datetime import datetime
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError
 
-from careeros.change_detection import ChangeReason
+from careeros.change_detection import Availability, ChangeReason
 from careeros.collectors.models import GitHubCollectionResult
 from careeros.errors import KnowledgeValidationError
 from careeros.knowledge.entities import EvidenceRecord, RepositoryRecord, VerifiedClaim
@@ -103,11 +103,16 @@ def materialize_collection_into_knowledge(
             else ContributionScope.PROJECT_IMPLEMENTATION
         )
         readme_path = next((p for p in sorted(ev.fetched_files) if "readme" in p.lower()), None)
-        excerpt = _sanitise_excerpt(ev.fetched_files.get(readme_path)) if readme_path else None
+        readme_bytes = ev.fetched_files.get(readme_path) if readme_path else None
+        source_file_digest = (
+            f"sha256:{hashlib.sha256(readme_bytes).hexdigest()}"
+            if readme_bytes is not None
+            else None
+        )
+        is_public_approved = privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+        excerpt = _sanitise_excerpt(readme_bytes) if is_public_approved else None
         manifest_facts = {
-            path: "present"
-            for path in sorted(ev.fetched_files)
-            if path != readme_path
+            path: "present" for path in sorted(ev.fetched_files) if path != readme_path
         }
 
         # Mark prior commit evidence for this repo as historical (F-032)
@@ -139,11 +144,13 @@ def materialize_collection_into_knowledge(
             verification_state=VerificationState.EXTRACTED,
             contribution_scope=scope,
             excerpt=excerpt,
+            source_commit_sha=ev.commit_sha,
+            source_file_digest=source_file_digest,
             source_path=readme_path,
             analysis_policy_digest=ev.analysis_policy_digest,
             release_tag=ev.release_tag,
             manifest_facts=manifest_facts,
-            retrieval_required=not bool(ev.fetched_files),
+            retrieval_required=(not bool(ev.fetched_files) or not is_public_approved),
             is_current=True,
             privacy_tier=privacy_tier,
             ai_disclosure_allowed=False,
@@ -223,24 +230,38 @@ def materialize_collection_into_knowledge(
                     }
                 )
 
-    # F-033: Separate availability status from owner-approved privacy classification
+    # F-033 & FIX-007: Separate availability status from owner-approved privacy classification
     confirmed_missing: set[str] = set()
-    if result.reconciliation is not None and result.complete_inventory:
-        confirmed_missing = {
-            c.node_id for c in result.reconciliation.changes if ChangeReason.MISSING in c.reasons
+    sync_avail: dict[str, Availability] = {}
+    if result.reconciliation is not None:
+        sync_avail = {
+            e.observation.node_id: e.availability for e in result.reconciliation.state.entries
         }
+        if result.complete_inventory:
+            confirmed_missing = {
+                c.node_id
+                for c in result.reconciliation.changes
+                if ChangeReason.MISSING in c.reasons
+            }
 
     for blocked_id in sorted(result.blocked_node_ids):
         existing_repo = repos_by_node.get(blocked_id)
         if existing_repo is None:
             continue
-        if blocked_id in confirmed_missing:
+        if (
+            blocked_id in confirmed_missing
+            or sync_avail.get(blocked_id) == Availability.ARCHIVED_OR_MISSING
+        ):
             new_avail = "missing"
         elif blocked_id in result.inaccessible_node_ids:
             new_avail = "inaccessible"
         elif existing_repo.archived:
             new_avail = "archived"
-        elif blocked_id not in obs_by_node:
+        elif (
+            not result.complete_inventory
+            or blocked_id not in obs_by_node
+            or sync_avail.get(blocked_id) == Availability.UNCONFIRMED
+        ):
             new_avail = "unconfirmed"
         else:
             new_avail = existing_repo.availability_status
