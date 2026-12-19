@@ -23,16 +23,16 @@
 
 ## Phase 3 — Knowledge Base, Change Detection & GitHub Collection (`MOD-01`, `MOD-02`, `MOD-03`)
 *Dependencies: `CP-2`, owner GitHub handle & repo scope (`OPEN_QUESTIONS.md` `OQ-01`, `OQ-02`).*
-- [ ] `T-301`: Implement `MOD-03` 21-entity contracts, JSON loader/writer, schema export, privacy projection, diff, durable vault, and ephemeral SQLite *(Knowledge Base verified in CI #9; CI #28 at `2b1022e` passed 158 tests & `94.56%` scoped coverage but failed on 1 `F401` unused import; `Prompt 006-F` awaiting green CI; live `career-vault` provisioning `T-801` pending)*.
+- [x] `T-301`: Implement `MOD-03` 21-entity contracts, JSON loader/writer, schema export, privacy projection, diff, durable vault, and ephemeral SQLite *(Verified at `989062b` in CI #29, `runs/50478116444`, `158 passed`, `94.56%` scoped coverage; live `career-vault` provisioning `T-801` pending)*.
 - [x] `T-302`: Implement `MOD-02` incremental repository hashing, rename/delete detection, and cache invalidation *(Pure repository engine verified in CI #11, `0a47884`, 95 tests passed; collector/vault integration and non-repository source detection pending).*
 - [x] `T-303`: Implement `MOD-01` GitHub REST collector with rate-limit backoff and private repo auth *(Verified at `7fadca2` in CI #22, `runs/50464697685`, `140 passed`, `91.51%` `github.py`, `92.81%` `transport.py`; live private repo scope `OQ-02` & credentials remain pending `T-801`)*.
 - **Checkpoint `CP-3`:** **PASSED** — CI #22 (`runs/50464697685`) passed `140` tests with `93.93%` scoped `MOD-01`–`MOD-03` coverage (`>= 90%`).
 
 ## Phase 4 — Certificate Engine (`MOD-01`)
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*
-- [ ] `T-401`: Implement PDF text extraction (`pypdf`/`pdfplumber`) and Tesseract OCR pipeline.
-- [ ] `T-402`: Implement certificate field extraction, confidence scoring, duplicate detection, and expiry tracking.
-- **Checkpoint `CP-4`:** Synthetic certificate fixture tests pass in Linux CI with Tesseract installed.
+- [x] `T-401`: Implement PDF text extraction (`pypdf`/`pdfplumber`) and Tesseract OCR pipeline *(Implemented in `src/careeros/certificates/`; pending hosted lock regeneration & CI verification)*.
+- [x] `T-402`: Implement certificate field extraction, confidence scoring, duplicate detection, and expiry tracking *(Implemented in `src/careeros/certificates/`; pending hosted lock regeneration & CI verification)*.
+- **Checkpoint `CP-4`:** Synthetic certificate fixture tests pass in Linux CI with Tesseract installed *(Authored in `tests/test_certificates_*.py`; awaiting hosted CI run)*.
 
 ## Phase 5 — AI/ML Intelligence & Decision Engine (`MOD-04`, `MOD-05`)
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*

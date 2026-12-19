@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-19
-**Last Reviewed Prompt:** `PROMPT 006-F — FINAL VAULT QUALITY GATE CORRECTION`
-**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CI #28` Failed Solely on 1 Unused Import (`F401`); `Prompt 006-F` Fix Authored — Awaiting `CI #29`**)
+**Last Reviewed Prompt:** `PROMPT 007 — PHASE 4: PRODUCTION-GRADE CERTIFICATE INTELLIGENCE ENGINE`
+**Current Phase:** `Phase 4 — Certificate Engine (MOD-01)` (**`Prompt 007` Implemented Locally & Pushed — Pending Hosted Lock Regeneration & `CI #30+`**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -58,7 +58,16 @@
   - `F-010`: Added `pytest-cov>=7.0,<8.0` and `--cov=careeros --cov-branch --cov-report=term-missing` in CI; refreshed hash-verified `requirements-ci.lock` via `CareerOS Lock Dependencies (Bootstrap) #2` (`coverage==7.18.0`, `pytest-cov==7.1.0`).
 - **Hosted CI #22 (`7fadca2fc7d8ce35b1fe8db5165399c531d43cc8`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50464697685 (`34s`) — **140 passed in 1.59s** (`0` failed, `0` skipped, `0` warnings), all quality gates passed, `21` locked packages verified, `94%` overall combined coverage, **`93.93%` scoped `MOD-01`–`MOD-03` coverage** (`collectors/github.py` `91.51%`, `collectors/transport.py` `92.81%`, `collectors/models.py` `93.42%`, `change_detection.py` `100.00%`, `knowledge/storage.py` `98.85%`, `knowledge/privacy.py` `90.34%`, `knowledge/snapshot.py` `91.92%`). **`CP-3` unit & mocked-integration checkpoint VERIFIED.**
 - **Hosted CI #28 (`2b1022e4ea2b3452571b4e6f84dacc06ba618361`, FAILED solely on 1 `F401` lint error):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50476971513 — Lock parity (`21` packages), Ruff format, Mypy strict (`44` files), CLI smoke, and Pytest (**158 passed, 0 failed, 0 skipped in 1.57s**) all passed; **94.56% scoped coverage** (`95%` overall), with every substantive scoped module exceeding `90.00%` (`github_store.py` `97.86%`, `materializer.py` `92.53%`, `models.py` `93.10%`, `orchestrator.py` `90.62%`, `sqlite_index.py` `91.43%`, `store.py` `99.47%`).
-- **Prompt 006-F (`FIX-001`, Authored — Awaiting `CI #29`):** Removed the single unused `KnowledgeSnapshot` import (`F401`) in `tests/test_vault_orchestrator_and_sqlite.py`. Final Phase 006 closure remains pending an all-green hosted CI run.
+- **Hosted CI #29 (`989062be65bd02a12e9cd0da9039bf2849c73d85`, PASSED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50478116444 — **Phase 3 (`T-301`, `T-302`, `T-303`, `MOD-01`–`MOD-03`) COMPLETE & VERIFIED.** `158 passed`, `95%` overall coverage, `94.56%` scoped coverage, Ruff/Mypy/CLI smoke all green.
+
+---
+
+## 2C. Certificate Intelligence Engine (`T-401`, `T-402`, `CP-4`)
+
+- Implemented `src/careeros/certificates/` (`models.py`, `validation.py`, `ocr.py`, `extraction.py`, `fields.py`, `deduplication.py`, `lifecycle.py`, `integration.py`) with `CertificateProcessingError` / `CertificateQuarantineError` in `src/careeros/errors.py` and `careeros certificates demo` in `src/careeros/cli.py`.
+- Updated `pyproject.toml` (`pypdf>=5.1,<7.0`, `Pillow>=11.0,<13.0`) and `.github/workflows/ci.yml` (`tesseract-ocr`, `poppler-utils`, `src/careeros/certificates/*` in scoped `--fail-under=90` coverage, `careeros certificates demo` smoke check).
+- Authored `docs/CERTIFICATE_ENGINE.md` and `tests/test_certificates_validation.py` + `tests/test_certificates_pipeline.py` (Groups A–J including real hosted Tesseract/Poppler OCR).
+- **Pending Hosted Steps:** Regenerate `requirements-ci.lock` via `.github/workflows/lock-dependencies.yml` (`CareerOS Lock Dependencies (Bootstrap)`), then run `CareerOS Foundation CI`.
 
 ---
 
@@ -73,4 +82,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: Verify `Prompt 006` on hosted `CareerOS Foundation CI`; then await owner approval of `OQ-02` / `OQ-06` before Phase 4 (`T-401`/`T-402` Certificate Engine). Live `career-vault` repo creation and real credentials remain governed by `T-801`.**
+**Next: Regenerate `requirements-ci.lock` via hosted `lock-dependencies.yml` and run `CareerOS Foundation CI` for `Prompt 007` (`CP-4`); await explicit owner authorisation before Phase 5. Live `career-vault` repo creation and real credentials remain governed by `T-801`.**

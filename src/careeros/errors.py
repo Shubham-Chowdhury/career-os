@@ -60,6 +60,18 @@ class StorageError(CareerOSError):
     default_code = "STORAGE_ERROR"
 
 
+class CertificateProcessingError(CareerOSError):
+    """Raised when certificate ingestion or OCR processing fails."""
+
+    default_code = "CERTIFICATE_PROCESSING_ERROR"
+
+
+class CertificateQuarantineError(CertificateProcessingError):
+    """Raised when a certificate input violates safety or format policies."""
+
+    default_code = "CERTIFICATE_QUARANTINE_ERROR"
+
+
 class VaultUninitializedError(StorageError):
     """Raised when a prepared vault store has no CareerOS state files yet."""
 

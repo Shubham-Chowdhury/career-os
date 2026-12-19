@@ -10,14 +10,20 @@ import contextlib
 import json
 import logging
 import sys
+import tempfile
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, date, datetime
+from io import BytesIO
 from pathlib import Path
 from typing import TextIO
 
+from PIL import Image
 from pydantic import ValidationError
 
 from careeros import __version__
+from careeros.certificates.integration import process_certificate_file
+from careeros.certificates.models import CertificateProcessingPolicy
+from careeros.certificates.ocr import OcrPageOutput
 from careeros.config import ExecutionMode, load_runtime_config
 from careeros.errors import CareerOSError, InputValidationError
 from careeros.knowledge.demo import build_synthetic_demo_snapshot
@@ -128,6 +134,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     kb_sub.add_parser("demo", help="Run a synthetic knowledge-base lifecycle demonstration.")
     kb_sub.add_parser("export-schemas", help="Export JSON Schema definitions from models.")
+
+    certs = subparsers.add_parser(
+        "certificates",
+        help="Synthetic certificate intelligence demonstration and validation.",
+    )
+    certs_sub = certs.add_subparsers(dest="certificates_command")
+    certs_sub.add_parser("demo", help="Run a synthetic certificate OCR and lifecycle demo.")
 
     return parser
 
@@ -261,6 +274,63 @@ def _handle_knowledge(args: argparse.Namespace) -> str:
     raise InputValidationError(f"Unknown knowledge subcommand: '{sub}'.")
 
 
+class _SyntheticDemoOcrEngine:
+    """Deterministic offline OCR double for synthetic CLI demonstration."""
+
+    def recognize_image(self, image_path: Path, *, timeout_seconds: float) -> OcrPageOutput:
+        del image_path, timeout_seconds
+        return OcrPageOutput(
+            text=(
+                "Title: Synthetic Cloud Architecture Credential\n"
+                "Issuer: Synthetic Cloud Institute\n"
+                "Issue Date: 2026-06-01\n"
+                "Expiry Date: 2028-06-01\n"
+                "Credential ID: SYN-CERT-001\n"
+                "Verification URL: https://example.invalid/verify/SYN-CERT-001"
+            ),
+            mean_confidence=0.95,
+            word_count=22,
+            low_confidence_words=0,
+        )
+
+
+def _handle_certificates(args: argparse.Namespace) -> str:
+    sub = getattr(args, "certificates_command", None)
+    if sub != "demo":
+        raise InputValidationError("Specify a certificates subcommand (e.g. 'demo').")
+
+    with tempfile.TemporaryDirectory(prefix="careeros_cert_cli_") as tmp_dir_str:
+        root_dir = Path(tmp_dir_str)
+        img_path = root_dir / "synthetic_cert.png"
+        buf = BytesIO()
+        Image.new("RGB", (64, 64), color=(255, 255, 255)).save(buf, format="PNG")
+        img_path.write_bytes(buf.getvalue())
+
+        outcome = process_certificate_file(
+            img_path,
+            root_dir=root_dir,
+            observed_at=datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+            evaluation_date=date(2026, 12, 18),
+            policy=CertificateProcessingPolicy(),
+            ocr_engine=_SyntheticDemoOcrEngine(),
+        )
+        payload = {
+            "status": "ok",
+            "synthetic_demo": True,
+            "processing_status": outcome.status.value,
+            "lifecycle_status": outcome.lifecycle.status.value if outcome.lifecycle else None,
+            "overall_confidence": (outcome.fields.overall_confidence if outcome.fields else None),
+            "needs_review": outcome.fields.needs_review if outcome.fields else None,
+            "certification_id": (
+                outcome.certification_record.id if outcome.certification_record else None
+            ),
+            "evidence_privacy": (
+                outcome.evidence_record.privacy_tier.value if outcome.evidence_record else None
+            ),
+        }
+        return json.dumps(payload, indent=2)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -290,6 +360,10 @@ def main(
             return 0
         if args.command == "knowledge":
             payload = _handle_knowledge(args)
+            out.write(f"{payload}\n")
+            return 0
+        if args.command == "certificates":
+            payload = _handle_certificates(args)
             out.write(f"{payload}\n")
             return 0
     except CareerOSError as exc:
