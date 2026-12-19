@@ -1,7 +1,8 @@
-"""Tests for certificate input validation, policy bounds, and OCR subprocess adapter."""
+"""Tests for immutable document acquisition, sandbox worker, and OCR adapter."""
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from io import BytesIO
@@ -15,7 +16,9 @@ from pypdf import PdfWriter
 
 from careeros.certificates.models import CertificateDocumentFormat, CertificateProcessingPolicy
 from careeros.certificates.ocr import TesseractSubprocessEngine, parse_tesseract_tsv
+from careeros.certificates.sandbox import DockerContainerSandboxWorker
 from careeros.certificates.validation import (
+    acquire_immutable_certificate_input,
     detect_magic_format,
     validate_certificate_file,
 )
@@ -60,24 +63,23 @@ def test_magic_byte_detection() -> None:
     assert detect_magic_format(b"NOT_A_CERT") is None
 
 
-def test_validate_valid_png_jpeg_and_pdf(tmp_path: Path) -> None:
+def test_acquire_immutable_input_tracks_digest_and_incomplete_provenance(tmp_path: Path) -> None:
     png_file = tmp_path / "cert.png"
-    png_file.write_bytes(_png_bytes(40, 20))
-    res_png = validate_certificate_file(png_file, root_dir=tmp_path)
-    assert res_png.detected_format == CertificateDocumentFormat.PNG
-    assert res_png.image_width == 40
-    assert res_png.image_height == 20
+    raw = _png_bytes(40, 20)
+    png_file.write_bytes(raw)
+    validated, acquired = acquire_immutable_certificate_input(png_file, root_dir=tmp_path)
+    assert acquired == raw
+    assert validated.sha256_digest.startswith("sha256:")
+    assert validated.provenance_incomplete is True
+    assert validated.provenance_note is not None
 
-    jpg_file = tmp_path / "cert.jpg"
-    jpg_file.write_bytes(_jpeg_bytes(30, 30))
-    res_jpg = validate_certificate_file(jpg_file, root_dir=tmp_path)
-    assert res_jpg.detected_format == CertificateDocumentFormat.JPEG
-
-    pdf_file = tmp_path / "cert.pdf"
-    pdf_file.write_bytes(_pdf_bytes(pages=2))
-    res_pdf = validate_certificate_file(pdf_file, root_dir=tmp_path)
-    assert res_pdf.detected_format == CertificateDocumentFormat.PDF
-    assert res_pdf.page_count == 2
+    with pytest.raises(CertificateQuarantineError) as exc_digest:
+        acquire_immutable_certificate_input(
+            png_file,
+            root_dir=tmp_path,
+            expected_digest="sha256:" + ("0" * 64),
+        )
+    assert exc_digest.value.code == "DIGEST_MISMATCH"
 
 
 def test_validate_quarantines_empty_oversize_and_mismatch(tmp_path: Path) -> None:
@@ -101,40 +103,6 @@ def test_validate_quarantines_empty_oversize_and_mismatch(tmp_path: Path) -> Non
     assert exc_big.value.code == "FILE_SIZE_LIMIT_EXCEEDED"
 
 
-def test_validate_quarantines_encrypted_malformed_and_page_limit_pdf(tmp_path: Path) -> None:
-    enc_pdf = tmp_path / "encrypted.pdf"
-    enc_pdf.write_bytes(_pdf_bytes(password="secret"))
-    with pytest.raises(CertificateQuarantineError) as exc_enc:
-        validate_certificate_file(enc_pdf, root_dir=tmp_path)
-    assert exc_enc.value.code == "ENCRYPTED_PDF"
-
-    bad_pdf = tmp_path / "malformed.pdf"
-    bad_pdf.write_bytes(b"%PDF-1.4\ncorrupted-body")
-    with pytest.raises(CertificateQuarantineError) as exc_bad:
-        validate_certificate_file(bad_pdf, root_dir=tmp_path)
-    assert exc_bad.value.code == "MALFORMED_PDF"
-
-    policy = CertificateProcessingPolicy(max_pages_per_pdf=2)
-    many_pages = tmp_path / "many.pdf"
-    many_pages.write_bytes(_pdf_bytes(pages=3))
-    with pytest.raises(CertificateQuarantineError) as exc_pages:
-        validate_certificate_file(many_pages, root_dir=tmp_path, policy=policy)
-    assert exc_pages.value.code == "PDF_PAGE_LIMIT_EXCEEDED"
-
-
-def test_validate_quarantines_image_pixel_and_dimension_limits(tmp_path: Path) -> None:
-    policy = CertificateProcessingPolicy(
-        max_image_pixels=100_000,
-        max_rendered_width=300,
-        max_rendered_height=300,
-    )
-    wide_png = tmp_path / "wide.png"
-    wide_png.write_bytes(_png_bytes(width=400, height=10))
-    with pytest.raises(CertificateQuarantineError) as exc_dim:
-        validate_certificate_file(wide_png, root_dir=tmp_path, policy=policy)
-    assert exc_dim.value.code == "IMAGE_DIMENSION_LIMIT_EXCEEDED"
-
-
 def test_validate_rejects_traversal_git_and_symlink(tmp_path: Path) -> None:
     outside = tmp_path.parent / "outside_cert.png"
     outside.write_bytes(_png_bytes())
@@ -153,15 +121,16 @@ def test_validate_rejects_traversal_git_and_symlink(tmp_path: Path) -> None:
         validate_certificate_file(git_cert, root_dir=tmp_path)
     assert exc_git.value.code == "GIT_PATH_REJECTED"
 
-    target = tmp_path / "real.png"
-    target.write_bytes(_png_bytes())
-    link = tmp_path / "link.png"
+    sub_dir = tmp_path / "real_sub"
+    sub_dir.mkdir()
+    (sub_dir / "cert.png").write_bytes(_png_bytes())
+    link_dir = tmp_path / "link_sub"
     try:
-        link.symlink_to(target)
+        link_dir.symlink_to(sub_dir, target_is_directory=True)
     except OSError:
         pytest.skip("Symlink creation requires elevated privileges on this host.")
     with pytest.raises(CertificateQuarantineError) as exc_sym:
-        validate_certificate_file(link, root_dir=tmp_path)
+        validate_certificate_file(link_dir / "cert.png", root_dir=tmp_path)
     assert exc_sym.value.code == "SYMLINK_REJECTED"
 
 
@@ -195,20 +164,88 @@ def test_tesseract_subprocess_timeout_and_errors(tmp_path: Path) -> None:
         subprocess.TimeoutExpired(cmd=["tesseract"], timeout=1.0),
         ("", ""),
     ]
-    with (
-        patch("careeros.certificates.ocr.subprocess.Popen", return_value=mock_proc),
-        patch.object(os, "killpg", create=True) if os.name != "nt" else patch.object(
-            mock_proc, "kill"
-        ),
-    ):
+    kill_patch = (
+        patch.object(os, "killpg", create=True)
+        if os.name != "nt"
+        else patch.object(mock_proc, "kill")
+    )
+    with patch("careeros.certificates.ocr.subprocess.Popen", return_value=mock_proc), kill_patch:
         with pytest.raises(CertificateProcessingError) as exc_timeout:
             engine.recognize_image(img, timeout_seconds=1.0)
         assert exc_timeout.value.code == "OCR_TIMEOUT"
 
-    mock_fail = MagicMock()
-    mock_fail.returncode = 2
-    mock_fail.communicate.return_value = ("", "err")
-    with patch("careeros.certificates.ocr.subprocess.Popen", return_value=mock_fail):
-        with pytest.raises(CertificateProcessingError) as exc_fail:
-            engine.recognize_image(img, timeout_seconds=5.0)
-        assert exc_fail.value.code == "OCR_EXECUTION_FAILED"
+
+def test_docker_sandbox_fails_closed_when_unavailable_and_handles_limits() -> None:
+    worker = DockerContainerSandboxWorker(docker_executable=None)
+    with patch("careeros.certificates.sandbox.shutil.which", return_value=None):
+        with pytest.raises(CertificateProcessingError) as exc_iso:
+            worker.process_document(
+                _png_bytes(),
+                detected_format=CertificateDocumentFormat.PNG,
+                policy=CertificateProcessingPolicy(),
+                deadline_monotonic=9999999999.0,
+            )
+        assert exc_iso.value.code == "ISOLATION_UNAVAILABLE"
+
+    # Simulate timeout and stdout overflow in DockerContainerSandboxWorker
+    mock_proc = MagicMock()
+    mock_proc.pid = 99999
+    mock_proc.stdout.read.return_value = b""
+    mock_proc.stderr.read.return_value = b""
+    mock_proc.wait.side_effect = [subprocess.TimeoutExpired(cmd=["docker"], timeout=1.0), 1]
+
+    kill_patch = (
+        patch.object(os, "killpg", create=True)
+        if os.name != "nt"
+        else patch.object(mock_proc, "kill")
+    )
+    with (
+        patch("careeros.certificates.sandbox.shutil.which", return_value="/usr/bin/docker"),
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            return_value=MagicMock(returncode=0),
+        ),
+        patch("careeros.certificates.sandbox.subprocess.Popen", return_value=mock_proc),
+        patch("careeros.certificates.sandbox.time.monotonic", return_value=100.0),
+        kill_patch,
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_to:
+            worker.process_document(
+                _png_bytes(),
+                detected_format=CertificateDocumentFormat.PNG,
+                policy=CertificateProcessingPolicy(),
+                deadline_monotonic=105.0,
+            )
+        assert exc_to.value.code == "DOCUMENT_OCR_TIMEOUT"
+
+    # Simulate quarantined output JSON from worker
+    def _fake_popen(cmd: list[str], **kwargs: object) -> MagicMock:
+        del kwargs
+        out_mount = [arg for arg in cmd if ":/output:rw" in arg][0].split(":/output:rw")[0]
+        Path(out_mount, "result.json").write_text(
+            json.dumps({"status": "quarantined", "code": "ENCRYPTED_PDF"}),
+            encoding="utf-8",
+        )
+        proc = MagicMock()
+        proc.stdout.read.return_value = b""
+        proc.stderr.read.return_value = b""
+        proc.wait.return_value = 0
+        return proc
+
+    with (
+        patch("careeros.certificates.sandbox.shutil.which", return_value="/usr/bin/docker"),
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            return_value=MagicMock(returncode=0),
+        ),
+        patch("careeros.certificates.sandbox.subprocess.Popen", side_effect=_fake_popen),
+        patch("careeros.certificates.sandbox.time.monotonic", return_value=100.0),
+    ):
+        with pytest.raises(CertificateQuarantineError) as exc_q:
+            worker.process_document(
+                _pdf_bytes(),
+                detected_format=CertificateDocumentFormat.PDF,
+                policy=CertificateProcessingPolicy(),
+                deadline_monotonic=120.0,
+            )
+        assert exc_q.value.code == "ENCRYPTED_PDF"

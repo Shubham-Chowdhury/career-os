@@ -39,7 +39,10 @@ class CertificateProcessingStatus(StrEnum):
     NEEDS_REVIEW = "needs_review"
     QUARANTINED = "quarantined"
     DUPLICATE_EXACT = "duplicate_exact"
-    DUPLICATE_SEMANTIC = "duplicate_semantic"
+    POSSIBLE_DUPLICATE = "possible_duplicate"
+    CONFLICTING_CREDENTIAL = "conflicting_credential"
+    RENEWAL_CANDIDATE = "renewal_candidate"
+    PROCESSING_ERROR = "processing_error"
 
 
 class CertificateLifecycleStatus(StrEnum):
@@ -48,7 +51,9 @@ class CertificateLifecycleStatus(StrEnum):
     VALID = "valid"
     EXPIRING_SOON = "expiring_soon"
     EXPIRED = "expired"
-    NO_EXPIRY = "no_expiry"
+    EXPIRY_UNKNOWN = "expiry_unknown"
+    EXPLICIT_NO_EXPIRY = "explicit_no_expiry"
+    CONFLICTING_DATES = "conflicting_dates"
 
 
 class PageExtractionMethod(StrEnum):
@@ -65,6 +70,7 @@ class CertificateProcessingPolicy(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    policy_version: StrictStr = Field(default="2026.12.19", min_length=1, max_length=32)
     max_document_bytes: StrictInt = Field(default=10 * 1024 * 1024, ge=1024, le=50 * 1024 * 1024)
     max_pages_per_pdf: StrictInt = Field(default=10, ge=1, le=50)
     max_image_pixels: StrictInt = Field(default=20_000_000, ge=100_000, le=100_000_000)
@@ -72,7 +78,7 @@ class CertificateProcessingPolicy(BaseModel):
     max_rendered_height: StrictInt = Field(default=4096, ge=256, le=8192)
     ocr_timeout_per_page_seconds: StrictFloat = Field(default=30.0, gt=0.0, le=120.0)
     ocr_timeout_per_document_seconds: StrictFloat = Field(default=120.0, gt=0.0, le=300.0)
-    max_extracted_chars_per_document: StrictInt = Field(default=50_000, ge=500, le=500_000)
+    max_extracted_chars_per_document: StrictInt = Field(default=50_000, ge=500, le=50_000)
     max_documents_per_batch: StrictInt = Field(default=20, ge=1, le=100)
     max_batch_seconds: StrictFloat = Field(default=180.0, gt=0.0, le=600.0)
     min_confidence_threshold: StrictFloat = Field(default=0.85, ge=0.0, le=1.0)
@@ -90,7 +96,7 @@ class CertificateProcessingPolicy(BaseModel):
 
 
 class ValidatedCertificateInput(BaseModel):
-    """Metadata produced after validating a raw certificate file safely."""
+    """Metadata produced after acquiring bounded immutable certificate bytes."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -98,9 +104,26 @@ class ValidatedCertificateInput(BaseModel):
     detected_format: CertificateDocumentFormat
     size_bytes: StrictInt = Field(ge=1)
     sha256_digest: Sha256Digest
-    page_count: StrictInt = Field(ge=1)
+    page_count: StrictInt | None = Field(default=None, ge=1)
     image_width: StrictInt | None = Field(default=None, ge=1)
     image_height: StrictInt | None = Field(default=None, ge=1)
+    source_commit_sha: StrictStr | None = Field(default=None, min_length=7, max_length=64)
+    provenance_incomplete: bool = False
+    provenance_note: StrictStr | None = Field(default=None, max_length=256)
+
+
+class ExtractionCompleteness(BaseModel):
+    """Explicit completeness metadata ensuring truncated extractions trigger review."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    is_complete: bool
+    truncated: bool = False
+    incomplete_pages: bool = False
+    budget_exhausted: bool = False
+    unsupported_language: bool = False
+    expected_pages: StrictInt = Field(ge=0)
+    extracted_pages: StrictInt = Field(ge=0)
 
 
 class PageExtractionResult(BaseModel):
@@ -136,13 +159,20 @@ class ExtractedCertificateFields(BaseModel):
 
     title: StrictStr | None = Field(default=None, max_length=256)
     issuer: StrictStr | None = Field(default=None, max_length=256)
+    recipient_name: StrictStr | None = Field(default=None, max_length=256)
+    recipient_verified: bool = False
     issue_date: date | None = None
     expiry_date: date | None = None
+    explicit_no_expiry: bool = False
+    no_expiry_evidence: StrictStr | None = Field(default=None, max_length=128)
+    ambiguous_expiry: bool = False
+    conflicting_dates: bool = False
     credential_id: StrictStr | None = Field(default=None, max_length=128)
     verification_url: StrictStr | None = Field(default=None, max_length=512)
     overall_confidence: StrictFloat = Field(ge=0.0, le=1.0)
     needs_review: bool
     review_reasons: list[StrictStr] = Field(default_factory=list)
+    conflicting_fields: list[StrictStr] = Field(default_factory=list)
     field_confidences: list[ExtractedFieldConfidence] = Field(default_factory=list)
     detected_injection_markers: list[StrictStr] = Field(default_factory=list)
 
@@ -165,8 +195,15 @@ class CertificateDeduplicationResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     is_duplicate: bool
-    duplicate_kind: Literal["none", "exact", "semantic"]
+    duplicate_kind: Literal[
+        "none",
+        "exact",
+        "possible_semantic",
+        "conflicting_credential",
+        "renewal_candidate",
+    ]
     matched_certificate_id: StableId | None = None
+    requires_review: bool = False
     reason: StrictStr = Field(min_length=1, max_length=256)
 
 
@@ -178,6 +215,20 @@ class CertificateLifecycleAssessment(BaseModel):
     status: CertificateLifecycleStatus
     days_until_expiry: StrictInt | None = None
     evaluation_date: date
+    evidence_note: StrictStr | None = Field(default=None, max_length=256)
+
+
+class PendingReviewProposal(BaseModel):
+    """Incomplete or review-gated certificate proposal kept separate from verified records."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    proposal_id: StableId
+    relative_path: StrictStr = Field(min_length=1, max_length=512)
+    sha256_digest: Sha256Digest
+    fields: ExtractedCertificateFields
+    review_reasons: list[StrictStr] = Field(default_factory=list)
+    evidence_id: StableId | None = None
 
 
 class ProcessedCertificateOutcome(BaseModel):
@@ -188,18 +239,23 @@ class ProcessedCertificateOutcome(BaseModel):
     status: CertificateProcessingStatus
     relative_path: StrictStr = Field(min_length=1, max_length=512)
     sha256_digest: Sha256Digest | None = None
+    policy_version: StrictStr = Field(default="2026.12.19", min_length=1, max_length=32)
     input_summary: ValidatedCertificateInput | None = None
+    completeness: ExtractionCompleteness | None = None
     fields: ExtractedCertificateFields | None = None
     deduplication: CertificateDeduplicationResult | None = None
     lifecycle: CertificateLifecycleAssessment | None = None
     quarantine: CertificateQuarantineRecord | None = None
+    pending_proposal: PendingReviewProposal | None = None
     certification_record: CertificationRecord | None = None
     evidence_record: EvidenceRecord | None = None
+    error_code: StrictStr | None = Field(default=None, max_length=64)
+    error_summary: StrictStr | None = Field(default=None, max_length=256)
     warnings: list[StrictStr] = Field(default_factory=list)
 
 
 class CertificateBatchResult(BaseModel):
-    """Aggregated result for a bounded batch of certificate documents."""
+    """Aggregated result for a bounded batch with monotonic budget continuation."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -207,5 +263,10 @@ class CertificateBatchResult(BaseModel):
     needs_review_count: StrictInt = Field(ge=0)
     quarantined_count: StrictInt = Field(ge=0)
     duplicate_count: StrictInt = Field(ge=0)
+    error_count: StrictInt = Field(default=0, ge=0)
+    paused_for_budget: bool = False
+    pause_reason: StrictStr | None = Field(default=None, max_length=128)
+    pending_paths: list[StrictStr] = Field(default_factory=list)
+    infrastructure_error: StrictStr | None = Field(default=None, max_length=256)
     outcomes: list[ProcessedCertificateOutcome] = Field(default_factory=list)
     elapsed_seconds: StrictFloat = Field(ge=0.0)

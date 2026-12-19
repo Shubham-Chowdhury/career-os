@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from datetime import date
 
 from pydantic import Field
 
@@ -120,6 +121,7 @@ def project_public_knowledge(
     *,
     destination: PublicationDestination = PublicationDestination.PUBLIC_PORTFOLIO,
     blocked_repository_node_ids: frozenset[str] = frozenset(),
+    evaluation_date: date | None = None,
 ) -> PublicProjection:
     """Build an allowlisted public projection from an empty object.
 
@@ -254,6 +256,14 @@ def project_public_knowledge(
         if not _is_public_eligible(cert.privacy_tier, cert.archived):
             continue
         if cert.verification_state in _DISALLOWED_CLAIM_STATES:
+            continue
+        if cert.superseded_by is not None:
+            continue
+        if (
+            evaluation_date is not None
+            and cert.expiry_date is not None
+            and cert.expiry_date <= evaluation_date
+        ):
             continue
         if not _has_valid_approval(
             snapshot,

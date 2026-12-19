@@ -30,9 +30,9 @@
 
 ## Phase 4 — Certificate Engine (`MOD-01`)
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*
-- [x] `T-401`: Implement PDF text extraction (`pypdf`/`pdfplumber`) and Tesseract OCR pipeline *(Implemented in `src/careeros/certificates/`; pending hosted lock regeneration & CI verification)*.
-- [x] `T-402`: Implement certificate field extraction, confidence scoring, duplicate detection, and expiry tracking *(Implemented in `src/careeros/certificates/`; pending hosted lock regeneration & CI verification)*.
-- **Checkpoint `CP-4`:** Synthetic certificate fixture tests pass in Linux CI with Tesseract installed *(Authored in `tests/test_certificates_*.py`; awaiting hosted CI run)*.
+- [x] `T-401`: Implement PDF text extraction (`pypdf`/`pdfplumber`) and Tesseract OCR pipeline *(Hardened in `Dockerfile.cert-worker`, `sandbox.py`, `worker_entry.py`; pending lockfile integration & hosted CI #30)*.
+- [x] `T-402`: Implement certificate field extraction, confidence scoring, duplicate detection, and expiry tracking *(Hardened for `F-035`–`F-046`; pending lockfile integration & hosted CI #30)*.
+- **Checkpoint `CP-4`:** Synthetic certificate fixture tests pass in Linux CI with Tesseract installed *(Authored in `tests/test_certificates_*.py` with Docker isolation + Group J A–E; awaiting hosted CI #30)*.
 
 ## Phase 5 — AI/ML Intelligence & Decision Engine (`MOD-04`, `MOD-05`)
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*

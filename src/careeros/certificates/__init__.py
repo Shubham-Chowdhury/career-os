@@ -1,14 +1,13 @@
 """Certificate intelligence engine for CareerOS."""
 
-from careeros.certificates.deduplication import check_certificate_duplicate
-from careeros.certificates.extraction import (
-    PdfRenderer,
-    PopplerPdfRenderer,
-    extract_document_pages,
+from careeros.certificates.deduplication import (
+    check_certificate_duplicate,
+    check_exact_digest_duplicate,
 )
 from careeros.certificates.fields import (
     detect_prompt_injection_markers,
     extract_certificate_fields,
+    normalize_identity_name,
     normalize_verification_url,
     parse_certificate_date,
 )
@@ -29,8 +28,10 @@ from careeros.certificates.models import (
     CertificateQuarantineRecord,
     ExtractedCertificateFields,
     ExtractedFieldConfidence,
+    ExtractionCompleteness,
     PageExtractionMethod,
     PageExtractionResult,
+    PendingReviewProposal,
     ProcessedCertificateOutcome,
     ValidatedCertificateInput,
 )
@@ -40,13 +41,21 @@ from careeros.certificates.ocr import (
     TesseractSubprocessEngine,
     parse_tesseract_tsv,
 )
+from careeros.certificates.sandbox import (
+    DEFAULT_WORKER_IMAGE,
+    DockerContainerSandboxWorker,
+    DocumentSandboxWorker,
+    SandboxExtractionResult,
+)
 from careeros.certificates.validation import (
+    acquire_immutable_certificate_input,
     compute_sha256_bytes,
     detect_magic_format,
     validate_certificate_file,
 )
 
 __all__ = [
+    "DEFAULT_WORKER_IMAGE",
     "CertificateBatchResult",
     "CertificateDeduplicationResult",
     "CertificateDocumentFormat",
@@ -55,25 +64,30 @@ __all__ = [
     "CertificateProcessingPolicy",
     "CertificateProcessingStatus",
     "CertificateQuarantineRecord",
+    "DockerContainerSandboxWorker",
+    "DocumentSandboxWorker",
     "ExtractedCertificateFields",
     "ExtractedFieldConfidence",
+    "ExtractionCompleteness",
     "OcrEngine",
     "OcrPageOutput",
     "PageExtractionMethod",
     "PageExtractionResult",
-    "PdfRenderer",
-    "PopplerPdfRenderer",
+    "PendingReviewProposal",
     "ProcessedCertificateOutcome",
+    "SandboxExtractionResult",
     "TesseractSubprocessEngine",
     "ValidatedCertificateInput",
+    "acquire_immutable_certificate_input",
     "assess_certificate_lifecycle",
     "check_certificate_duplicate",
+    "check_exact_digest_duplicate",
     "compute_sha256_bytes",
     "detect_magic_format",
     "detect_prompt_injection_markers",
     "extract_certificate_fields",
-    "extract_document_pages",
     "materialize_certificate_outcomes_into_snapshot",
+    "normalize_identity_name",
     "normalize_verification_url",
     "parse_certificate_date",
     "parse_tesseract_tsv",

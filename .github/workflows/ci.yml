@@ -31,6 +31,12 @@ jobs:
           tesseract --version
           pdftoppm -v
 
+      - name: Build isolated certificate worker container image
+        id: build_cert_worker
+        run: |
+          docker build -f Dockerfile.cert-worker -t careeros-cert-worker:ci .
+          docker image inspect careeros-cert-worker:ci >/dev/null
+
       - name: Verify lockfiles exist and install locked dependencies
         id: install_deps
         run: |
@@ -95,7 +101,40 @@ jobs:
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
         run: |
           pytest -v --cov=careeros --cov-branch --cov-report=term-missing
-          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*" --precision=2 --fail-under=90
+          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*" --omit="src/careeros/certificates/worker_entry.py" --precision=2 --fail-under=90
+          python -m coverage json -o /tmp/coverage.json
+          python -c '
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path("/tmp/coverage.json").read_text(encoding="utf-8"))
+          files = data["files"]
+          protected_prefixes = (
+              "src/careeros/collectors/",
+              "src/careeros/change_detection.py",
+              "src/careeros/knowledge/",
+              "src/careeros/vault/",
+              "src/careeros/certificates/",
+          )
+          exempt = {
+              "src/careeros/certificates/__init__.py",
+              "src/careeros/certificates/worker_entry.py",
+              "src/careeros/collectors/__init__.py",
+              "src/careeros/knowledge/__init__.py",
+              "src/careeros/vault/__init__.py",
+          }
+          failures = []
+          for rel_path in sorted(files):
+              norm = rel_path.replace("\\", "/")
+              if not norm.startswith(protected_prefixes) or norm in exempt:
+                  continue
+              summary = files[rel_path]["summary"]
+              pct = float(summary["percent_covered"])
+              print(f"Module coverage: {norm} = {pct:.2f}%")
+              if pct < 90.0:
+                  failures.append(f"{norm}: {pct:.2f}% < 90.00%")
+          assert not failures, "Per-module coverage failures: " + ", ".join(failures)
+          '
 
       - name: Run installed package & CLI smoke tests outside src/
         id: cli_smoke

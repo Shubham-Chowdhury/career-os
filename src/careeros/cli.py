@@ -22,8 +22,13 @@ from pydantic import ValidationError
 
 from careeros import __version__
 from careeros.certificates.integration import process_certificate_file
-from careeros.certificates.models import CertificateProcessingPolicy
-from careeros.certificates.ocr import OcrPageOutput
+from careeros.certificates.models import (
+    CertificateDocumentFormat,
+    CertificateProcessingPolicy,
+    PageExtractionMethod,
+    PageExtractionResult,
+)
+from careeros.certificates.sandbox import SandboxExtractionResult
 from careeros.config import ExecutionMode, load_runtime_config
 from careeros.errors import CareerOSError, InputValidationError
 from careeros.knowledge.demo import build_synthetic_demo_snapshot
@@ -274,23 +279,44 @@ def _handle_knowledge(args: argparse.Namespace) -> str:
     raise InputValidationError(f"Unknown knowledge subcommand: '{sub}'.")
 
 
-class _SyntheticDemoOcrEngine:
-    """Deterministic offline OCR double for synthetic CLI demonstration."""
+class _SyntheticDemoSandboxWorker:
+    """Deterministic synthetic worker for CLI demo (never used for real documents)."""
 
-    def recognize_image(self, image_path: Path, *, timeout_seconds: float) -> OcrPageOutput:
-        del image_path, timeout_seconds
-        return OcrPageOutput(
-            text=(
-                "Title: Synthetic Cloud Architecture Credential\n"
-                "Issuer: Synthetic Cloud Institute\n"
-                "Issue Date: 2026-06-01\n"
-                "Expiry Date: 2028-06-01\n"
-                "Credential ID: SYN-CERT-001\n"
-                "Verification URL: https://example.invalid/verify/SYN-CERT-001"
-            ),
-            mean_confidence=0.95,
-            word_count=22,
-            low_confidence_words=0,
+    def process_document(
+        self,
+        staged_bytes: bytes,
+        *,
+        detected_format: CertificateDocumentFormat,
+        policy: CertificateProcessingPolicy,
+        deadline_monotonic: float,
+    ) -> SandboxExtractionResult:
+        del staged_bytes, detected_format, policy, deadline_monotonic
+        text = (
+            "Title: Synthetic Cloud Architecture Credential\n"
+            "Issuer: Synthetic Cloud Institute\n"
+            "Recipient: Synthetic Owner\n"
+            "Issue Date: 2026-06-01\n"
+            "Expiry Date: 2028-06-01\n"
+            "Credential ID: SYN-CERT-001\n"
+            "Verification URL: https://example.invalid/verify/SYN-CERT-001"
+        )
+        return SandboxExtractionResult(
+            page_count=1,
+            image_width=64,
+            image_height=64,
+            truncated=False,
+            incomplete_pages=False,
+            pages=[
+                PageExtractionResult(
+                    page_number=1,
+                    method=PageExtractionMethod.OCR_IMAGE,
+                    raw_text=text,
+                    char_count=len(text),
+                    mean_confidence=0.95,
+                    word_count=len(text.split()),
+                    low_confidence_words=0,
+                )
+            ],
         )
 
 
@@ -309,10 +335,11 @@ def _handle_certificates(args: argparse.Namespace) -> str:
         outcome = process_certificate_file(
             img_path,
             root_dir=root_dir,
+            authorized_owner_names=["Synthetic Owner"],
             observed_at=datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
             evaluation_date=date(2026, 12, 18),
             policy=CertificateProcessingPolicy(),
-            ocr_engine=_SyntheticDemoOcrEngine(),
+            sandbox_worker=_SyntheticDemoSandboxWorker(),
         )
         payload = {
             "status": "ok",
