@@ -643,3 +643,122 @@ def test_integration_materialization_conflicts_and_owner_confirmed(tmp_path: Pat
     out_q = process_certificate_file(outside, root_dir=tmp_path)
     assert out_q.status == CertificateProcessingStatus.QUARANTINED
     assert out_q.relative_path == "outside_label.png"
+
+
+def test_deduplication_and_integration_remaining_branches(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    base = build_synthetic_demo_snapshot()
+    ev_id = base.evidence[0].id
+    cert_other = CertificationRecord(
+        id="cert_other_99",
+        privacy_tier=PrivacyClassification.PRIVATE,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=now,
+        updated_at=now,
+        title="Unrelated Cert",
+        issuer="Other Guild",
+        issue_date=date(2024, 1, 1),
+        verification_state=VerificationState.OWNER_CONFIRMED,
+        evidence_ids=[ev_id],
+    )
+    # _norm(None) and non-matching active cert
+    f_none = _extracted_fields_helper(title=None, issuer=None, issue_date=None, credential_id=None)
+    assert (
+        check_certificate_duplicate(
+            sha256_digest="sha256:" + ("9" * 64),
+            fields=f_none,
+            existing_certifications=[cert_other],
+            existing_evidence=[],
+        ).duplicate_kind
+        == "none"
+    )
+
+    # check_exact_digest_duplicate with policy_version=None and non-current evidence
+    ev_noncurrent = EvidenceRecord(
+        id="ev_nc_01",
+        privacy_tier=PrivacyClassification.RESTRICTED,
+        provenance=ProvenanceSource.OCR_PIPELINE,
+        created_at=now,
+        updated_at=now,
+        source_type=EvidenceSourceType.CERTIFICATE_DOCUMENT,
+        stable_source_id="certdoc:nc",
+        source_digest="sha256:" + ("8" * 64),
+        observed_at=now,
+        extraction_method="ocr_image",
+        verification_state=VerificationState.EXTRACTED,
+        contribution_scope=ContributionScope.UNSPECIFIED,
+        is_current=False,
+    )
+    assert (
+        check_exact_digest_duplicate(
+            sha256_digest="sha256:" + ("8" * 64),
+            existing_certifications=[cert_other],
+            existing_evidence=[ev_noncurrent],
+            policy_version=None,
+        ).is_duplicate
+        is False
+    )
+
+    # Batch with incomplete_pages=True, quarantined doc, and renewal_candidate
+    good_img = tmp_path / "good.png"
+    good_img.write_bytes(_png_bytes())
+    bad_img = tmp_path / "bad.png"
+    bad_img.write_bytes(b"")
+
+    class _MixedWorker:
+        def process_document(
+            self,
+            staged_bytes: bytes,
+            *,
+            detected_format: CertificateDocumentFormat,
+            policy: CertificateProcessingPolicy,
+            deadline_monotonic: float,
+        ) -> SandboxExtractionResult:
+            del staged_bytes, detected_format, policy, deadline_monotonic
+            text = (
+                "Title: Unrelated Cert\n"
+                "Issuer: Other Guild\n"
+                "Recipient: Synthetic Owner\n"
+                "Issue Date: 2026-06-01\n"
+            )
+            return SandboxExtractionResult(
+                page_count=1,
+                image_width=32,
+                image_height=32,
+                truncated=False,
+                incomplete_pages=True,
+                pages=[
+                    PageExtractionResult(
+                        page_number=1,
+                        method=PageExtractionMethod.OCR_IMAGE,
+                        raw_text=text,
+                        char_count=len(text),
+                        mean_confidence=0.95,
+                        word_count=12,
+                    )
+                ],
+            )
+
+    batch = process_certificate_batch(
+        [bad_img, good_img],
+        root_dir=tmp_path,
+        existing_certifications=[cert_other],
+        authorized_owner_names=["Synthetic Owner"],
+        sandbox_worker=_MixedWorker(),
+    )
+    assert batch.quarantined_count == 1
+    assert batch.needs_review_count == 1
+    assert batch.outcomes[1].status == CertificateProcessingStatus.RENEWAL_CANDIDATE
+    assert "Document processing stopped before all pages completed." in batch.outcomes[1].warnings
+
+    # Materialization post-validation failure (cert referencing missing evidence_id)
+    bad_cert = cert_other.model_copy(
+        update={"id": "cert_bad_ref_01", "evidence_ids": ["ev_missing_999"]}
+    )
+    bad_outcome = ProcessedCertificateOutcome(
+        status=CertificateProcessingStatus.PROCESSED,
+        relative_path="badref.png",
+        certification_record=bad_cert,
+    )
+    with pytest.raises(KnowledgeValidationError):
+        materialize_certificate_outcomes_into_snapshot(base, [bad_outcome])

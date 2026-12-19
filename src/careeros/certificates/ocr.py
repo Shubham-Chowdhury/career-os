@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +33,7 @@ class OcrEngine(Protocol):
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
     """Terminate subprocess (and its POSIX process group if available) safely."""
     killpg = getattr(os, "killpg", None)
-    sigkill = getattr(os, "SIGKILL", None)
+    sigkill = getattr(signal, "SIGKILL", None)
     if killpg is not None and sigkill is not None:
         try:
             killpg(proc.pid, sigkill)

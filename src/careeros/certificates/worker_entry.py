@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,12 +53,14 @@ def _apply_posix_rlimits() -> None:
 
 def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
     killpg = getattr(os, "killpg", None)
-    sigkill = getattr(os, "SIGKILL", None)
+    sigkill = getattr(signal, "SIGKILL", None)
     if killpg is not None and sigkill is not None:
         try:
             killpg(proc.pid, sigkill)
             return
-        except (ProcessLookupError, OSError):
+        except ProcessLookupError:
+            return
+        except OSError:
             pass
     proc.kill()
 
@@ -236,6 +239,7 @@ def _process_request(input_dir: Path) -> dict[str, Any]:
 
     if fmt in {"png", "jpeg"}:
         pillow_fmt = "PNG" if fmt == "png" else "JPEG"
+        previous_max_pixels = Image.MAX_IMAGE_PIXELS
         Image.MAX_IMAGE_PIXELS = int(req["max_image_pixels"])
         try:
             with warnings.catch_warnings():
@@ -255,6 +259,8 @@ def _process_request(input_dir: Path) -> dict[str, Any]:
             return {"status": "quarantined", "code": "DECOMPRESSION_BOMB_REJECTED"}
         except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
             return {"status": "quarantined", "code": "MALFORMED_IMAGE"}
+        finally:
+            Image.MAX_IMAGE_PIXELS = previous_max_pixels
 
         rem_doc = doc_deadline - time.monotonic()
         if rem_doc <= 0:

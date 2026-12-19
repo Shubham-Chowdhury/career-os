@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 007-D — FINAL CERTIFICATE INTELLIGENCE QUALITY CLOSURE`
-**Current Phase:** `Phase 4 — Certificate Engine (MOD-01)` (**`CI #32` 195/195 Tests & Mypy Strict Passed; `FIX-001`–`FIX-008` Quality Closure IMPLEMENTED — AWAITING CLOUD VERIFICATION IN `CI #33`**)
+**Last Reviewed Prompt:** `PROMPT 007-E — FINAL CERTIFICATE REGRESSION AND QUALITY GATE CLOSURE`
+**Current Phase:** `Phase 4 — Certificate Engine (MOD-01)` (**`CI #33` 92.95% Aggregate Coverage & Ruff Lint Passed; `FIX-001`–`FIX-006` IMPLEMENTED — AWAITING CLOUD VERIFICATION IN `CI #34`**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -69,8 +69,8 @@
 - Authored `docs/CERTIFICATE_ENGINE.md` and `tests/test_certificates_validation.py` + `tests/test_certificates_pipeline.py` (Groups A–J including real hosted Tesseract/Poppler OCR).
 - **Hosted Lock Bootstrap #3 (`5e740fe19c0f1cbbfdc4d9bae63c32ac6fa8f391`, PASSED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50480226796 (`requirements-build.lock`: 6 pkgs / 12 hashes, SHA-256 `259C11B177D158CD700377FC0C99C809560798F4999601A45A5092C182E8B664`; `requirements-ci.lock`: 20 pkgs / 622 hashes, 54,074 bytes, SHA-256 `FB9B3DBABB5F2DA8D0F316D7A634D2AB395646C4F72A0CEE79A56D2901BA4FF8`, including `pillow==12.3.0` & `pypdf==6.21.4`; 23 unique packages total). Exact `requirements-ci.lock` recovered via Git transfer branch `lock-transfer/bootstrap-3` (`fb1a2871014604d1a3f3f8bffdfb74fe34373fd6`, blob `98768e46735de88b5a106cda9be51a0168561160`) and verified byte-for-byte.
 - **Hosted CI #30 (`a311d3b5921e4061c5568d160393e1af79bc8ec0`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50522269819 (`172 passed, 2 failed`: Ruff `F401` unused `pytest`, Ruff format in `validation.py` & `test_certificates_pipeline.py`, mypy/pytest `ApprovalRecord` `approved_by` -> `approver`, `Dockerfile.cert-worker` Debian `python3-pil`/`python3-pypdf` 3.13 mismatch, and `< 90%` per-module certificate coverage).
-- **Hosted CI #32 (`543d89af49660e2bdc4e4c4e66e5b0dd093bca4b`, FUNCTIONAL TESTS PASSED / QUALITY GATES FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50527600490 (`195 passed in 22.18s`, `91%` overall coverage, mypy strict `0` issues in `58` files, `23` locked packages, all `8` Group J Docker tests passed; failed on `UP022`, `3` Ruff formatting issues, and `< 90.00%` coverage on `worker_entry.py`, `fields.py`, `integration.py`, `sandbox.py`, and `validation.py`).
-- **Prompt 007-D (`FIX-001`–`FIX-008`, IMPLEMENTED / AWAITING CLOUD VERIFICATION):** Fixed `UP022` in `sandbox.py`, fixed 3 Ruff formatting items, isolated `_apply_posix_rlimits` and `_kill_proc_group` in unit tests, hardened `worker_entry.py` runtime error allowlist and `sandbox.py` duplicate-key JSON rejection (`object_pairs_hook`), added `tests/test_certificate_worker_entry.py` (Groups A–E) + branch tests for `fields.py`, `integration.py`, `sandbox.py`, and `validation.py`, and separated CI coverage diagnostic/enforcement steps.
+- **Hosted CI #33 (`81bf10115ee27e8e231f08d7f3c266a9406ab1f3`, PARTIAL PASS / REGRESSION IDENTIFIED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50528845178 (`200 passed, 11 failed`, `92.95%` aggregate protected coverage PASSED, `93%` overall, Ruff lint & CLI smoke PASSED; 9 failures caused by un-restored `Image.MAX_IMAGE_PIXELS` in `worker_entry.py`, 1 by `os.SIGKILL` vs `signal.SIGKILL`, 1 by `max_image_pixels=100` JPEG expectation, plus `worker_entry.Image` mypy/Ruff error and 3 modules `< 90%`).
+- **Prompt 007-E (`FIX-001`–`FIX-006`, IMPLEMENTED / AWAITING CLOUD VERIFICATION):** Scoped `Image.MAX_IMAGE_PIXELS` restoration in `try/finally` in `worker_entry.py`, fixed `signal.SIGKILL` in `worker_entry.py`/`sandbox.py`/`ocr.py`, fixed `test_certificate_worker_entry.py` (`DECOMPRESSION_BOMB_REJECTED`, `patch.object(Image, "open", ...)`, `_kill_proc_group` 5-case tests, Pillow restoration assertions), and added coverage tests for `worker_entry.py`, `deduplication.py`, and `integration.py`.
 
 ---
 

@@ -6,6 +6,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -131,12 +132,14 @@ class DocumentSandboxWorker(Protocol):
 
 def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
     killpg = getattr(os, "killpg", None)
-    sigkill = getattr(os, "SIGKILL", None)
+    sigkill = getattr(signal, "SIGKILL", None)
     if killpg is not None and sigkill is not None:
         try:
             killpg(proc.pid, sigkill)
             return
-        except (ProcessLookupError, OSError):
+        except ProcessLookupError:
+            return
+        except OSError:
             pass
     proc.kill()
 

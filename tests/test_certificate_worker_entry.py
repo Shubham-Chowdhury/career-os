@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import json
 import os
+import signal
 import sys
 from io import BytesIO
 from pathlib import Path
@@ -86,14 +87,43 @@ def test_apply_posix_rlimits_success_failure_and_importerror() -> None:
 def test_kill_proc_group_and_stream_close_errors() -> None:
     proc = MagicMock()
     proc.pid = 77777
-    with patch.object(os, "killpg", create=True) as mock_killpg:
+    with (
+        patch.object(os, "killpg", create=True) as mock_killpg,
+        patch.object(signal, "SIGKILL", 9, create=True),
+    ):
         worker_entry._kill_proc_group(proc)
-        mock_killpg.assert_called_once()
+        mock_killpg.assert_called_once_with(77777, 9)
+        proc.kill.assert_not_called()
 
-    with patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+    # ProcessLookupError returns without calling proc.kill()
+    proc.reset_mock()
+    with (
+        patch.object(os, "killpg", create=True, side_effect=ProcessLookupError),
+        patch.object(signal, "SIGKILL", 9, create=True),
+    ):
         worker_entry._kill_proc_group(proc)
+    proc.kill.assert_not_called()
 
-    with patch.object(os, "killpg", create=True, side_effect=OSError):
+    # OSError falls back to proc.kill()
+    proc.reset_mock()
+    with (
+        patch.object(os, "killpg", create=True, side_effect=OSError),
+        patch.object(signal, "SIGKILL", 9, create=True),
+    ):
+        worker_entry._kill_proc_group(proc)
+    proc.kill.assert_called_once()
+
+    # Missing killpg or SIGKILL falls back to proc.kill()
+    proc.reset_mock()
+    with patch.object(os, "killpg", None, create=True):
+        worker_entry._kill_proc_group(proc)
+    proc.kill.assert_called_once()
+
+    proc.reset_mock()
+    with (
+        patch.object(os, "killpg", create=True),
+        patch.object(signal, "SIGKILL", None, create=True),
+    ):
         worker_entry._kill_proc_group(proc)
     proc.kill.assert_called_once()
 
@@ -228,11 +258,15 @@ def test_worker_ocr_and_pdf_renderer_helpers(tmp_path: Path) -> None:
 # --- Group C: image processing ---
 
 
-def test_worker_image_processing_branches(tmp_path: Path) -> None:
+def test_worker_image_processing_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     in_dir = tmp_path / "img_in"
     in_dir.mkdir()
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 50_000_000)
 
-    # Valid JPEG + truncation
+    # Valid JPEG + truncation, and confirm Image.MAX_IMAGE_PIXELS is restored
     (in_dir / "document.jpeg").write_bytes(_jpeg_bytes(20, 20))
     _write_req(in_dir, {"detected_format": "jpeg", "max_extracted_chars_per_document": 5})
     fake_ocr = {
@@ -246,22 +280,49 @@ def test_worker_image_processing_branches(tmp_path: Path) -> None:
     assert res_jpg["status"] == "ok"
     assert res_jpg["truncated"] is True
     assert res_jpg["pages"][0]["raw_text"] == "ABCDE"
+    assert Image.MAX_IMAGE_PIXELS == 50_000_000
 
-    # Pixel limit exceeded
+    # Restrictive max_image_pixels=100 on 20x20 (400px) triggers Pillow DecompressionBombError
     _write_req(in_dir, {"detected_format": "jpeg", "max_image_pixels": 100})
-    assert worker_entry._process_request(in_dir)["code"] == "IMAGE_PIXEL_LIMIT_EXCEEDED"
+    bomb_res = worker_entry._process_request(in_dir)
+    assert bomb_res["code"] == "DECOMPRESSION_BOMB_REJECTED"
+    assert Image.MAX_IMAGE_PIXELS == 50_000_000
 
-    # Malformed image
+    # Subsequent valid image with normal policy must NOT be contaminated
+    _write_req(in_dir, {"detected_format": "jpeg", "max_image_pixels": 20_000_000})
+    with patch.object(worker_entry, "_run_tesseract", return_value=fake_ocr):
+        assert worker_entry._process_request(in_dir)["status"] == "ok"
+    assert Image.MAX_IMAGE_PIXELS == 50_000_000
+
+    # Explicit pixel-limit and invalid-dimension checks via mocked Image.open
+    fake_img_big = MagicMock()
+    fake_img_big.__enter__.return_value = fake_img_big
+    fake_img_big.size = (50, 50)
+    with patch.object(Image, "open", return_value=fake_img_big):
+        _write_req(in_dir, {"detected_format": "jpeg", "max_image_pixels": 2000})
+        assert worker_entry._process_request(in_dir)["code"] == "IMAGE_PIXEL_LIMIT_EXCEEDED"
+    assert Image.MAX_IMAGE_PIXELS == 50_000_000
+
+    fake_img_zero = MagicMock()
+    fake_img_zero.__enter__.return_value = fake_img_zero
+    fake_img_zero.size = (0, 10)
+    with patch.object(Image, "open", return_value=fake_img_zero):
+        assert worker_entry._process_request(in_dir)["code"] == "INVALID_IMAGE_DIMENSIONS"
+    assert Image.MAX_IMAGE_PIXELS == 50_000_000
+
+    # Malformed image restores MAX_IMAGE_PIXELS
     (in_dir / "document.png").write_bytes(b"NOT_A_PNG")
     _write_req(in_dir, {"detected_format": "png"})
     assert worker_entry._process_request(in_dir)["code"] == "MALFORMED_IMAGE"
+    assert Image.MAX_IMAGE_PIXELS == 50_000_000
 
-    # DecompressionBombError
+    # DecompressionBombError via Image.open
     (in_dir / "document.png").write_bytes(_png_bytes(10, 10))
-    with patch.object(
-        worker_entry.Image, "open", side_effect=Image.DecompressionBombError("bomb")
-    ):
-        assert worker_entry._process_request(in_dir)["code"] == "DECOMPRESSION_BOMB_REJECTED"
+    bomb_error = Image.DecompressionBombError("bomb")
+    with patch.object(Image, "open", side_effect=bomb_error):
+        res_bomb = worker_entry._process_request(in_dir)
+    assert res_bomb["code"] == "DECOMPRESSION_BOMB_REJECTED"
+    assert Image.MAX_IMAGE_PIXELS == 50_000_000
 
     # Expired deadline before OCR
     clock = iter([100.0, 150.0])
