@@ -41,6 +41,7 @@ from careeros.intelligence.models import (
     ProviderKind,
 )
 from careeros.intelligence.service import run_grounded_intelligence
+from careeros.intelligence.synthetic import build_synthetic_disclosable_snapshot
 from careeros.knowledge.demo import build_synthetic_demo_snapshot
 from careeros.knowledge.diff import compare_snapshots
 from careeros.knowledge.enums import PrivacyClassification, PublicationDestination
@@ -380,43 +381,7 @@ def _handle_intelligence(args: argparse.Namespace) -> str:
     if sub != "demo":
         raise InputValidationError("Specify an intelligence subcommand (e.g. 'demo').")
 
-    base = build_synthetic_demo_snapshot()
-    # Explicitly authorise AI disclosure on synthetic public entities for the demo
-    disclosable_repos = [
-        r.model_copy(
-            update={
-                "ai_disclosure_allowed": (r.privacy_tier == PrivacyClassification.PUBLIC_APPROVED)
-            }
-        )
-        for r in base.repositories
-    ]
-    disclosable_projects = [
-        p.model_copy(
-            update={
-                "ai_disclosure_allowed": (p.privacy_tier == PrivacyClassification.PUBLIC_APPROVED)
-            }
-        )
-        for p in base.projects
-    ]
-    disclosable_evidence = [
-        e.model_copy(
-            update={
-                "privacy_tier": (
-                    PrivacyClassification.PUBLIC_APPROVED
-                    if e.id == "ev_synth_01"
-                    else e.privacy_tier
-                )
-            }
-        )
-        for e in base.evidence
-    ]
-    demo_snap = base.model_copy(
-        update={
-            "repositories": disclosable_repos,
-            "projects": disclosable_projects,
-            "evidence": disclosable_evidence,
-        }
-    )
+    demo_snap = build_synthetic_disclosable_snapshot()
 
     result = run_grounded_intelligence(
         demo_snap,
@@ -448,14 +413,13 @@ def _handle_intelligence(args: argparse.Namespace) -> str:
         fingerprint=result.fingerprint,
     )
 
+    evidence_ids = [eid for c in result.validated_claims for eid in c.evidence_ids]
     payload = {
         "status": "ok",
         "synthetic_demo": True,
         "provider": result.metadata.provider.value,
         "validated_count": len(result.validated_claims),
-        "validated_evidence_ids": [
-            eid for c in result.validated_claims for eid in c.evidence_ids
-        ],
+        "validated_evidence_ids": evidence_ids,
         "unsupported_probe_rejected": len(unsupported_probe.rejected_claims),
         "fingerprint": result.fingerprint,
         "provider_candidates_only": result.provider_candidates_only,

@@ -19,15 +19,16 @@ from careeros.intelligence.grounding import validate_grounded_response
 from careeros.intelligence.models import (
     OUTPUT_SCHEMA_VERSION,
     PROMPT_VERSION,
+    ApprovedCertificationContext,
     ApprovedEvidenceFact,
     ApprovedProjectContext,
     CandidateAssertion,
     GroundedInferenceResult,
     InferenceBudget,
-    InferenceProvider,
     InferenceProviderMetadata,
     InferenceRequest,
     InferenceResponse,
+    IntelligenceProvider,
     IntelligenceTaskType,
     PermittedCareerPreferences,
     ProviderKind,
@@ -36,12 +37,14 @@ from careeros.intelligence.models import (
 )
 from careeros.intelligence.prompts import render_inference_prompt
 from careeros.intelligence.service import run_grounded_intelligence
+from careeros.intelligence.synthetic import build_synthetic_disclosable_snapshot
 
 __all__ = [
     "OUTPUT_SCHEMA_VERSION",
     "PROMPT_VERSION",
     "VERIFIED_FREE_TIER_MODELS",
     "AIDisclosurePolicy",
+    "ApprovedCertificationContext",
     "ApprovedEvidenceFact",
     "ApprovedProjectContext",
     "CandidateAssertion",
@@ -52,11 +55,11 @@ __all__ = [
     "GeminiTransport",
     "GroundedInferenceResult",
     "InferenceBudget",
-    "InferenceProvider",
     "InferenceProviderMetadata",
     "InferenceRequest",
     "InferenceResponse",
     "InMemoryInferenceCache",
+    "IntelligenceProvider",
     "IntelligenceTaskType",
     "PermittedCareerPreferences",
     "ProviderKind",
@@ -65,6 +68,7 @@ __all__ = [
     "ValidatedCandidateAssertion",
     "assert_no_sensitive_content",
     "build_disclosable_inference_request",
+    "build_synthetic_disclosable_snapshot",
     "compute_inference_fingerprint",
     "render_inference_prompt",
     "run_grounded_intelligence",

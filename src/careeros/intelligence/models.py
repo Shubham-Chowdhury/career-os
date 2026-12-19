@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from enum import StrEnum
 from typing import Literal, Protocol
 
@@ -16,9 +17,10 @@ from pydantic import (
 )
 
 from careeros.knowledge.entities import Sha256Digest, StableId
+from careeros.knowledge.enums import ContributionScope, PublicationDestination
 
-OUTPUT_SCHEMA_VERSION = "1.0.0"
-PROMPT_VERSION = "2026.12.20-v1"
+OUTPUT_SCHEMA_VERSION = "1.1.0"
+PROMPT_VERSION = "2026.12.20-v2"
 
 
 class IntelligenceTaskType(StrEnum):
@@ -67,6 +69,7 @@ class ApprovedEvidenceFact(BaseModel):
     source_type: StrictStr = Field(min_length=1, max_length=64)
     stable_source_id: StrictStr = Field(min_length=1, max_length=128)
     source_digest: Sha256Digest
+    contribution_scope: ContributionScope = ContributionScope.UNSPECIFIED
     sanitised_facts: dict[StrictStr, StrictStr] = Field(default_factory=dict)
     technologies: list[StrictStr] = Field(default_factory=list)
 
@@ -79,8 +82,22 @@ class ApprovedProjectContext(BaseModel):
     project_id: StableId
     title: StrictStr = Field(min_length=1, max_length=160)
     summary: StrictStr | None = Field(default=None, max_length=400)
+    contribution_scope: ContributionScope = ContributionScope.UNSPECIFIED
     technologies: list[StrictStr] = Field(default_factory=list)
     public_repo_urls: list[StrictStr] = Field(default_factory=list)
+    evidence_ids: list[StableId] = Field(default_factory=list)
+
+
+class ApprovedCertificationContext(BaseModel):
+    """Allowlisted public certification context explicitly approved for AI disclosure."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    cert_id: StableId
+    title: StrictStr = Field(min_length=1, max_length=160)
+    issuer: StrictStr = Field(min_length=1, max_length=160)
+    issue_date: date
+    expiry_date: date | None = None
     evidence_ids: list[StableId] = Field(default_factory=list)
 
 
@@ -100,8 +117,10 @@ class InferenceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     task_type: IntelligenceTaskType
+    destination: PublicationDestination = PublicationDestination.PUBLIC_PORTFOLIO
     approved_evidence: list[ApprovedEvidenceFact] = Field(default_factory=list)
     approved_projects: list[ApprovedProjectContext] = Field(default_factory=list)
+    approved_certifications: list[ApprovedCertificationContext] = Field(default_factory=list)
     preferences: PermittedCareerPreferences = Field(default_factory=PermittedCareerPreferences)
     prompt_version: StrictStr = Field(default=PROMPT_VERSION, min_length=1, max_length=64)
     output_schema_version: StrictStr = Field(
@@ -113,12 +132,22 @@ class InferenceRequest(BaseModel):
 
 
 class CandidateAssertion(BaseModel):
-    """Single candidate claim, summary, or bullet returned by a provider."""
+    """Single structured candidate claim, summary, or bullet returned by a provider."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     assertion_id: StrictStr = Field(min_length=1, max_length=64)
     kind: Literal["claim", "project_summary", "career_bullet", "certification_summary"]
+    subject_id: StableId | None = None
+    fact_type: Literal[
+        "project_summary",
+        "technology_usage",
+        "personal_contribution",
+        "certification_summary",
+        "general_claim",
+    ] = "general_claim"
+    factual_value: StrictStr | None = Field(default=None, max_length=200)
+    contribution_scope: ContributionScope = ContributionScope.UNSPECIFIED
     text: StrictStr = Field(min_length=1, max_length=500)
     evidence_ids: list[StableId] = Field(default_factory=list)
     technologies: list[StrictStr] = Field(default_factory=list)

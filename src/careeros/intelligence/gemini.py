@@ -1,4 +1,4 @@
-"""Gemini Developer API free-tier adapter with strict zero-cost & safety bounds."""
+"""Gemini Developer API free-tier adapter with redirect, zero-cost & schema hardening."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator
 
 from careeros.errors import InferenceError
 from careeros.intelligence.models import (
@@ -25,7 +25,9 @@ from careeros.intelligence.models import (
 
 VERIFIED_FREE_TIER_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-flash-lite"})
 _GEMINI_HOST = "generativelanguage.googleapis.com"
+_GEMINI_BASE_PATH = "/v1beta"
 _MAX_WIRE_RESPONSE_BYTES = 131_072
+_MAX_JSON_DEPTH = 20
 
 
 class GeminiCredential:
@@ -49,14 +51,17 @@ class GeminiCredential:
 
 
 class GeminiFreeTierConfig(BaseModel):
-    """Configuration for Gemini Developer API free-tier adapter (disabled by default)."""
+    """Zero-cost activation-gated configuration (disabled by default)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     enabled: bool = False
+    free_tier_verified: bool = False
+    billing_protection_verified: bool = False
+    disclosure_authorised: bool = False
     model: StrictStr = Field(default="gemini-2.5-flash", min_length=1, max_length=64)
     endpoint_base: StrictStr = Field(
-        default=f"https://{_GEMINI_HOST}/v1beta",
+        default=f"https://{_GEMINI_HOST}{_GEMINI_BASE_PATH}",
         min_length=1,
         max_length=128,
     )
@@ -74,9 +79,18 @@ class GeminiFreeTierConfig(BaseModel):
     @classmethod
     def _validate_endpoint(cls, value: str) -> str:
         parsed = urlparse(value)
-        if parsed.scheme != "https" or parsed.hostname != _GEMINI_HOST:
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != _GEMINI_HOST
+            or parsed.port is not None
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.path.rstrip("/") != _GEMINI_BASE_PATH
+        ):
             raise ValueError(
-                "Gemini endpoint_base must use HTTPS on generativelanguage.googleapis.com."
+                "Gemini endpoint_base must be https://generativelanguage.googleapis.com/v1beta."
             )
         return value.rstrip("/")
 
@@ -96,8 +110,24 @@ class GeminiTransport(Protocol):
         """Execute HTTPS POST returning (status_code, lowercased_headers, raw_body)."""
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all HTTP redirects so API keys and payloads never leave the approved origin."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        del req, fp, code, msg, headers, newurl
+        raise InferenceError("Gemini HTTP redirect rejected.", code="REDIRECT_REJECTED")
+
+
 class UrllibGeminiTransport:
-    """Stdlib HTTPS transport using TLS verification and bounded response reads."""
+    """Stdlib HTTPS transport with TLS verification, redirect blocking, and bounded reads."""
 
     def post_json(
         self,
@@ -108,6 +138,17 @@ class UrllibGeminiTransport:
         timeout_seconds: float,
         max_response_bytes: int,
     ) -> tuple[int, dict[str, str], bytes]:
+        parsed = urlparse(url)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != _GEMINI_HOST
+            or parsed.port is not None
+            or parsed.username is not None
+            or parsed.password is not None
+            or not parsed.path.startswith(f"{_GEMINI_BASE_PATH}/models/")
+        ):
+            raise InferenceError("Gemini target URL rejected by origin policy.", code="INVALID_URL")
+
         encoded = json.dumps(body, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(
             url,
@@ -119,8 +160,12 @@ class UrllibGeminiTransport:
             },
         )
         ctx = ssl.create_default_context()
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ctx),
+            _NoRedirectHandler(),
+        )
         try:
-            with urllib.request.urlopen(req, timeout=timeout_seconds, context=ctx) as resp:
+            with opener.open(req, timeout=timeout_seconds) as resp:
                 raw = resp.read(max_response_bytes + 1)
                 if len(raw) > max_response_bytes:
                     raise InferenceError(
@@ -129,6 +174,8 @@ class UrllibGeminiTransport:
                     )
                 headers = {k.lower(): v for k, v in resp.headers.items()}
                 return int(resp.status), headers, raw
+        except InferenceError:
+            raise
         except urllib.error.HTTPError as exc:
             headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
             return int(exc.code), headers, b""
@@ -137,6 +184,17 @@ class UrllibGeminiTransport:
                 "Gemini network transport failed or timed out.",
                 code="PROVIDER_TRANSPORT_ERROR",
             ) from None
+
+
+def _check_json_depth(node: Any, depth: int = 0) -> None:
+    if depth > _MAX_JSON_DEPTH:
+        raise ValueError("JSON nesting depth exceeded.")
+    if isinstance(node, dict):
+        for val in node.values():
+            _check_json_depth(val, depth + 1)
+    elif isinstance(node, list):
+        for item in node:
+            _check_json_depth(item, depth + 1)
 
 
 def _strict_json_loads(raw_bytes: bytes) -> dict[str, Any]:
@@ -164,9 +222,10 @@ def _strict_json_loads(raw_bytes: bytes) -> dict[str, Any]:
             parse_constant=_reject_nonfinite,
             object_pairs_hook=_reject_dup_keys,
         )
+        _check_json_depth(parsed)
     except (json.JSONDecodeError, ValueError):
         raise InferenceError(
-            "Gemini returned malformed or duplicate-key JSON.",
+            "Gemini returned malformed, deep, or duplicate-key JSON.",
             code="INVALID_PROVIDER_JSON",
         ) from None
 
@@ -176,7 +235,7 @@ def _strict_json_loads(raw_bytes: bytes) -> dict[str, Any]:
 
 
 class GeminiFreeTierProvider:
-    """Gemini Developer API free-tier provider with strict retry and budget controls."""
+    """Gemini Developer API free-tier provider with zero-cost gate, retry & schema checks."""
 
     def __init__(
         self,
@@ -193,6 +252,10 @@ class GeminiFreeTierProvider:
         self._clock = clock
         self._sleeper = sleeper
 
+    @property
+    def model_id(self) -> str:
+        return self._config.model
+
     def generate(
         self,
         request: InferenceRequest,
@@ -200,9 +263,18 @@ class GeminiFreeTierProvider:
         rendered_prompt: RenderedPrompt,
         deadline_monotonic: float,
     ) -> InferenceResponse:
-        """Invoke Gemini REST API with strict budget, retry, and structured JSON checks."""
+        """Invoke Gemini REST API only when all zero-cost activation gates are verified."""
         if not self._config.enabled:
             raise InferenceError("Gemini provider is disabled by policy.", code="PROVIDER_DISABLED")
+        if not (
+            self._config.free_tier_verified
+            and self._config.billing_protection_verified
+            and self._config.disclosure_authorised
+        ):
+            raise InferenceError(
+                "Gemini zero-cost activation gate is not fully verified.",
+                code="ZERO_COST_GATE_UNVERIFIED",
+            )
         if self._credential is None:
             raise InferenceError("Gemini API credential is missing.", code="MISSING_CREDENTIALS")
 
@@ -289,6 +361,11 @@ class GeminiFreeTierProvider:
                     "Gemini response truncated at token limit.",
                     code="TRUNCATED_RESPONSE",
                 )
+            if finish_reason != "STOP":
+                raise InferenceError(
+                    "Gemini returned unsupported finishReason.",
+                    code="UNSUPPORTED_FINISH_REASON",
+                )
 
             content_obj = first.get("content")
             if not isinstance(content_obj, dict):
@@ -297,18 +374,18 @@ class GeminiFreeTierProvider:
                     code="INVALID_PROVIDER_JSON",
                 )
             content_parts = content_obj.get("parts")
-            if not isinstance(content_parts, list) or not content_parts:
+            if not isinstance(content_parts, list) or len(content_parts) != 1:
                 raise InferenceError(
-                    "Gemini candidate missing content parts.",
+                    "Gemini candidate must contain exactly one content part.",
                     code="INVALID_PROVIDER_JSON",
                 )
             first_part = content_parts[0]
-            if not isinstance(first_part, dict):
+            if not isinstance(first_part, dict) or not isinstance(first_part.get("text"), str):
                 raise InferenceError(
-                    "Gemini content part must be an object.",
+                    "Gemini content part must contain string text.",
                     code="INVALID_PROVIDER_JSON",
                 )
-            inner_text = str(first_part.get("text", ""))
+            inner_text = first_part["text"]
             if len(inner_text) > request.budget.max_output_chars:
                 raise InferenceError(
                     "Gemini output text exceeded max_output_chars.",
@@ -316,25 +393,40 @@ class GeminiFreeTierProvider:
                 )
 
             inner_obj = _strict_json_loads(inner_text.encode("utf-8"))
-            schema_ver = inner_obj.get("output_schema_version")
-            if schema_ver != request.output_schema_version:
+            if inner_obj.get("output_schema_version") != request.output_schema_version:
                 raise InferenceError(
                     "Gemini output_schema_version mismatch.",
                     code="SCHEMA_VERSION_MISMATCH",
                 )
 
-            raw_candidates_list = inner_obj.get("candidates", [])
+            raw_candidates_list = inner_obj.get("candidates")
             if not isinstance(raw_candidates_list, list):
                 raise InferenceError(
                     "Gemini inner candidates must be a list.",
                     code="INVALID_PROVIDER_JSON",
                 )
-            parsed_candidates = [
-                CandidateAssertion.model_validate(item) for item in raw_candidates_list
-            ]
+            missing_raw = inner_obj.get("missing_information", [])
+            if not isinstance(missing_raw, list) or not all(
+                isinstance(item, str) for item in missing_raw
+            ):
+                raise InferenceError(
+                    "Gemini missing_information must be a list of strings.",
+                    code="INVALID_PROVIDER_JSON",
+                )
+
+            try:
+                parsed_candidates = [
+                    CandidateAssertion.model_validate(item) for item in raw_candidates_list
+                ]
+            except ValidationError:
+                raise InferenceError(
+                    "Gemini candidate failed schema validation.",
+                    code="INVALID_PROVIDER_JSON",
+                ) from None
+
             return InferenceResponse(
                 candidates=parsed_candidates,
-                missing_information=[str(x) for x in inner_obj.get("missing_information", [])],
+                missing_information=missing_raw,
                 warnings=[],
                 metadata=InferenceProviderMetadata(
                     provider=ProviderKind.GEMINI_FREE,

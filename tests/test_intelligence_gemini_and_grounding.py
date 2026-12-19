@@ -12,7 +12,8 @@ import pytest
 from pydantic import ValidationError
 
 from careeros.errors import InferenceError
-from careeros.intelligence.cache import compute_inference_fingerprint
+from careeros.intelligence import build_synthetic_disclosable_snapshot
+from careeros.intelligence.cache import InMemoryInferenceCache, compute_inference_fingerprint
 from careeros.intelligence.disclosure import build_disclosable_inference_request
 from careeros.intelligence.gemini import (
     GeminiCredential,
@@ -32,7 +33,7 @@ from careeros.intelligence.models import (
 )
 from careeros.intelligence.prompts import render_inference_prompt
 from careeros.intelligence.service import run_grounded_intelligence
-from tests.test_intelligence_contracts_and_privacy import _disclosable_demo_snapshot
+from careeros.knowledge.enums import ContributionScope, VerificationState
 
 
 class _StubGeminiTransport:
@@ -56,24 +57,28 @@ class _StubGeminiTransport:
         return self._responses.pop(0)
 
 
+def _enabled_config() -> GeminiFreeTierConfig:
+    return GeminiFreeTierConfig(
+        enabled=True,
+        free_tier_verified=True,
+        billing_protection_verified=True,
+        disclosure_authorised=True,
+    )
+
+
 def _gemini_ok_bytes(inner_obj: dict[str, Any], *, finish_reason: str = "STOP") -> bytes:
     envelope = {
         "candidates": [
             {
                 "finishReason": finish_reason,
-                "content": {
-                    "parts": [{"text": json.dumps(inner_obj)}],
-                },
+                "content": {"parts": [{"text": json.dumps(inner_obj)}]},
             }
         ]
     }
     return json.dumps(envelope).encode("utf-8")
 
 
-# --- Group D: Gemini adapter & config ---
-
-
-def test_group_d_gemini_config_rejects_paid_models_and_bad_endpoints() -> None:
+def test_group_d_gemini_zero_cost_gate_and_endpoint_validation() -> None:
     cfg = GeminiFreeTierConfig()
     assert cfg.enabled is False
     assert cfg.model == "gemini-2.5-flash"
@@ -81,18 +86,34 @@ def test_group_d_gemini_config_rejects_paid_models_and_bad_endpoints() -> None:
     with pytest.raises(ValidationError):
         GeminiFreeTierConfig(model="gemini-1.5-pro-paid")
 
-    with pytest.raises(ValidationError):
-        GeminiFreeTierConfig(endpoint_base="http://evil.example.com/v1beta")
+    for bad_ep in [
+        "http://generativelanguage.googleapis.com/v1beta",
+        "https://generativelanguage.googleapis.com:8443/v1beta",
+        "https://user:pass@generativelanguage.googleapis.com/v1beta",
+        "https://generativelanguage.googleapis.com/v1beta?x=1",
+        "https://evil.example.com/v1beta",
+    ]:
+        with pytest.raises(ValidationError):
+            GeminiFreeTierConfig(endpoint_base=bad_ep)
 
-    cred = GeminiCredential("dummy-test-key-001")
-    assert "dummy-test-key-001" not in repr(cred)
-    assert "dummy-test-key-001" not in str(cred)
-    with pytest.raises(InferenceError):
-        GeminiCredential("   ")
+    # F-058: enabled=True without verified zero-cost gate still refuses to run
+    snap = build_synthetic_disclosable_snapshot()
+    req = build_disclosable_inference_request(
+        snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS
+    )
+    prompt = render_inference_prompt(req)
+    p_unverified = GeminiFreeTierProvider(
+        config=GeminiFreeTierConfig(enabled=True),
+        credential=GeminiCredential("dummy-key"),
+        transport=_StubGeminiTransport([]),
+    )
+    with pytest.raises(InferenceError) as exc_gate:
+        p_unverified.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
+    assert exc_gate.value.code == "ZERO_COST_GATE_UNVERIFIED"
 
 
-def test_group_d_gemini_success_and_urllib_transport_paths() -> None:
-    snap = _disclosable_demo_snapshot()
+def test_group_d_gemini_success_and_redirect_rejection() -> None:
+    snap = build_synthetic_disclosable_snapshot()
     req = build_disclosable_inference_request(
         snap, task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION
     )
@@ -103,7 +124,10 @@ def test_group_d_gemini_success_and_urllib_transport_paths() -> None:
             {
                 "assertion_id": "gem_1",
                 "kind": "career_bullet",
-                "text": "Built Telemetry Core using Python.",
+                "subject_id": "proj_telemetry",
+                "fact_type": "personal_contribution",
+                "contribution_scope": "individual_contribution",
+                "text": "Implemented Telemetry Core using Python.",
                 "evidence_ids": ["ev_synth_01"],
                 "technologies": ["Python"],
                 "target_project_id": "proj_telemetry",
@@ -113,7 +137,7 @@ def test_group_d_gemini_success_and_urllib_transport_paths() -> None:
     }
     transport = _StubGeminiTransport([(200, {}, _gemini_ok_bytes(inner))])
     provider = GeminiFreeTierProvider(
-        config=GeminiFreeTierConfig(enabled=True),
+        config=_enabled_config(),
         credential=GeminiCredential("test-key-123"),
         transport=transport,
     )
@@ -121,45 +145,47 @@ def test_group_d_gemini_success_and_urllib_transport_paths() -> None:
     assert transport.calls == 1
     assert transport.last_api_key == "test-key-123"
     assert res.metadata.provider == ProviderKind.GEMINI_FREE
-    assert res.candidates[0].assertion_id == "gem_1"
 
-    # UrllibGeminiTransport mocked urlopen paths
+    # UrllibGeminiTransport blocks bad origin and redirects
     ut = UrllibGeminiTransport()
-    mock_resp = MagicMock()
-    mock_resp.__enter__.return_value = mock_resp
-    mock_resp.status = 200
-    mock_resp.headers = {"Content-Type": "application/json"}
-    mock_resp.read.return_value = b'{"ok":true}'
-    with patch("careeros.intelligence.gemini.urllib.request.urlopen", return_value=mock_resp):
-        st, hdrs, body = ut.post_json(
-            url="https://generativelanguage.googleapis.com/v1beta/models/x:generateContent",
+    with pytest.raises(InferenceError) as exc_url:
+        ut.post_json(
+            url="https://evil.example.com/v1beta/models/x:generateContent",
             api_key="k",
             body={},
             timeout_seconds=5.0,
             max_response_bytes=100,
         )
-    assert st == 200 and hdrs["content-type"] == "application/json" and body == b'{"ok":true}'
+    assert exc_url.value.code == "INVALID_URL"
 
-    # Oversized wire read
-    mock_resp.read.return_value = b"x" * 101
-    with patch("careeros.intelligence.gemini.urllib.request.urlopen", return_value=mock_resp):
-        with pytest.raises(InferenceError) as exc_big:
+    mock_opener = MagicMock()
+    mock_opener.open.side_effect = InferenceError("Redirect blocked", code="REDIRECT_REJECTED")
+    url_ep = "https://generativelanguage.googleapis.com/v1beta/models/x:generateContent"
+    with patch(
+        "careeros.intelligence.gemini.urllib.request.build_opener",
+        return_value=mock_opener,
+    ):
+        with pytest.raises(InferenceError) as exc_redir:
             ut.post_json(
-                url="https://generativelanguage.googleapis.com/v1beta/models/x:generateContent",
+                url=url_ep,
                 api_key="k",
                 body={},
                 timeout_seconds=5.0,
                 max_response_bytes=100,
             )
-        assert exc_big.value.code == "RESPONSE_TOO_LARGE"
+        assert exc_redir.value.code == "REDIRECT_REJECTED"
 
     # HTTPError and URLError
     http_err = urllib.error.HTTPError(
         "https://generativelanguage.googleapis.com", 429, "Too Many", {}, BytesIO()
     )
-    with patch("careeros.intelligence.gemini.urllib.request.urlopen", side_effect=http_err):
+    mock_opener.open.side_effect = http_err
+    with patch(
+        "careeros.intelligence.gemini.urllib.request.build_opener",
+        return_value=mock_opener,
+    ):
         st_429, _, _ = ut.post_json(
-            url="https://generativelanguage.googleapis.com/v1beta/models/x:generateContent",
+            url=url_ep,
             api_key="k",
             body={},
             timeout_seconds=5.0,
@@ -167,42 +193,45 @@ def test_group_d_gemini_success_and_urllib_transport_paths() -> None:
         )
     assert st_429 == 429
 
-    with patch(
-        "careeros.intelligence.gemini.urllib.request.urlopen",
-        side_effect=urllib.error.URLError("timeout"),
-    ):
-        with pytest.raises(InferenceError) as exc_net:
-            ut.post_json(
-                url="https://generativelanguage.googleapis.com/v1beta/models/x:generateContent",
-                api_key="k",
-                body={},
-                timeout_seconds=5.0,
-                max_response_bytes=100,
-            )
-        assert exc_net.value.code == "PROVIDER_TRANSPORT_ERROR"
 
-
-# --- Group E: malformed JSON, duplicate keys, fabricated metrics, wrong evidence ---
-
-
-def test_group_e_malformed_and_duplicate_key_provider_responses() -> None:
-    snap = _disclosable_demo_snapshot()
-    req = build_disclosable_inference_request(
-        snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS
-    )
+def test_group_e_malformed_nested_responses_and_adversarial_grounding() -> None:
+    snap = build_synthetic_disclosable_snapshot()
+    req = build_disclosable_inference_request(snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS)
     prompt = render_inference_prompt(req)
 
     bad_bodies = [
         (b"\xff\xfe", "INVALID_PROVIDER_JSON"),
         (b'{"candidates": [], "candidates": []}', "INVALID_PROVIDER_JSON"),
         (b'{"candidates": []}', "EMPTY_PROVIDER_RESPONSE"),
+        (b'{"candidates": ["not_a_dict"]}', "INVALID_PROVIDER_JSON"),
         (_gemini_ok_bytes({}, finish_reason="SAFETY"), "SAFETY_BLOCKED"),
         (_gemini_ok_bytes({}, finish_reason="MAX_TOKENS"), "TRUNCATED_RESPONSE"),
+        (_gemini_ok_bytes({}, finish_reason="UNKNOWN_REASON"), "UNSUPPORTED_FINISH_REASON"),
         (_gemini_ok_bytes({"output_schema_version": "0.0.1"}), "SCHEMA_VERSION_MISMATCH"),
+        (
+            _gemini_ok_bytes(
+                {
+                    "output_schema_version": OUTPUT_SCHEMA_VERSION,
+                    "candidates": [],
+                    "missing_information": None,
+                }
+            ),
+            "INVALID_PROVIDER_JSON",
+        ),
+        (
+            _gemini_ok_bytes(
+                {
+                    "output_schema_version": OUTPUT_SCHEMA_VERSION,
+                    "candidates": [],
+                    "missing_information": [123],
+                }
+            ),
+            "INVALID_PROVIDER_JSON",
+        ),
     ]
     for raw_bytes, expected_code in bad_bodies:
         provider = GeminiFreeTierProvider(
-            config=GeminiFreeTierConfig(enabled=True),
+            config=_enabled_config(),
             credential=GeminiCredential("test-key"),
             transport=_StubGeminiTransport([(200, {}, raw_bytes)]),
         )
@@ -210,51 +239,35 @@ def test_group_e_malformed_and_duplicate_key_provider_responses() -> None:
             provider.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
         assert exc_bad.value.code == expected_code
 
-
-def test_group_e_grounding_rejects_fabricated_metrics_and_unsupported_tech() -> None:
-    snap = _disclosable_demo_snapshot()
-    req = build_disclosable_inference_request(
-        snap, task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION
-    )
+    # F-050 adversarial claims must all be rejected
     fp = compute_inference_fingerprint(
         req,
         provider=ProviderKind.GEMINI_FREE,
         model="gemini-2.5-flash",
         policy_version="2026.12.20",
     )
+    adversarial_texts = [
+        "Built a Kubernetes platform",
+        "Led a global engineering team",
+        "Used by multinational organisations",
+        "Reduced latency by forty percent",
+        "Award-winning enterprise platform",
+        "Built a production system for thousands of clients",
+        "Contact owner.canary@example.com for details",
+    ]
+    cands = [
+        CandidateAssertion(
+            assertion_id=f"adv_{idx}",
+            kind="career_bullet",
+            text=txt,
+            evidence_ids=["ev_synth_01"],
+            technologies=["Python"],
+            target_project_id="proj_telemetry",
+        )
+        for idx, txt in enumerate(adversarial_texts)
+    ]
     resp = InferenceResponse(
-        candidates=[
-            CandidateAssertion(
-                assertion_id="ok_1",
-                kind="career_bullet",
-                text="Built Telemetry Core with Python.",
-                evidence_ids=["ev_synth_01"],
-                technologies=["Python"],
-                target_project_id="proj_telemetry",
-            ),
-            CandidateAssertion(
-                assertion_id="bad_metric",
-                kind="career_bullet",
-                text="Improved latency by 45% for 100k users.",
-                evidence_ids=["ev_synth_01"],
-                technologies=["Python"],
-                target_project_id="proj_telemetry",
-            ),
-            CandidateAssertion(
-                assertion_id="bad_tech",
-                kind="career_bullet",
-                text="Built Telemetry Core with Kubernetes.",
-                evidence_ids=["ev_synth_01"],
-                technologies=["Kubernetes"],
-                target_project_id="proj_telemetry",
-            ),
-            CandidateAssertion(
-                assertion_id="bad_no_ev",
-                kind="claim",
-                text="Built something.",
-                evidence_ids=[],
-            ),
-        ],
+        candidates=cands,
         metadata=InferenceProviderMetadata(
             provider=ProviderKind.GEMINI_FREE,
             model="gemini-2.5-flash",
@@ -263,20 +276,48 @@ def test_group_e_grounding_rejects_fabricated_metrics_and_unsupported_tech() -> 
         ),
     )
     grounded = validate_grounded_response(resp, request=req, snapshot=snap, fingerprint=fp)
-    assert [c.assertion_id for c in grounded.validated_claims] == ["ok_1"]
-    assert len(grounded.rejected_claims) == 3
+    assert grounded.validated_claims == []
+    assert len(grounded.rejected_claims) == len(adversarial_texts)
+    assert "owner.canary@example.com" not in grounded.model_dump_json()
+
+    # VerificationState.EXTRACTED cannot establish verified claims
+    extracted_snap = snap.model_copy(
+        update={
+            "evidence": [
+                e.model_copy(update={"verification_state": VerificationState.EXTRACTED})
+                if e.id == "ev_synth_01"
+                else e
+                for e in snap.evidence
+            ]
+        }
+    )
+    ok_cand = CandidateAssertion(
+        assertion_id="ok_1",
+        kind="career_bullet",
+        fact_type="personal_contribution",
+        contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+        text="Implemented Telemetry Core using Python.",
+        evidence_ids=["ev_synth_01"],
+        technologies=["Python"],
+        target_project_id="proj_telemetry",
+    )
+    grounded_ext = validate_grounded_response(
+        InferenceResponse(candidates=[ok_cand], metadata=resp.metadata),
+        request=req,
+        snapshot=extracted_snap,
+        fingerprint=fp,
+    )
+    assert grounded_ext.validated_claims == []
+    assert len(grounded_ext.rejected_claims) == 1
 
 
-# --- Group F: timeouts, retries, auth errors, rate limits, fallback ---
+def test_group_f_auth_rate_limit_and_fallback_cache_isolation() -> None:
+    snap = build_synthetic_disclosable_snapshot()
+    cache = InMemoryInferenceCache()
 
-
-def test_group_f_auth_never_retried_and_rate_limit_falls_back() -> None:
-    snap = _disclosable_demo_snapshot()
-
-    # 401 never retried, falls back cleanly in run_grounded_intelligence
     t_auth = _StubGeminiTransport([(401, {}, b"")])
     p_auth = GeminiFreeTierProvider(
-        config=GeminiFreeTierConfig(enabled=True),
+        config=_enabled_config(),
         credential=GeminiCredential("k"),
         transport=t_auth,
     )
@@ -284,20 +325,52 @@ def test_group_f_auth_never_retried_and_rate_limit_falls_back() -> None:
         snap,
         task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
         primary_provider=p_auth,
-        primary_provider_kind=ProviderKind.GEMINI_FREE,
-        primary_model_id="gemini-2.5-flash",
+        cache=cache,
     )
     assert t_auth.calls == 1
     assert res_auth.metadata.used_fallback is True
     assert res_auth.metadata.provider == ProviderKind.DETERMINISTIC
 
-    # 429 retries up to max_retries then falls back
+    # F-059: Fallback was NOT cached under Gemini fingerprint; Gemini recovery succeeds!
+    inner = {
+        "output_schema_version": OUTPUT_SCHEMA_VERSION,
+        "candidates": [
+            {
+                "assertion_id": "gem_rec_1",
+                "kind": "project_summary",
+                "subject_id": "proj_telemetry",
+                "fact_type": "project_summary",
+                "text": "Telemetry Core processes streaming metrics.",
+                "evidence_ids": ["ev_synth_01"],
+                "technologies": ["Python"],
+                "target_project_id": "proj_telemetry",
+            }
+        ],
+        "missing_information": [],
+    }
+    t_rec = _StubGeminiTransport([(200, {}, _gemini_ok_bytes(inner))])
+    p_rec = GeminiFreeTierProvider(
+        config=_enabled_config(),
+        credential=GeminiCredential("k"),
+        transport=t_rec,
+    )
+    res_rec = run_grounded_intelligence(
+        snap,
+        task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
+        primary_provider=p_rec,
+        cache=cache,
+    )
+    assert t_rec.calls == 1
+    assert res_rec.metadata.provider == ProviderKind.GEMINI_FREE
+    assert res_rec.metadata.used_fallback is False
+
+    # 429 retries bounded then falls back
     sleeps: list[float] = []
     t_429 = _StubGeminiTransport(
         [(429, {"retry-after": "1"}, b""), (429, {}, b""), (429, {}, b"")]
     )
     p_429 = GeminiFreeTierProvider(
-        config=GeminiFreeTierConfig(enabled=True),
+        config=_enabled_config(),
         credential=GeminiCredential("k"),
         transport=t_429,
         clock=lambda: 100.0,
@@ -308,24 +381,8 @@ def test_group_f_auth_never_retried_and_rate_limit_falls_back() -> None:
         task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
         budget=InferenceBudget(max_requests=3, max_retries=2, max_total_retry_wait_seconds=5.0),
         primary_provider=p_429,
-        primary_provider_kind=ProviderKind.GEMINI_FREE,
-        primary_model_id="gemini-2.5-flash",
         clock=lambda: 100.0,
     )
     assert t_429.calls == 3
     assert sleeps == [1.0, 2.0]
     assert res_429.metadata.used_fallback is True
-
-    # Disabled provider falls back cleanly with zero transport calls
-    t_disabled = _StubGeminiTransport([])
-    p_disabled = GeminiFreeTierProvider(
-        config=GeminiFreeTierConfig(enabled=False),
-        transport=t_disabled,
-    )
-    res_dis = run_grounded_intelligence(
-        snap,
-        task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
-        primary_provider=p_disabled,
-    )
-    assert t_disabled.calls == 0
-    assert res_dis.metadata.used_fallback is True

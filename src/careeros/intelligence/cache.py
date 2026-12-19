@@ -1,10 +1,15 @@
-"""Canonical inference fingerprinting and revalidated in-memory cache (`MOD-04`)."""
+"""Canonical inference fingerprinting and current-state revalidating cache (`F-053`)."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 
+from careeros.errors import PrivacyViolationError
+from careeros.intelligence.disclosure import (
+    AIDisclosurePolicy,
+    build_disclosable_inference_request,
+)
 from careeros.intelligence.grounding import validate_grounded_response
 from careeros.intelligence.models import (
     GroundedInferenceResult,
@@ -22,31 +27,42 @@ def compute_inference_fingerprint(
     provider: ProviderKind,
     model: str,
     policy_version: str,
+    disclosure_policy: AIDisclosurePolicy | None = None,
 ) -> Sha256Digest:
-    """Compute canonical SHA-256 fingerprint over sanitised input, prompt, model, and policy."""
+    """Compute canonical SHA-256 fingerprint bound to disclosure policy, destination & model."""
+    active_disclosure = disclosure_policy or AIDisclosurePolicy()
     payload = {
         "task_type": request.task_type.value,
+        "destination": request.destination.value,
         "approved_evidence": [e.model_dump(mode="json") for e in request.approved_evidence],
         "approved_projects": [p.model_dump(mode="json") for p in request.approved_projects],
+        "approved_certifications": [
+            c.model_dump(mode="json") for c in request.approved_certifications
+        ],
         "preferences": request.preferences.model_dump(mode="json"),
         "prompt_version": request.prompt_version,
         "output_schema_version": request.output_schema_version,
         "provider": provider.value,
         "model": model,
         "policy_version": policy_version,
+        "disclosure_policy": active_disclosure.model_dump(mode="json"),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
 class InMemoryInferenceCache:
-    """In-memory inference cache that revalidates entries against current evidence on read."""
+    """Bounded in-memory cache that reconstructs and revalidates snapshot eligibility."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_entries: int = 128) -> None:
+        self._max_entries = max_entries
         self._entries: dict[str, InferenceResponse] = {}
 
     def put(self, fingerprint: Sha256Digest, response: InferenceResponse) -> None:
-        """Store raw validated provider response under canonical fingerprint."""
+        """Store validated provider response under canonical fingerprint."""
+        if len(self._entries) >= self._max_entries and fingerprint not in self._entries:
+            oldest_key = next(iter(self._entries))
+            self._entries.pop(oldest_key, None)
         self._entries[fingerprint] = response
 
     def get_validated(
@@ -55,15 +71,42 @@ class InMemoryInferenceCache:
         *,
         request: InferenceRequest,
         snapshot: KnowledgeSnapshot,
+        disclosure_policy: AIDisclosurePolicy | None = None,
+        policy_version: str = "2026.12.20",
     ) -> GroundedInferenceResult | None:
-        """Return revalidated result if cached and still grounded in current snapshot."""
+        """Reconstruct current eligibility from snapshot and revalidate before returning."""
         cached = self._entries.get(fingerprint)
         if cached is None:
             return None
+
+        try:
+            current_req = build_disclosable_inference_request(
+                snapshot,
+                task_type=request.task_type,
+                destination=request.destination,
+                preferences=request.preferences,
+                budget=request.budget,
+                policy=disclosure_policy,
+            )
+        except PrivacyViolationError:
+            self._entries.pop(fingerprint, None)
+            return None
+
+        current_fp = compute_inference_fingerprint(
+            current_req,
+            provider=cached.metadata.provider,
+            model=cached.metadata.model,
+            policy_version=policy_version,
+            disclosure_policy=disclosure_policy,
+        )
+        if current_fp != fingerprint:
+            self._entries.pop(fingerprint, None)
+            return None
+
         try:
             grounded = validate_grounded_response(
                 cached,
-                request=request,
+                request=current_req,
                 snapshot=snapshot,
                 fingerprint=fingerprint,
             )
@@ -71,7 +114,6 @@ class InMemoryInferenceCache:
             self._entries.pop(fingerprint, None)
             return None
 
-        # If any previously valid claim became rejected due to revoked/stale evidence, invalidate
         if grounded.rejected_claims:
             self._entries.pop(fingerprint, None)
             return None

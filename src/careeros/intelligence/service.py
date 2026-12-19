@@ -1,4 +1,4 @@
-"""High-level evidence-grounded intelligence orchestrator (`MOD-04`)."""
+"""High-level evidence-grounded intelligence orchestrator (`MOD-04`, `F-059`)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from careeros.errors import InferenceError
 from careeros.intelligence.cache import InMemoryInferenceCache, compute_inference_fingerprint
 from careeros.intelligence.disclosure import AIDisclosurePolicy, build_disclosable_inference_request
 from careeros.intelligence.fallback import DeterministicFallbackProvider
+from careeros.intelligence.gemini import GeminiFreeTierProvider
 from careeros.intelligence.grounding import validate_grounded_response
 from careeros.intelligence.models import (
     GroundedInferenceResult,
@@ -25,6 +26,16 @@ from careeros.knowledge.enums import PublicationDestination
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 
 
+def _resolve_provider_identity(
+    provider: IntelligenceProvider,
+) -> tuple[ProviderKind, str]:
+    if isinstance(provider, GeminiFreeTierProvider):
+        return ProviderKind.GEMINI_FREE, provider.model_id
+    if isinstance(provider, DeterministicFallbackProvider):
+        return ProviderKind.DETERMINISTIC, provider.MODEL_ID
+    return ProviderKind.DETERMINISTIC, type(provider).__name__[:64]
+
+
 def run_grounded_intelligence(
     snapshot: KnowledgeSnapshot,
     *,
@@ -36,8 +47,6 @@ def run_grounded_intelligence(
     primary_provider: IntelligenceProvider | None = None,
     fallback_provider: DeterministicFallbackProvider | None = None,
     cache: InMemoryInferenceCache | None = None,
-    primary_provider_kind: ProviderKind = ProviderKind.DETERMINISTIC,
-    primary_model_id: str = DeterministicFallbackProvider.MODEL_ID,
     policy_version: str = "2026.12.20",
     clock: Callable[[], float] = time.monotonic,
 ) -> GroundedInferenceResult:
@@ -51,23 +60,33 @@ def run_grounded_intelligence(
         policy=disclosure_policy,
     )
     rendered_prompt = render_inference_prompt(request)
-    fingerprint = compute_inference_fingerprint(
+    active_fallback = fallback_provider or DeterministicFallbackProvider()
+    active_primary: IntelligenceProvider = primary_provider or active_fallback
+
+    actual_kind, actual_model = _resolve_provider_identity(active_primary)
+    primary_fp = compute_inference_fingerprint(
         request,
-        provider=primary_provider_kind,
-        model=primary_model_id,
+        provider=actual_kind,
+        model=actual_model,
         policy_version=policy_version,
+        disclosure_policy=disclosure_policy,
     )
 
     if cache is not None:
-        cached = cache.get_validated(fingerprint, request=request, snapshot=snapshot)
+        cached = cache.get_validated(
+            primary_fp,
+            request=request,
+            snapshot=snapshot,
+            disclosure_policy=disclosure_policy,
+            policy_version=policy_version,
+        )
         if cached is not None:
             return cached
 
-    active_fallback = fallback_provider or DeterministicFallbackProvider()
-    active_primary: IntelligenceProvider = primary_provider or active_fallback
     deadline = clock() + request.budget.overall_deadline_seconds
     used_fallback = False
     warnings: list[str] = []
+    active_fp = primary_fp
 
     try:
         raw_response = active_primary.generate(
@@ -86,6 +105,13 @@ def run_grounded_intelligence(
             rendered_prompt=rendered_prompt,
             deadline_monotonic=deadline,
         )
+        active_fp = compute_inference_fingerprint(
+            request,
+            provider=ProviderKind.DETERMINISTIC,
+            model=active_fallback.MODEL_ID,
+            policy_version=policy_version,
+            disclosure_policy=disclosure_policy,
+        )
 
     if used_fallback:
         updated_meta = raw_response.metadata.model_copy(
@@ -100,14 +126,15 @@ def run_grounded_intelligence(
             raw_response,
             request=request,
             snapshot=snapshot,
-            fingerprint=fingerprint,
+            fingerprint=active_fp,
         )
-    except ValueError as exc:
+    except ValueError:
         raise InferenceError(
             "Provider output failed grounding contract validation.",
             code="GROUNDING_CONTRACT_ERROR",
-        ) from exc
+        ) from None
 
-    if cache is not None and not grounded.rejected_claims:
-        cache.put(fingerprint, raw_response)
+    # F-059: Never cache a fallback response under the primary provider's fingerprint
+    if cache is not None and not grounded.rejected_claims and not used_fallback:
+        cache.put(active_fp, raw_response)
     return grounded

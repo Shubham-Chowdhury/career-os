@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 008-A — PHASE 5: PRODUCTION AI INTELLIGENCE FOUNDATION (MOD-04)`
-**Current Phase:** `Phase 5 — AI Intelligence Foundation (MOD-04: T-501, T-502)` (**Phase 4 `CP-4` CLOUD-VERIFIED in `CI #34`; `Prompt 008-A` IMPLEMENTED — AWAITING CLOUD VERIFICATION IN `CI #35`**)
+**Last Reviewed Prompt:** `PROMPT 008-A1 — INTELLIGENCE FOUNDATION CORRECTION AND SECURITY HARDENING`
+**Current Phase:** `Phase 5 — AI Intelligence Foundation (MOD-04: T-501, T-502)` (**`CI #35` Failed on `InferenceProvider` Export & Mypy Duplicate Module; `F-047`–`F-059` IMPLEMENTED — AWAITING CLOUD VERIFICATION IN `CI #36`**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -76,7 +76,8 @@
 
 ## 2D. AI Intelligence Foundation (`T-501`, `T-502`, `MOD-04`)
 
-- **Prompt 008-A (IMPLEMENTED / AWAITING CLOUD VERIFICATION):** Implemented `src/careeros/intelligence/` (`models.py`, `disclosure.py`, `prompts.py`, `grounding.py`, `fallback.py`, `cache.py`, `gemini.py`, `service.py`), `careeros intelligence demo` in `src/careeros/cli.py`, and synthetic test suite (Groups A–I). Gemini live inference remains disabled by default until owner authorises credentials, disclosure, and billing safety.
+- **Hosted CI #35 (`ec053ee4b60f237de01ed61dbafef1f9fbd73a52`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50530814832 (`23` locked packages & Docker build passed; failed on `InferenceProvider` vs `IntelligenceProvider` import error, mypy duplicate test module import, Ruff `F401`/`I001`/format, and CLI smoke `ImportError`).
+- **Prompt 008-A1 (`F-047`–`F-059`, IMPLEMENTED / AWAITING CLOUD VERIFICATION):** Fixed `IntelligenceProvider` export (`__init__.py`), eliminated cross-test import via `synthetic.py` (`build_synthetic_disclosable_snapshot` recomputing approval digests), added structured grounding & qualitative/personal-contribution enforcement (`grounding.py`, `fallback.py`), full entity `ai_disclosure_allowed` + `_ALLOWED_FACT_KEYS` + pre-truncation canary checks (`disclosure.py`), current-state cache revalidation (`cache.py`), `_NoRedirectHandler` + zero-cost activation gates + strict JSON depth/finishReason checks (`gemini.py`), and provider-bound fallback cache isolation (`service.py`).
 
 ---
 

@@ -45,6 +45,9 @@ def render_inference_prompt(request: InferenceRequest) -> RenderedPrompt:
         "preferences": request.preferences.model_dump(mode="json"),
         "untrusted_evidence_data": {
             "approved_projects": [p.model_dump(mode="json") for p in request.approved_projects],
+            "approved_certifications": [
+                c.model_dump(mode="json") for c in request.approved_certifications
+            ],
             "approved_evidence": [e.model_dump(mode="json") for e in request.approved_evidence],
         },
     }
