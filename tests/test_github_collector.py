@@ -660,3 +660,89 @@ def test_collector_releases_page_cap_continuation_and_edge_cases() -> None:
     )
     with pytest.raises(GitHubBudgetExhaustedError):
         c_cont_cap.collect_and_reconcile(SyncState())
+
+
+def test_collector_malformed_payloads_and_permission_branches() -> None:
+    """Cover uncovered validation, authz, content, and reconciliation failure branches."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
+    r1_dup_name = _repo_dict(node_id="R_2", full_name="synth-owner/one")
+
+    # Non-object repo entry rejected
+    c_non_obj, _ = _make_collector({u1: _ok(["not-a-dict"])}, DiscoveryPolicy(owner="synth-owner"))
+    with pytest.raises(GitHubResponseError):
+        c_non_obj.collect_and_reconcile(SyncState())
+
+    # Conflicting duplicate repo name rejected
+    c_dup, _ = _make_collector(
+        {u1: _ok([r1, r1_dup_name])}, DiscoveryPolicy(owner="synth-owner")
+    )
+    with pytest.raises(GitHubResponseError, match="Conflicting duplicate"):
+        c_dup.collect_and_reconcile(SyncState())
+
+    # Invalid visibility string rejected
+    r_bad_vis = _repo_dict(node_id="R_1", full_name="synth-owner/one")
+    r_bad_vis["visibility"] = "secret-tier"
+    c_vis, _ = _make_collector({u1: _ok([r_bad_vis])}, DiscoveryPolicy(owner="synth-owner"))
+    with pytest.raises(GitHubResponseError):
+        c_vis.collect_and_reconcile(SyncState())
+
+    # Missing default_branch rejected
+    r_no_br = _repo_dict(node_id="R_1", full_name="synth-owner/one")
+    r_no_br["default_branch"] = ""
+    c_br, _ = _make_collector(
+        {u1: _ok([r_no_br])}, DiscoveryPolicy(owner="synth-owner", include_public=True)
+    )
+    with pytest.raises(GitHubResponseError, match="default_branch"):
+        c_br.collect_and_reconcile(SyncState())
+
+    # Private boolean fallback when visibility omitted + owner_provider_id mismatch filtered
+    r_bool_vis = _repo_dict(node_id="R_1", full_name="synth-owner/one", owner_id=99)
+    del r_bool_vis["visibility"]
+    r_bool_vis["private"] = False
+    c_filtered, _ = _make_collector(
+        {u1: _ok([r_bool_vis])},
+        DiscoveryPolicy(owner="synth-owner", owner_provider_id=42, include_public=True),
+    )
+    res_filtered = c_filtered.collect_and_reconcile(SyncState())
+    assert res_filtered.observations == ()
+
+    # Non-dict head payload and missing sha rejected
+    c_bad_head, _ = _make_collector(
+        {
+            u1: _ok([r1]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok(["bad"]),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    with pytest.raises(GitHubResponseError):
+        c_bad_head.collect_and_reconcile(SyncState())
+
+    # Permission failure (403) during content collection marks repo inaccessible & incomplete
+    c_perm, _ = _make_collector(
+        {
+            u1: _ok([r1]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": HttpResponse(
+                status_code=403, body=b"{}"
+            ),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True, max_retries=0),
+    )
+    res_perm = c_perm.collect_and_reconcile(SyncState())
+    assert res_perm.complete_inventory is False
+    assert res_perm.continuation is None
+    assert res_perm.reconciliation is not None
+    assert "R_1" in res_perm.inaccessible_node_ids
+
+    # Non-dict content payload & non-list commits rejected
+    c_bad_readme, _ = _make_collector(
+        {
+            u1: _ok([r1]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(["bad"]),
+        },
+        DiscoveryPolicy(owner="synth-owner", include_public=True),
+    )
+    res_bad_readme = c_bad_readme.collect_and_reconcile(SyncState())
+    assert res_bad_readme.reconciliation is None

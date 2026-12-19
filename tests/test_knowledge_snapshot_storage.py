@@ -220,3 +220,29 @@ def test_storage_non_dict_root_and_atomic_write_oserror_cleanup(
     with pytest.raises(StorageError):
         clean_storage.save(snap)
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_f020_privacy_canary_not_leaked_in_serialization_errors_or_warnings(
+    tmp_path: Path,
+) -> None:
+    """F-020: Serialization errors emit 0 warnings, hide canary values, and preserve store."""
+    import warnings
+
+    store_path = tmp_path / "kb_canary.json"
+    storage = JsonFileKnowledgeStorage(store_path)
+    snap = build_synthetic_demo_snapshot()
+    saved = storage.save(snap)
+
+    canary = "SYNTHETIC_CANARY_PII_DO_NOT_LEAK_777"
+    corrupted = saved.model_copy(update={"projects": [canary]})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(KnowledgeValidationError) as exc_info:
+            storage.save(corrupted)
+
+    assert caught == []
+    assert canary not in str(exc_info.value)
+    assert canary not in exc_info.value.message
+    reloaded = storage.load()
+    assert reloaded.compute_digest() == saved.compute_digest()

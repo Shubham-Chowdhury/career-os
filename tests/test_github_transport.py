@@ -376,3 +376,127 @@ def test_transport_retry_exhaustion_wait_budget_and_negative_headers() -> None:
     c_req.get_json("https://api.github.com/user/repos")
     with pytest.raises(GitHubBudgetExhaustedError):
         c_req.get_json("https://api.github.com/user/repos")
+
+
+def test_urllib_transport_mocked_responses_errors_and_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover UrllibGitHubTransport without real network calls."""
+    import io
+    import urllib.error
+    from email.message import Message
+
+    from careeros.collectors.transport import UrllibGitHubTransport
+
+    transport = UrllibGitHubTransport(allowed_host="api.github.com")
+
+    class _FakeHttpResp:
+        def __init__(self, status: int, headers: dict[str, str], body: bytes) -> None:
+            self.status = status
+            self.headers = headers
+            self._body = body
+
+        def read(self, n: int = -1) -> bytes:
+            return self._body[:n] if n >= 0 else self._body
+
+        def __enter__(self) -> "_FakeHttpResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    # 200 OK with header normalization
+    monkeypatch.setattr(
+        transport._opener,
+        "open",
+        lambda req, timeout: _FakeHttpResp(200, {"X-Test": "ok"}, b'{"a":1}'),
+    )
+    ok_resp = transport.request(
+        "GET",
+        "https://api.github.com/user/repos",
+        headers={"Accept": "application/json"},
+        timeout_seconds=5.0,
+        max_response_bytes=256,
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.headers == {"x-test": "ok"}
+    assert ok_resp.body == b'{"a":1}'
+
+    # Oversized response body rejected
+    monkeypatch.setattr(
+        transport._opener,
+        "open",
+        lambda req, timeout: _FakeHttpResp(200, {}, b"x" * 300),
+    )
+    with pytest.raises(GitHubResponseError, match="max_response_bytes"):
+        transport.request(
+            "GET",
+            "https://api.github.com/user/repos",
+            headers={},
+            timeout_seconds=5.0,
+            max_response_bytes=256,
+        )
+
+    # HTTPError bounded read + normalized headers
+    err_headers = Message()
+    err_headers["X-RateLimit-Remaining"] = "0"
+    http_err = urllib.error.HTTPError(
+        "https://api.github.com/user/repos",
+        403,
+        "Forbidden",
+        err_headers,
+        io.BytesIO(b"rate limit"),
+    )
+
+    def _raise_http(req: object, timeout: float) -> object:
+        raise http_err
+
+    monkeypatch.setattr(transport._opener, "open", _raise_http)
+    err_resp = transport.request(
+        "GET",
+        "https://api.github.com/user/repos",
+        headers={},
+        timeout_seconds=5.0,
+        max_response_bytes=256,
+    )
+    assert err_resp.status_code == 403
+    assert err_resp.headers["x-ratelimit-remaining"] == "0"
+    assert err_resp.body == b"rate limit"
+
+    # URLError and TimeoutError convert to GitHubCollectorError
+    for net_exc in (urllib.error.URLError("dns"), TimeoutError("timed out"), OSError("reset")):
+
+        def _raise_net(req: object, timeout: float, exc: BaseException = net_exc) -> object:
+            raise exc
+
+        monkeypatch.setattr(transport._opener, "open", _raise_net)
+        with pytest.raises(GitHubCollectorError):
+            transport.request(
+                "GET",
+                "https://api.github.com/user/repos",
+                headers={},
+                timeout_seconds=5.0,
+                max_response_bytes=256,
+            )
+
+    # Same-origin redirect allowed; cross-origin rejected
+    handler = _SameOriginRedirectHandler("api.github.com")
+    base_req = urllib.request.Request("https://api.github.com/user/repos")
+    redirected = handler.redirect_request(
+        base_req,
+        io.BytesIO(b""),
+        302,
+        "Found",
+        HTTPMessage(),
+        "https://api.github.com/user/repos?page=2",
+    )
+    assert redirected is not None
+    with pytest.raises(TransportSecurityError):
+        handler.redirect_request(
+            base_req,
+            io.BytesIO(b""),
+            302,
+            "Found",
+            HTTPMessage(),
+            "https://evil.example.com/steal",
+        )

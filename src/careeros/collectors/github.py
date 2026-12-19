@@ -757,7 +757,7 @@ class GitHubCollector:
             discovery_complete = True
             next_disc_url = None
 
-        complete_inventory = discovery_complete
+        complete_inventory = discovery_complete and not blocked_or_inaccessible
 
         # Revalidate staged repositories when resuming after completed discovery (F-011)
         remaining_revalidation: list[str] = []
@@ -886,7 +886,6 @@ class GitHubCollector:
                 fetched_meta_digests.pop(node_id, None)
                 fetched_policy_digests.pop(node_id, None)
                 failures.append(f"{node_id}:{exc.code}")
-                fetch_failed = True
                 complete_inventory = False
                 continue
             except GitHubCollectorError as exc:
@@ -921,6 +920,16 @@ class GitHubCollector:
                     mutable_refreshes[node_id] = self._collect_mutable_analysis_inputs(
                         obs, analysis_policy_digest
                     )
+                except (GitHubNotFoundError, GitHubPermissionError) as exc:
+                    blocked_or_inaccessible.add(node_id)
+                    obs_by_node.pop(node_id, None)
+                    fetched_evidence.pop(node_id, None)
+                    fetched_digests.pop(node_id, None)
+                    metadata_results.pop(node_id, None)
+                    fetched_meta_digests.pop(node_id, None)
+                    fetched_policy_digests.pop(node_id, None)
+                    complete_inventory = False
+                    failures.append(f"{node_id}:{exc.code}")
                 except GitHubCollectorError as exc:
                     fetch_failed = True
                     complete_inventory = False

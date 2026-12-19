@@ -807,3 +807,101 @@ def test_partial_inventory_preserves_prior_entries_without_deletion() -> None:
     res = c.collect_and_reconcile(prior)
     assert res.complete_inventory is False
     assert "R_PRIOR" in res.blocked_node_ids
+
+
+def test_f019_inaccessible_continuation_preservation_and_mutable_refresh() -> None:
+    """F-019: Inaccessible repos keep complete_inventory=False across batches & suppress pub."""
+    u1 = "https://api.github.com/users/synth-owner/repos?per_page=100&type=owner&sort=updated"
+    r1 = _repo_dict(node_id="R_1", full_name="synth-owner/one")
+    r2 = _repo_dict(node_id="R_2", full_name="synth-owner/two")
+
+    # Baseline SyncState with verified R_1 and R_2
+    p_base = DiscoveryPolicy(owner="synth-owner", include_public=True, max_commits_sample=20)
+    c_init, _ = _make_collector(
+        {
+            u1: _ok([r1, r2]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            f"https://api.github.com/repos/synth-owner/one/readme?ref={SHA_A}": _ok(
+                _file_item("README.md", "one")
+            ),
+            "https://api.github.com/repos/synth-owner/one/languages": _ok({"Python": 10}),
+            f"https://api.github.com/repos/synth-owner/one/commits?sha={SHA_A}&per_page=20": _ok(
+                []
+            ),
+            "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+            f"https://api.github.com/repos/synth-owner/two/readme?ref={SHA_B}": _ok(
+                _file_item("README.md", "two")
+            ),
+            "https://api.github.com/repos/synth-owner/two/languages": _ok({"Python": 20}),
+            f"https://api.github.com/repos/synth-owner/two/commits?sha={SHA_B}&per_page=20": _ok(
+                []
+            ),
+        },
+        p_base,
+    )
+    init_res = c_init.collect_and_reconcile(SyncState())
+    assert init_res.complete_inventory is True
+    assert init_res.reconciliation is not None
+    prior_state = init_res.reconciliation.state
+
+    # Scenario A & B: R_1 is 403 inaccessible during batch 1, R_2 pauses on transient 503
+    p_retry0 = DiscoveryPolicy(
+        owner="synth-owner", include_public=True, max_requests=25, max_retries=0
+    )
+    c_b1, _ = _make_collector(
+        {
+            u1: _ok([r1, r2]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": HttpResponse(
+                status_code=403, body=b"{}"
+            ),
+            "https://api.github.com/repos/synth-owner/two/commits/main": HttpResponse(
+                status_code=503, body=b"{}"
+            ),
+        },
+        p_retry0,
+    )
+    b1 = c_b1.collect_and_reconcile(prior_state)
+    assert b1.complete_inventory is False
+    assert b1.continuation is not None
+    assert "R_1" in b1.continuation.blocked_or_inaccessible_node_ids
+
+    # Batch 2 resumes R_2 and completes -> R_1 must keep complete_inventory=False and PARTIAL_SCAN
+    c_b2, _ = _make_collector(
+        {
+            "https://api.github.com/repos/synth-owner/two": _ok(r2),
+            "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+        },
+        p_retry0,
+    )
+    b2 = c_b2.collect_and_reconcile(prior_state, continuation=b1.continuation)
+    assert b2.complete_inventory is False
+    assert "R_1" in b2.inaccessible_node_ids
+    assert "R_1" in b2.blocked_node_ids
+    assert b2.reconciliation is not None
+    r1_change = next(c for c in b2.reconciliation.changes if c.node_id == "R_1")
+    assert ChangeReason.PARTIAL_SCAN in r1_change.reasons
+    assert ChangeReason.MISSING not in r1_change.reasons
+    assert r1_change.suppress_publication is True
+
+    # Scenario C: 403 during mutable analysis refresh -> no infinite continuation loop
+    p_mut = DiscoveryPolicy(
+        owner="synth-owner", include_public=True, max_commits_sample=5, max_retries=0
+    )
+    c_mut, _ = _make_collector(
+        {
+            u1: _ok([r1, r2]),
+            "https://api.github.com/repos/synth-owner/one/commits/main": _ok({"sha": SHA_A}),
+            "https://api.github.com/repos/synth-owner/one/languages": HttpResponse(
+                status_code=403, body=b"{}"
+            ),
+            "https://api.github.com/repos/synth-owner/two/commits/main": _ok({"sha": SHA_B}),
+            "https://api.github.com/repos/synth-owner/two/languages": _ok({"Python": 20}),
+            f"https://api.github.com/repos/synth-owner/two/commits?sha={SHA_B}&per_page=5": _ok([]),
+        },
+        p_mut,
+    )
+    res_mut = c_mut.collect_and_reconcile(prior_state)
+    assert res_mut.complete_inventory is False
+    assert res_mut.continuation is None
+    assert "R_1" in res_mut.inaccessible_node_ids
+    assert "R_1" in res_mut.blocked_node_ids

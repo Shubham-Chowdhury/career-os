@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-19
-**Last Reviewed Prompt:** `PROMPT 005-A — EXTERNAL TECHNICAL AUDIT CORRECTIONS (F-001..F-010)`
-**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`MOD-01` Audit Hardening & Branch Coverage Cloud-Verified at CI #18**)
+**Last Reviewed Prompt:** `PROMPT 005-D — FINAL COLLECTOR HARDENING AND CP-3 COVERAGE CLOSURE`
+**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CI #20` Verified at `7628a10`; `Prompt 005-D` Authored — Awaiting Hosted CI Verification**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -56,7 +56,11 @@
   - `F-006`: Added `CollectionContinuationState` for bounded budget resume (durable `career-vault` persistence pending Prompt 006).
   - `F-007`–`F-009`: Strict `owner_provider_id` precedence, authoritative `max_requests`, `bytes_transferred` accounting, symlink/truncation rejection.
   - `F-010`: Added `pytest-cov>=7.0,<8.0` and `--cov=careeros --cov-branch --cov-report=term-missing` in CI; refreshed hash-verified `requirements-ci.lock` via `CareerOS Lock Dependencies (Bootstrap) #2` (`coverage==7.18.0`, `pytest-cov==7.1.0`).
-- **Hosted CI #18 (`b80f57a9e9db2324988b0f5a13ab48f31c920f25`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50373164793 (`28s`) — **112 passed in 1.11s**, Ruff lint/format passed, mypy strict passed, hash-verified lock parity passed, installed-package CLI smoke passed; measured `pytest-cov` branch+statement coverage: **`89%` overall** (`1842` stmts, `158` miss, `484` branches, `82` partial; `change_detection.py` `100%`, `collectors/models.py` `96%`, `collectors/transport.py` `80%`, `collectors/github.py` `78%`).
+- **Hosted CI #20 (`7628a105ff599aef6cf76f16b0bd8f4f76d0200b`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50463369475 (`33s`) — **133 passed, 1 warning in 1.37s** (0 failed, 0 skipped), Ruff lint/format passed (`35` files), mypy strict passed (`35` files), `21` locked packages verified, CLI smoke passed; combined coverage: `92%` overall (`change_detection.py` `100%`, `knowledge/storage.py` `99%`, `collectors/models.py` `92%`, `collectors/github.py` `88%`, `collectors/transport.py` `86%`).
+- **Prompt 005-D (`F-019`, `F-020` & `CP-3` Closure, Pending Hosted CI):**
+  - `F-019`: Initialized `complete_inventory = discovery_complete and not blocked_or_inaccessible` and handled `403`/`404` during mutable analysis refresh & content collection without infinite continuation loops; added Scenarios A–D regression tests.
+  - `F-020`: Updated `JsonFileKnowledgeStorage.save()` to use `snapshot.model_dump(mode="python", warnings="error")` and catch `PydanticSerializationError` into sanitized `KnowledgeValidationError`; added zero-warning privacy-canary test.
+  - Added mocked `UrllibGitHubTransport`, collector validation/permission, and `MOD-01`–`MOD-03` `--precision=2 --fail-under=90` CI coverage enforcement.
 
 ---
 
@@ -71,4 +75,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: Review `Prompt 005-A` completion report; then resolve `OQ-02`, implement `T-301` live `career-vault` persistence integration, and close the remaining `collectors/` branch coverage gap to satisfy `CP-3` ($\ge 90\%$ coverage). Do not begin Phase 4 until `CP-3` is satisfied.**
+**Next: Verify `Prompt 005-D` on hosted `CareerOS Foundation CI`; then resolve `OQ-02`, provision real GitHub credentials, and implement durable `career-vault` persistence (`T-301` live integration). Do not begin Phase 4 until `CP-3` is verified.**

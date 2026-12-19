@@ -60,3 +60,10 @@
 | `TEST-030` | `First-ever execution` (`last_successful == null`) | Treated as due immediately; full baseline created | `SYNTHETIC` | `REQ-CON-007` |
 | `TEST-031` | `Interrupted execution` (crash mid-run) | `last_attempted` set, `last_successful` unchanged; next check retries cleanly | `SYNTHETIC` | `REQ-NFR-001` |
 | `TEST-032` | `Repeated identical execution` + **End-to-End Prod Qualification** | Idempotent no-op on identical inputs (`SYNTHETIC`); full live `preview` $\rightarrow$ `publish` $\rightarrow$ `rollback` on authorised repos (`PRODUCTION_AUTH`) | `SYNTHETIC` / `PRODUCTION_AUTH` | `REQ-CON-001`, `REQ-CON-010` |
+
+---
+
+## 4. Hosted Coverage & `CP-3` Verification Baseline
+
+- **CI #20 (`7628a105ff599aef6cf76f16b0bd8f4f76d0200b`):** `133 passed, 1 warning in 1.37s`, `92%` overall combined coverage (`change_detection.py` `100%`, `knowledge/storage.py` `99%`, `collectors/models.py` `92%`, `collectors/github.py` `88%`, `collectors/transport.py` `86%`).
+- **`Prompt 005-D` Coverage Enforcement:** `.github/workflows/ci.yml` runs `pytest -v --cov=careeros --cov-branch --cov-report=term-missing` followed by `python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*" --precision=2 --fail-under=90` (awaiting hosted CI verification).

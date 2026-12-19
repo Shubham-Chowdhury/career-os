@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError
 
 from careeros.errors import (
     KnowledgeValidationError,
@@ -74,8 +75,10 @@ class JsonFileKnowledgeStorage:
     ) -> KnowledgeSnapshot:
         """Atomically persist a validated snapshot with revision & unchanged-content checks."""
         try:
-            validated = KnowledgeSnapshot.model_validate(snapshot.model_dump(mode="python"))
-        except ValidationError as exc:
+            validated = KnowledgeSnapshot.model_validate(
+                snapshot.model_dump(mode="python", warnings="error")
+            )
+        except (ValidationError, PydanticSerializationError) as exc:
             raise KnowledgeValidationError("Invalid snapshot provided to storage.save().") from exc
         snapshot = validated
         if self._path.exists():

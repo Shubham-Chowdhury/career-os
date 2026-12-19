@@ -85,7 +85,9 @@ jobs:
       - name: Run pytest suite with branch coverage
         id: pytest_suite
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
-        run: pytest -v --cov=careeros --cov-branch --cov-report=term-missing
+        run: |
+          pytest -v --cov=careeros --cov-branch --cov-report=term-missing
+          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*" --precision=2 --fail-under=90
 
       - name: Run installed package & CLI smoke tests outside src/
         id: cli_smoke
