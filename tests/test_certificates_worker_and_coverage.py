@@ -402,10 +402,8 @@ def test_fix009_dedup_fields_and_materialization_edge_cases(tmp_path: Path) -> N
     assert parse_certificate_date("not-a-date") == (None, False)
     assert normalize_verification_url("http://example.com") is None
     assert normalize_verification_url("https://localhost/verify") is None
-    assert (
-        normalize_verification_url("https://example.com/verify/1")
-        == "https://example.com/verify/1"
-    )
+    valid_url = "https://example.com/verify/1"
+    assert normalize_verification_url(valid_url) == valid_url
 
     ev_collision = EvidenceRecord(
         id=ev_id,

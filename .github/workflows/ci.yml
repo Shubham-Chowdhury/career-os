@@ -104,8 +104,16 @@ jobs:
       - name: Run pytest suite with branch coverage
         id: pytest_suite
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' }}
+        run: pytest -v --cov=careeros --cov-branch --cov-report=term-missing
+
+      - name: Enforce per-module branch coverage (>= 90%)
+        id: per_module_coverage
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' && (steps.pytest_suite.outcome == 'success' || steps.pytest_suite.outcome == 'failure') }}
         run: |
-          pytest -v --cov=careeros --cov-branch --cov-report=term-missing
+          if [ ! -f .coverage ]; then
+            echo "No .coverage file produced by pytest."
+            exit 1
+          fi
           python -m coverage json -o /tmp/coverage.json
           python -c '
           import json
@@ -152,6 +160,11 @@ jobs:
                   failures.append(f"{norm}: {pct:.2f}% < 90.00%")
           assert not failures, "Per-module coverage failures: " + ", ".join(failures)
           '
+
+      - name: Enforce aggregate scoped coverage (>= 90%)
+        id: aggregate_coverage
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' && (steps.pytest_suite.outcome == 'success' || steps.pytest_suite.outcome == 'failure') }}
+        run: |
           python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*" --precision=2 --fail-under=90
 
       - name: Run installed package & CLI smoke tests outside src/

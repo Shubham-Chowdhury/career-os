@@ -21,6 +21,16 @@ from pypdf.errors import PdfReadError
 
 _MAX_STDIO_BYTES = 262_144
 _MAX_OUTPUT_JSON_BYTES = 1_048_576
+_ALLOWED_RUNTIME_CODES = frozenset(
+    {
+        "OCR_BINARY_MISSING",
+        "OCR_EXECUTION_FAILED",
+        "PDF_RENDERER_MISSING",
+        "PDF_RENDER_FAILED",
+        "PDF_RENDER_EMPTY",
+        "RENDERED_DIMENSION_EXCEEDED",
+    }
+)
 _SAFE_ENV = {
     "PATH": "/usr/local/bin:/usr/bin:/bin",
     "LC_ALL": "C.UTF-8",
@@ -418,7 +428,8 @@ def main(
         _write_stdout_json(out, {"status": "error", "code": "WORKER_RESOURCE_LIMIT"})
         return 4
     except RuntimeError as exc:
-        code = str(exc) if str(exc).isupper() else "WORKER_RUNTIME_ERROR"
+        msg = str(exc)
+        code = msg if msg in _ALLOWED_RUNTIME_CODES else "WORKER_RUNTIME_ERROR"
         _write_stdout_json(out, {"status": "error", "code": code})
         return 5
     except Exception:

@@ -30,9 +30,9 @@
 
 ## Phase 4 — Certificate Engine (`MOD-01`)
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*
-- [x] `T-401`: Implement PDF text extraction (`pypdf`/`pdfplumber`) and Tesseract OCR pipeline *(FUNCTIONAL TESTS PASSED in CI #31; `FIX-005`–`FIX-007` SECURITY HARDENING IMPLEMENTED; AWAITING CLOUD VERIFICATION)*.
-- [x] `T-402`: Implement certificate field extraction, confidence scoring, duplicate detection, and expiry tracking *(FUNCTIONAL TESTS PASSED in CI #31; `FIX-008` coverage closure IMPLEMENTED; AWAITING CLOUD VERIFICATION)*.
-- **Checkpoint `CP-4`:** Synthetic certificate fixture tests pass in Linux CI with Tesseract installed *(183/183 pytest passed in CI #31; Ruff/Mypy/per-module `>= 90%` coverage closure AWAITING CLOUD VERIFICATION in `CI #32`)*.
+- [x] `T-401`: Implement PDF text extraction (`pypdf`/`pdfplumber`) and Tesseract OCR pipeline *(FUNCTIONAL TESTS PASSED in CI #32; `FIX-001`–`FIX-008` IMPLEMENTED; AWAITING CLOUD VERIFICATION)*.
+- [x] `T-402`: Implement certificate field extraction, confidence scoring, duplicate detection, and expiry tracking *(FUNCTIONAL TESTS PASSED in CI #32; `FIX-005`–`FIX-008` coverage closure IMPLEMENTED; AWAITING CLOUD VERIFICATION)*.
+- **Checkpoint `CP-4`:** Synthetic certificate fixture tests pass in Linux CI with Tesseract installed *(195/195 pytest + mypy strict passed in CI #32; Ruff & per-module `>= 90%` coverage closure AWAITING CLOUD VERIFICATION in `CI #33`)*.
 
 ## Phase 5 — AI/ML Intelligence & Decision Engine (`MOD-04`, `MOD-05`)
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*

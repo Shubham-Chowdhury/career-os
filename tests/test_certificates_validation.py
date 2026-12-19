@@ -199,6 +199,7 @@ def test_docker_sandbox_fails_closed_when_unavailable_and_handles_limits() -> No
         if os.name != "nt"
         else patch.object(mock_proc, "kill")
     )
+
     def _fake_run(cmd: list[str], **kwargs: object) -> MagicMock:
         del kwargs
         if cmd[1] == "inspect":

@@ -166,8 +166,7 @@ def _cleanup_container(docker_bin: str, container_name: str) -> None:
             [docker_bin, "inspect", "-f", "{{.State.Status}}|{{.State.Running}}", container_name],
             shell=False,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             errors="replace",
             timeout=_CLEANUP_TIMEOUT_SECONDS,
@@ -223,7 +222,18 @@ def parse_bounded_worker_stdout(raw_bytes: bytes) -> dict[str, Any]:
     def _reject_nonfinite(constant: str) -> Any:
         raise ValueError(f"Invalid JSON numeric constant: {constant}")
 
-    decoder = json.JSONDecoder(parse_constant=_reject_nonfinite)
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError("Duplicate JSON key detected.")
+            obj[k] = v
+        return obj
+
+    decoder = json.JSONDecoder(
+        parse_constant=_reject_nonfinite,
+        object_pairs_hook=_reject_duplicate_keys,
+    )
     try:
         parsed, end_idx = decoder.raw_decode(stripped)
     except (json.JSONDecodeError, ValueError):

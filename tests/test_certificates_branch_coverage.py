@@ -17,7 +17,11 @@ from careeros.certificates.deduplication import (
     check_certificate_duplicate,
     check_exact_digest_duplicate,
 )
-from careeros.certificates.fields import extract_certificate_fields, normalize_verification_url
+from careeros.certificates.fields import (
+    extract_certificate_fields,
+    normalize_verification_url,
+    parse_certificate_date,
+)
 from careeros.certificates.integration import (
     materialize_certificate_outcomes_into_snapshot,
     process_certificate_batch,
@@ -30,10 +34,19 @@ from careeros.certificates.models import (
     ExtractedCertificateFields,
     PageExtractionMethod,
     PageExtractionResult,
+    ProcessedCertificateOutcome,
 )
 from careeros.certificates.ocr import TesseractSubprocessEngine, parse_tesseract_tsv
-from careeros.certificates.sandbox import DockerContainerSandboxWorker, SandboxExtractionResult
-from careeros.certificates.validation import acquire_immutable_certificate_input
+from careeros.certificates.sandbox import (
+    DockerContainerSandboxWorker,
+    SandboxExtractionResult,
+    _cleanup_container,
+    parse_bounded_worker_stdout,
+)
+from careeros.certificates.validation import (
+    _read_bounded_bytes,
+    acquire_immutable_certificate_input,
+)
 from careeros.errors import (
     CertificateProcessingError,
     CertificateQuarantineError,
@@ -369,28 +382,39 @@ def test_worker_entry_subprocess_and_main_branches(tmp_path: Path) -> None:
     assert rc == 0 and out == b"hello"
 
     proc_ovf = MagicMock()
+    proc_ovf.pid = 88881
     proc_ovf.stdout.read.side_effect = [b"x" * 100, b""]
     proc_ovf.stderr.read.return_value = b""
     proc_ovf.wait.return_value = 0
-    with patch("careeros.certificates.worker_entry.subprocess.Popen", return_value=proc_ovf):
+    with (
+        patch("careeros.certificates.worker_entry.subprocess.Popen", return_value=proc_ovf),
+        patch("careeros.certificates.worker_entry._kill_proc_group") as mock_kill_ovf,
+    ):
         with pytest.raises(MemoryError):
-            worker_entry._run_bounded_subprocess(
-                ["echo"], timeout_seconds=5.0, max_stdout_bytes=10
-            )
+            worker_entry._run_bounded_subprocess(["echo"], timeout_seconds=5.0, max_stdout_bytes=10)
+    mock_kill_ovf.assert_called_once_with(proc_ovf)
 
     proc_to = MagicMock()
+    proc_to.pid = 88882
     proc_to.stdout.read.return_value = b""
     proc_to.stderr.read.return_value = b""
     proc_to.wait.side_effect = [subprocess.TimeoutExpired(cmd=["x"], timeout=1.0), 1]
-    with patch("careeros.certificates.worker_entry.subprocess.Popen", return_value=proc_to):
+    with (
+        patch("careeros.certificates.worker_entry.subprocess.Popen", return_value=proc_to),
+        patch("careeros.certificates.worker_entry._kill_proc_group") as mock_kill_to,
+    ):
         with pytest.raises(TimeoutError):
             worker_entry._run_bounded_subprocess(["x"], timeout_seconds=1.0)
+    mock_kill_to.assert_called_once_with(proc_to)
 
     # main() exit codes: 0, 3 (TimeoutError), 4 (MemoryError), 5 (RuntimeError), 1 (Exception)
     in_dir = tmp_path / "main_in"
     in_dir.mkdir()
     buf0 = BytesIO()
-    with patch.object(worker_entry, "_process_request", return_value={"status": "ok"}):
+    with (
+        patch("careeros.certificates.worker_entry._apply_posix_rlimits"),
+        patch.object(worker_entry, "_process_request", return_value={"status": "ok"}),
+    ):
         assert worker_entry.main(input_dir=in_dir, stdout_stream=buf0) == 0
     assert json.loads(buf0.getvalue().decode("utf-8"))["status"] == "ok"
 
@@ -401,7 +425,10 @@ def test_worker_entry_subprocess_and_main_branches(tmp_path: Path) -> None:
         (ValueError("boom"), 1),
     ]:
         buf = BytesIO()
-        with patch.object(worker_entry, "_process_request", side_effect=exc):
+        with (
+            patch("careeros.certificates.worker_entry._apply_posix_rlimits"),
+            patch.object(worker_entry, "_process_request", side_effect=exc),
+        ):
             assert worker_entry.main(input_dir=in_dir, stdout_stream=buf) == expected_rc
         assert json.loads(buf.getvalue().decode("utf-8"))["status"] == "error"
 
@@ -422,3 +449,197 @@ def test_worker_entry_subprocess_and_main_branches(tmp_path: Path) -> None:
                 deadline_monotonic=100.0,
             )
         assert exc_dl.value.code == "DOCUMENT_OCR_TIMEOUT"
+
+
+@pytest.mark.parametrize(
+    ("raw_date", "expected"),
+    [
+        ("", (None, False)),
+        ("2026-02-30", (None, False)),
+        ("31/02/2026", (None, False)),
+        ("02/31/2026", (None, False)),
+        ("04/04/2026", (date(2026, 4, 4), False)),
+        ("35/35/2026", (None, False)),
+        ("May 20, 2026", (date(2026, 5, 20), False)),
+    ],
+)
+def test_fields_date_and_edge_branches(
+    raw_date: str,
+    expected: tuple[date | None, bool],
+) -> None:
+    assert parse_certificate_date(raw_date) == expected
+
+    long_title = "T" * 300
+    text = f"Title: {long_title}\nIssuer: Guild\nIssue Date: bad-date\n"
+    res = extract_certificate_fields(
+        [
+            PageExtractionResult(
+                page_number=1,
+                method=PageExtractionMethod.OCR_IMAGE,
+                raw_text=text,
+                char_count=len(text),
+                mean_confidence=0.95,
+                word_count=5,
+            )
+        ],
+        policy=CertificateProcessingPolicy(),
+    )
+    assert "title" in res.conflicting_fields
+    assert res.issue_date is None
+    assert res.needs_review is True
+
+
+def test_sandbox_duplicate_keys_and_stream_failures(tmp_path: Path) -> None:
+    del tmp_path
+    with pytest.raises(CertificateProcessingError) as exc_dup_top:
+        parse_bounded_worker_stdout(b'{"status": "ok", "status": "error"}')
+    assert exc_dup_top.value.code == "WORKER_INVALID_OUTPUT"
+
+    with pytest.raises(CertificateProcessingError) as exc_dup_nest:
+        parse_bounded_worker_stdout(b'{"status": "ok", "nested": {"k": 1, "k": 2}}')
+    assert exc_dup_nest.value.code == "WORKER_INVALID_OUTPUT"
+
+    with pytest.raises(CertificateProcessingError) as exc_lang:
+        DockerContainerSandboxWorker(language="123")
+    assert exc_lang.value.code == "INVALID_OCR_LANGUAGE"
+
+    # _verify_isolation_available timeout & non-zero inspect
+    worker = DockerContainerSandboxWorker(docker_executable="/usr/bin/docker")
+    with patch(
+        "careeros.certificates.sandbox.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd=["docker"], timeout=10.0),
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_iso_to:
+            worker._verify_isolation_available()
+        assert exc_iso_to.value.code == "ISOLATION_UNAVAILABLE"
+
+    with patch(
+        "careeros.certificates.sandbox.subprocess.run",
+        return_value=MagicMock(returncode=1),
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_iso_miss:
+            worker._verify_isolation_available()
+        assert exc_iso_miss.value.code == "ISOLATION_UNAVAILABLE"
+
+    # _cleanup_container inspect timeout
+    with patch(
+        "careeros.certificates.sandbox.subprocess.run",
+        side_effect=[
+            MagicMock(returncode=0, stderr=""),
+            subprocess.TimeoutExpired(cmd=["docker", "inspect"], timeout=10.0),
+        ],
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_ci_to:
+            _cleanup_container("/usr/bin/docker", "careeros-cert-to")
+        assert exc_ci_to.value.code == "CONTAINER_CLEANUP_FAILED"
+
+    # Stream read OSError and stdout overflow in process_document
+    def _fake_run(cmd: list[str], **kwargs: object) -> MagicMock:
+        del kwargs
+        if cmd[1] == "inspect":
+            return MagicMock(returncode=1, stdout="", stderr="No such container")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    proc_ovf = MagicMock()
+    proc_ovf.pid = 66661
+    proc_ovf.stdout.read.side_effect = [b"a" * (1_048_577), b""]
+    proc_ovf.stderr.read.return_value = b""
+    proc_ovf.stdout.close.side_effect = OSError("closed")
+    proc_ovf.wait.return_value = 0
+    with (
+        patch("careeros.certificates.sandbox.subprocess.run", side_effect=_fake_run),
+        patch("careeros.certificates.sandbox.subprocess.Popen", return_value=proc_ovf),
+        patch("careeros.certificates.sandbox._kill_proc_group"),
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_ovf:
+            worker.process_document(
+                _png_bytes(),
+                detected_format=CertificateDocumentFormat.PNG,
+                policy=CertificateProcessingPolicy(),
+                deadline_monotonic=9999999999.0,
+            )
+        assert exc_ovf.value.code == "WORKER_OUTPUT_LIMIT"
+
+    proc_io = MagicMock()
+    proc_io.pid = 66662
+    proc_io.stdout.read.side_effect = OSError("io err")
+    proc_io.stderr.read.return_value = b""
+    proc_io.wait.return_value = 0
+    with (
+        patch("careeros.certificates.sandbox.subprocess.run", side_effect=_fake_run),
+        patch("careeros.certificates.sandbox.subprocess.Popen", return_value=proc_io),
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_io:
+            worker.process_document(
+                _png_bytes(),
+                detected_format=CertificateDocumentFormat.PNG,
+                policy=CertificateProcessingPolicy(),
+                deadline_monotonic=9999999999.0,
+            )
+        assert exc_io.value.code == "WORKER_INVALID_OUTPUT"
+
+
+def test_validation_io_and_mutation_branches(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.png"
+    with pytest.raises(CertificateQuarantineError) as exc_unres:
+        acquire_immutable_certificate_input(missing, root_dir=tmp_path)
+    assert exc_unres.value.code == "UNRESOLVED_PATH"
+
+    sample = tmp_path / "sample.png"
+    sample.write_bytes(_png_bytes())
+    with pytest.raises(CertificateQuarantineError) as exc_grow:
+        _read_bounded_bytes(sample, max_bytes=5)
+    assert exc_grow.value.code == "FILE_SIZE_LIMIT_EXCEEDED"
+
+    with patch.object(Path, "open", side_effect=OSError("disk err")):
+        with pytest.raises(CertificateQuarantineError) as exc_open:
+            _read_bounded_bytes(sample, max_bytes=1000)
+        assert exc_open.value.code == "UNREADABLE_FILE"
+
+
+def test_integration_materialization_conflicts_and_owner_confirmed(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    base = build_synthetic_demo_snapshot()
+    ev_id = base.evidence[0].id
+    owner_cert = CertificationRecord(
+        id="cert_owner_01",
+        privacy_tier=PrivacyClassification.PRIVATE,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=now,
+        updated_at=now,
+        title="Owner Cert",
+        issuer="Guild",
+        issue_date=date(2026, 1, 1),
+        verification_state=VerificationState.OWNER_CONFIRMED,
+        evidence_ids=[ev_id],
+    )
+    snap = base.model_copy(update={"certifications": [*base.certifications, owner_cert]})
+
+    # OWNER_CONFIRMED record preserved even if outcome shares ID
+    outcome_owner = ProcessedCertificateOutcome(
+        status=CertificateProcessingStatus.PROCESSED,
+        relative_path="o.png",
+        certification_record=owner_cert.model_copy(update={"title": "Mutated Title"}),
+    )
+    res_snap = materialize_certificate_outcomes_into_snapshot(snap, [outcome_owner])
+    preserved = [c for c in res_snap.certifications if c.id == "cert_owner_01"][0]
+    assert preserved.title == "Owner Cert"
+
+    # Non-owner-confirmed cert ID collision with differing evidence_ids raises
+    extracted_cert = owner_cert.model_copy(
+        update={"id": "cert_ext_01", "verification_state": VerificationState.EXTRACTED}
+    )
+    snap2 = base.model_copy(update={"certifications": [*base.certifications, extracted_cert]})
+    outcome_col = ProcessedCertificateOutcome(
+        status=CertificateProcessingStatus.PROCESSED,
+        relative_path="c.png",
+        certification_record=extracted_cert.model_copy(update={"evidence_ids": ["ev_other_999"]}),
+    )
+    with pytest.raises(KnowledgeValidationError):
+        materialize_certificate_outcomes_into_snapshot(snap2, [outcome_col])
+
+    # _safe_relative_label outside root_dir
+    outside = tmp_path.parent / "outside_label.png"
+    out_q = process_certificate_file(outside, root_dir=tmp_path)
+    assert out_q.status == CertificateProcessingStatus.QUARANTINED
+    assert out_q.relative_path == "outside_label.png"
