@@ -327,7 +327,7 @@ class RateLimitedGitHubClient:
             allow_404=False,
             allow_409=False,
             body=encoded,
-            retry_network_errors=False,
+            allow_retries=False,
         )
         return self._decode_json(resp.body), resp.headers
 
@@ -341,7 +341,7 @@ class RateLimitedGitHubClient:
             allow_409=True,
             allow_422=True,
             body=encoded,
-            retry_network_errors=False,
+            allow_retries=False,
         )
         return resp.status_code, self._decode_json(resp.body), resp.headers
 
@@ -365,7 +365,7 @@ class RateLimitedGitHubClient:
         allow_409: bool,
         allow_422: bool = False,
         body: bytes | None = None,
-        retry_network_errors: bool = True,
+        allow_retries: bool = True,
     ) -> HttpResponse:
         validate_trusted_github_url(url, allowed_host=self._allowed_host)
         attempt = 0
@@ -398,7 +398,7 @@ class RateLimitedGitHubClient:
             except (TransportSecurityError, GitHubResponseError):
                 raise
             except GitHubCollectorError:
-                if not retry_network_errors or attempt >= self._max_retries:
+                if not allow_retries or attempt >= self._max_retries:
                     raise
                 self._sleep_within_budget(min(self._base_backoff * (2**attempt), self._max_backoff))
                 attempt += 1
@@ -428,7 +428,7 @@ class RateLimitedGitHubClient:
 
             wait_seconds = self._rate_limit_wait_seconds(resp)
             if wait_seconds is not None:
-                if attempt >= self._max_retries:
+                if not allow_retries or attempt >= self._max_retries:
                     raise GitHubRateLimitError("GitHub API rate limit exceeded.")
                 self._sleep_within_budget(wait_seconds)
                 attempt += 1
@@ -438,7 +438,7 @@ class RateLimitedGitHubClient:
                 raise GitHubPermissionError("GitHub API permission denied (HTTP 403).")
 
             if status >= 500:
-                if attempt >= self._max_retries:
+                if not allow_retries or attempt >= self._max_retries:
                     raise GitHubCollectorError(f"GitHub API server error (HTTP {status}).")
                 self._sleep_within_budget(min(self._base_backoff * (2**attempt), self._max_backoff))
                 attempt += 1

@@ -1,6 +1,7 @@
 """Career Vault storage contracts, GitHub adapter, SQLite index, and orchestrator."""
 
 from careeros.vault.github_store import GitHubVaultStorage
+from careeros.vault.materializer import materialize_collection_into_knowledge
 from careeros.vault.models import (
     ALLOWED_VAULT_WRITE_PATHS,
     VAULT_CERTIFICATES_RAW_PREFIX,
@@ -33,6 +34,7 @@ __all__ = [
     "FileVaultStorage",
     "GitHubVaultStorage",
     "InMemoryVaultStorage",
+    "materialize_collection_into_knowledge",
     "VAULT_CERTIFICATES_RAW_PREFIX",
     "VAULT_PATH_CHECKPOINT",
     "VAULT_PATH_CONTINUATION",

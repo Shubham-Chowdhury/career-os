@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-19
-**Last Reviewed Prompt:** `PROMPT 006 — DURABLE CAREER VAULT, EPHEMERAL SQLITE AND CLOUD STATE INTEGRATION`
-**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CP-3` Verified at `CI #22`; `Prompt 006` Vault/SQLite/Orchestrator Authored — Awaiting Hosted CI**)
+**Last Reviewed Prompt:** `PROMPT 006-A — VAULT REGRESSION REPAIR, EVIDENCE PERSISTENCE AND TRANSACTION SAFETY`
+**Current Phase:** `Phase 3 — Knowledge Base, Change Detection & GitHub Collection` (**`CP-3` Verified at `CI #22`; `CI #23` Failed on `64ab53d`; `Prompt 006-A` Fixes Authored — Awaiting Hosted CI**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -57,12 +57,13 @@
   - `F-007`–`F-009`: Strict `owner_provider_id` precedence, authoritative `max_requests`, `bytes_transferred` accounting, symlink/truncation rejection.
   - `F-010`: Added `pytest-cov>=7.0,<8.0` and `--cov=careeros --cov-branch --cov-report=term-missing` in CI; refreshed hash-verified `requirements-ci.lock` via `CareerOS Lock Dependencies (Bootstrap) #2` (`coverage==7.18.0`, `pytest-cov==7.1.0`).
 - **Hosted CI #22 (`7fadca2fc7d8ce35b1fe8db5165399c531d43cc8`):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50464697685 (`34s`) — **140 passed in 1.59s** (`0` failed, `0` skipped, `0` warnings), all quality gates passed, `21` locked packages verified, `94%` overall combined coverage, **`93.93%` scoped `MOD-01`–`MOD-03` coverage** (`collectors/github.py` `91.51%`, `collectors/transport.py` `92.81%`, `collectors/models.py` `93.42%`, `change_detection.py` `100.00%`, `knowledge/storage.py` `98.85%`, `knowledge/privacy.py` `90.34%`, `knowledge/snapshot.py` `91.92%`). **`CP-3` unit & mocked-integration checkpoint VERIFIED.**
-- **Prompt 006 (`src/careeros/vault/`, Authored — Awaiting Hosted CI):**
-  - `vault/models.py`: Versioned `VaultStateBundle`, `VaultStateManifest` (`SHA-256` file digests), `ExecutionStateRecord` (`state/execution_state.json`), and `VaultRevisionHandle`.
-  - `vault/store.py`: `VaultStorage` protocol + `InMemoryVaultStorage` + atomic `FileVaultStorage` with `ALLOWED_VAULT_WRITE_PATHS` enforcement.
-  - `vault/github_store.py`: `GitHubVaultStorage` atomic single-commit Git Data API adapter (`force: false`, `422`/`409` -> `StaleRevisionError`, ambiguous network ref re-read).
-  - `vault/sqlite_index.py`: `EphemeralSQLiteIndex` (`:memory:`, `PRAGMA foreign_keys = ON`, `FTS5` with parameterized `LIKE` fallback).
-  - `vault/orchestrator.py`: `run_vault_collection_cycle` integrating `VaultStorage`, `evaluate_reconciliation_due`, and `GitHubCollector` (advances `last_successful_full_reconciliation` only on `complete_inventory and reconciliation is not None`).
+- **Hosted CI #23 (`64ab53d6b9f2b9de22b0f81ff2766826ef87cdbc`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50465710393 (`31s`) — `142 passed, 3 failed` (`91%` overall; Ruff format, mypy strict, and pytest failed on `evidence_records`, `_GitHubVaultMockTransport` typing, `VaultStateBundle` manifest validation order, and manifest-vs-migration test fixture).
+- **Prompt 006-A (`FIX-001`–`FIX-004`, `F-021`–`F-027`, Authored — Awaiting Hosted CI):**
+  - `FIX-001`–`FIX-004`: Applied exact Ruff formatting, fixed `validated.evidence` in `sqlite_index.py`, typed `_GitHubVaultMockTransport` handler with `Callable[[str, str, Any], HttpResponse]`, and separated manifest-integrity vs schema-migration tests.
+  - `F-021` & `F-022`: Added `VaultStateBundle.build_validated(...)` and `materialize_collection_into_knowledge(...)` (`src/careeros/vault/materializer.py`) so collected `RepositoryRecord` and `EvidenceRecord` entries persist atomically with `SyncState` without AI claims or auto-approval.
+  - `F-023` & `F-024`: Added `VaultUninitializedError` and `GitHubVaultStorage.initialize_empty_vault(...)`; `run_vault_collection_cycle(..., allow_initialize=False)` requires explicit authorization and never treats repo/branch `404` as uninitialized.
+  - `F-025` & `F-026`: Restricted `FileVaultStorage` to non-concurrent CI test fixtures (writing `vault_manifest.json` last), disabled blind retries (`allow_retries=False`) on mutating `POST`/`PATCH`, and enforced `max_bundle_bytes` on `GitHubVaultStorage`.
+  - `F-027`: Enforced `verification_state IN ('owner_confirmed', 'source_supported', 'issuer_verified')` in `list_verified_skills()` and `list_evidence_backed_claims()`.
 
 ---
 

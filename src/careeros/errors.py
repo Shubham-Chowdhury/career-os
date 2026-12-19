@@ -60,6 +60,12 @@ class StorageError(CareerOSError):
     default_code = "STORAGE_ERROR"
 
 
+class VaultUninitializedError(StorageError):
+    """Raised when a prepared vault store has no CareerOS state files yet."""
+
+    default_code = "VAULT_UNINITIALIZED"
+
+
 class StaleRevisionError(StorageError):
     """Raised when a conditional storage update fails due to revision mismatch."""
 

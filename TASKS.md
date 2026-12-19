@@ -23,7 +23,7 @@
 
 ## Phase 3 — Knowledge Base, Change Detection & GitHub Collection (`MOD-01`, `MOD-02`, `MOD-03`)
 *Dependencies: `CP-2`, owner GitHub handle & repo scope (`OPEN_QUESTIONS.md` `OQ-01`, `OQ-02`).*
-- [ ] `T-301`: Implement `MOD-03` 21-entity contracts, JSON loader/writer, schema export, privacy projection, diff, durable vault, and ephemeral SQLite *(Knowledge Base verified in CI #9; `Prompt 006` `src/careeros/vault/` authored — awaiting hosted CI; live `career-vault` provisioning `T-801` pending)*.
+- [ ] `T-301`: Implement `MOD-03` 21-entity contracts, JSON loader/writer, schema export, privacy projection, diff, durable vault, and ephemeral SQLite *(Knowledge Base verified in CI #9; `Prompt 006` + `006-A` `src/careeros/vault/` authored — awaiting hosted CI; live `career-vault` provisioning `T-801` pending)*.
 - [x] `T-302`: Implement `MOD-02` incremental repository hashing, rename/delete detection, and cache invalidation *(Pure repository engine verified in CI #11, `0a47884`, 95 tests passed; collector/vault integration and non-repository source detection pending).*
 - [x] `T-303`: Implement `MOD-01` GitHub REST collector with rate-limit backoff and private repo auth *(Verified at `7fadca2` in CI #22, `runs/50464697685`, `140 passed`, `91.51%` `github.py`, `92.81%` `transport.py`; live private repo scope `OQ-02` & credentials remain pending `T-801`)*.
 - **Checkpoint `CP-3`:** **PASSED** — CI #22 (`runs/50464697685`) passed `140` tests with `93.93%` scoped `MOD-01`–`MOD-03` coverage (`>= 90%`).

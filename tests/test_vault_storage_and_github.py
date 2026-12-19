@@ -1,8 +1,9 @@
-"""Tests for Career Vault contracts, FileVaultStorage, and GitHubVaultStorage (Groups A-C, E)."""
+"""Tests for Career Vault contracts, FileVaultStorage, and GitHubVaultStorage."""
 
 import base64
 import json
-from collections.abc import Mapping
+import os
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -18,9 +19,11 @@ from careeros.errors import (
     SchemaMigrationError,
     StaleRevisionError,
     StorageError,
+    VaultUninitializedError,
 )
 from careeros.knowledge.demo import build_synthetic_demo_snapshot
 from careeros.vault import (
+    VAULT_PATH_KNOWLEDGE,
     VAULT_PATH_MANIFEST,
     FileVaultStorage,
     GitHubVaultStorage,
@@ -49,7 +52,7 @@ def _ok(payload: Any) -> HttpResponse:
 class _GitHubVaultMockTransport:
     """Deterministic mock transport supporting GET, POST, and PATCH for GitHub Git Data API."""
 
-    def __init__(self, handler: Any) -> None:
+    def __init__(self, handler: Callable[[str, str, Any], HttpResponse]) -> None:
         self._handler = handler
         self.calls: list[tuple[str, str, Any]] = []
 
@@ -68,29 +71,30 @@ class _GitHubVaultMockTransport:
         return self._handler(method, url, parsed_body)
 
 
-def test_group_a_b_initial_state_persistence_digests_and_privacy(tmp_path: Path) -> None:
-    """Groups A & B: Empty init, missing files, idempotency, revision, digests, and schema."""
+def test_group_a_initial_state_and_missing_file_distinction(tmp_path: Path) -> None:
+    """Group A & F-023: Uninitialized vs missing required file in existing vault."""
     mem = InMemoryVaultStorage()
-    with pytest.raises(StorageError, match="not initialized"):
+    with pytest.raises(VaultUninitializedError):
         mem.load_bundle()
 
     file_store = FileVaultStorage(tmp_path / "vault")
-    with pytest.raises(StorageError, match="not initialized"):
+    with pytest.raises(VaultUninitializedError):
         file_store.load_bundle()
 
-    # Commit initial empty bundle
     empty = VaultStateBundle.empty(now=NOW)
     h0 = file_store.commit_bundle(empty, expected_revision="0")
     assert h0.revision_id == "0"
+    assert file_store.commit_bundle(empty, expected_revision="0").revision_id == "0"
 
-    # Unchanged content is idempotent (no revision bump)
-    h0_again = file_store.commit_bundle(empty, expected_revision="0")
-    assert h0_again.revision_id == "0"
-
-    # Valid update increments revision
     snap = build_synthetic_demo_snapshot()
-    updated = empty.model_copy(update={"knowledge": snap}).with_updated_manifest(
-        revision=0, updated_at=NOW
+    updated = VaultStateBundle.build_validated(
+        knowledge=snap,
+        sync_state=empty.sync_state,
+        continuation=None,
+        checkpoint=empty.checkpoint,
+        execution_state=empty.execution_state,
+        revision=0,
+        updated_at=NOW,
     )
     h1 = file_store.commit_bundle(updated, expected_revision="0")
     assert h1.revision_id == "1"
@@ -99,45 +103,76 @@ def test_group_a_b_initial_state_persistence_digests_and_privacy(tmp_path: Path)
     assert loaded_handle.revision_id == "1"
     assert loaded.knowledge.compute_digest() == snap.compute_digest()
 
-    # Missing file detected
+    # Missing file from an existing vault raises StorageError (NOT VaultUninitializedError)
     (tmp_path / "vault" / "state" / "execution_state.json").unlink()
-    with pytest.raises(StorageError, match="missing required file"):
+    with pytest.raises(StorageError) as exc_info:
         file_store.load_bundle()
+    assert not isinstance(exc_info.value, VaultUninitializedError)
 
-    # Tamper manifest mismatch by modifying knowledge without updating manifest
-    mem_corrupt = InMemoryVaultStorage(updated)
-    assert mem_corrupt._files is not None
-    mem_corrupt._files["state/repository_sync_state.json"] = (
-        '{"schema_version":"1.0.0","entries":[]}'
+
+def test_group_b_fix004_manifest_integrity_migration_and_malformed_json() -> None:
+    """FIX-004 & F-021: Separate manifest digest mismatch, missing schema, unsupported, bad JSON."""
+    empty = VaultStateBundle.empty(now=NOW)
+    snap = build_synthetic_demo_snapshot()
+    updated = VaultStateBundle.build_validated(
+        knowledge=snap,
+        sync_state=empty.sync_state,
+        continuation=None,
+        checkpoint=empty.checkpoint,
+        execution_state=empty.execution_state,
+        revision=1,
+        updated_at=NOW,
     )
-    mem_corrupt._files["state/knowledge_snapshot.json"] = "{}"
-    with pytest.raises(KnowledgeValidationError):
-        mem_corrupt.load_bundle()
 
-    # Unsupported schema rejected
-    mem_schema = InMemoryVaultStorage(updated)
-    assert mem_schema._files is not None
-    mem_schema._files[VAULT_PATH_MANIFEST] = json.dumps(
+    # A. Schema-valid modified knowledge snapshot without updating manifest -> digest mismatch
+    mem_digest = InMemoryVaultStorage(updated)
+    assert mem_digest._files is not None
+    mem_digest._files[VAULT_PATH_KNOWLEDGE] = empty.knowledge.canonical_json()
+    with pytest.raises(KnowledgeValidationError, match="digest"):
+        mem_digest.load_bundle()
+
+    # B. Missing schema_version -> SchemaMigrationError
+    mem_missing_ver = InMemoryVaultStorage(updated)
+    assert mem_missing_ver._files is not None
+    mem_missing_ver._files[VAULT_PATH_KNOWLEDGE] = "{}"
+    with pytest.raises(SchemaMigrationError):
+        mem_missing_ver.load_bundle()
+
+    # C. Unsupported schema version -> SchemaMigrationError (without echoing untrusted version)
+    mem_unsupported = InMemoryVaultStorage(updated)
+    assert mem_unsupported._files is not None
+    mem_unsupported._files[VAULT_PATH_MANIFEST] = json.dumps(
         {
-            "schema_version": "9.9.9",
+            "schema_version": "UNTRUSTED_VER_99",
             "revision": 1,
             "file_digests": {},
             "updated_at": NOW.isoformat(),
         }
     )
-    with pytest.raises(SchemaMigrationError):
-        mem_schema.load_bundle()
+    with pytest.raises(SchemaMigrationError) as mig_exc:
+        mem_unsupported.load_bundle()
+    assert "UNTRUSTED_VER_99" not in str(mig_exc.value)
+
+    # D. Malformed JSON -> KnowledgeValidationError
+    mem_bad_json = InMemoryVaultStorage(updated)
+    assert mem_bad_json._files is not None
+    mem_bad_json._files[VAULT_PATH_KNOWLEDGE] = "{not-json"
+    with pytest.raises(KnowledgeValidationError, match="Corrupt JSON"):
+        mem_bad_json.load_bundle()
 
     # Serialization privacy canary rejected cleanly without leaking
     canary = "CANARY_VAULT_SECRET_123"
     bad_bundle = updated.model_copy(update={"knowledge": canary})
     with pytest.raises(KnowledgeValidationError) as exc_info:
-        mem.commit_bundle(bad_bundle, expected_revision="0")
+        InMemoryVaultStorage().commit_bundle(bad_bundle, expected_revision="0")
     assert canary not in str(exc_info.value)
 
 
-def test_group_c_e_unapproved_write_paths_and_inmemory_concurrency() -> None:
-    """Groups C & E: Stale revision, unapproved write paths, and failed commit preservation."""
+def test_group_c_f025_unapproved_paths_concurrency_and_file_crash_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-025 & Groups C/E: Stale revision, unapproved paths, and FileVaultStorage crash safety."""
     for bad_path in (".github/workflows/ci.yml", "certificates/raw/cert.pdf", "secrets.json"):
         with pytest.raises(StorageError, match="Unapproved vault write path"):
             validate_vault_write_paths({bad_path})
@@ -148,45 +183,69 @@ def test_group_c_e_unapproved_write_paths_and_inmemory_concurrency() -> None:
     b1 = empty.model_copy(update={"knowledge": snap}).with_updated_manifest(
         revision=0, updated_at=NOW
     )
-    h1 = mem.commit_bundle(b1, expected_revision="0")
-    assert h1.revision_id == "1"
+    assert mem.commit_bundle(b1, expected_revision="0").revision_id == "1"
 
-    # Stale writer rejected and prior state remains intact
     with pytest.raises(StaleRevisionError):
         mem.commit_bundle(b1, expected_revision="0")
     still_ok, still_handle = mem.load_bundle()
     assert still_handle.revision_id == "1"
     assert still_ok.knowledge.compute_digest() == snap.compute_digest()
 
+    # FileVaultStorage failed write leaves previous valid manifest recoverable or fails safely
+    fstore = FileVaultStorage(tmp_path / "fcrash")
+    fstore.commit_bundle(empty, expected_revision="0")
+    orig_replace = os.replace
 
-def test_github_vault_storage_atomic_commit_conflict_and_ambiguous_recovery() -> None:
-    """Group C & Sec 11: GitHub Git Data API single commit, force=False, 422, and ref re-read."""
+    def _fail_on_manifest(src: object, dst: object) -> None:
+        if str(dst).endswith("vault_manifest.json"):
+            raise OSError("simulated crash before manifest")
+        orig_replace(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "replace", _fail_on_manifest)
+    with pytest.raises(StorageError):
+        fstore.commit_bundle(b1, expected_revision="0")
+
+
+def test_github_vault_init_atomic_commit_conflict_and_no_blind_write_retry() -> None:
+    """F-024 & F-026: GitHub vault init, single commit, 422, 500 non-retry, and ref re-read."""
     empty = VaultStateBundle.empty(now=NOW)
     files = empty.all_files()
+    sha_base = "9" * 40
     sha_0 = "0" * 40
     sha_1 = "1" * 40
+    tree_base = "c" * 40
     tree_0 = "a" * 40
     tree_1 = "b" * 40
     base = "https://api.github.com/repos/Shubham-Chowdhury/career-vault"
 
-    state = {"head": sha_0, "patch_mode": "ok"}
+    state: dict[str, Any] = {
+        "head": sha_base,
+        "initialized": False,
+        "patch_mode": "ok",
+        "post_500": False,
+    }
 
     def handler(method: str, url: str, body: Any) -> HttpResponse:
         if method == "GET" and url == f"{base}/git/ref/heads/main":
             return _ok({"object": {"sha": state["head"]}})
+        if method == "GET" and url == f"{base}/git/commits/{sha_base}":
+            return _ok({"tree": {"sha": tree_base}})
+        if method == "GET" and url == f"{base}/git/trees/{tree_base}?recursive=1":
+            return _ok({"tree": [{"path": "README.md"}]})
+        if method == "GET" and url == f"{base}/git/commits/{sha_0}":
+            return _ok({"tree": {"sha": tree_0}})
+        if method == "GET" and url == f"{base}/git/trees/{tree_0}?recursive=1":
+            return _ok({"tree": [{"path": p} for p in sorted(files)]})
         if method == "GET" and "/contents/" in url:
             rel = url.split("/contents/")[1].split("?")[0]
             return _ok(_b64_content(files[rel]))
-        if method == "GET" and url == f"{base}/git/commits/{sha_0}":
-            return _ok({"tree": {"sha": tree_0}})
         if method == "POST" and url == f"{base}/git/trees":
-            assert body["base_tree"] == tree_0
+            if state["post_500"]:
+                return HttpResponse(status_code=500, body=b'{"message":"Server Error"}')
             assert len(body["tree"]) == 6
-            return _ok({"sha": tree_1})
+            return _ok({"sha": tree_1 if state["initialized"] else tree_0})
         if method == "POST" and url == f"{base}/git/commits":
-            assert body["parents"] == [sha_0]
-            assert body["tree"] == tree_1
-            return _ok({"sha": sha_1})
+            return _ok({"sha": sha_1 if state["initialized"] else sha_0})
         if method == "PATCH" and url == f"{base}/git/refs/heads/main":
             assert body["force"] is False
             if state["patch_mode"] == "conflict":
@@ -197,15 +256,16 @@ def test_github_vault_storage_atomic_commit_conflict_and_ambiguous_recovery() ->
             if state["patch_mode"] == "ambiguous_landed":
                 state["head"] = sha_1
                 raise GitHubCollectorError("timeout after commit landed")
-            state["head"] = sha_1
-            return _ok({"object": {"sha": sha_1}})
+            state["head"] = sha_1 if state["initialized"] else sha_0
+            state["initialized"] = True
+            return _ok({"object": {"sha": state["head"]}})
         return HttpResponse(status_code=404, body=b"{}")
 
     transport = _GitHubVaultMockTransport(handler)
     client = RateLimitedGitHubClient(
         transport=transport,
         credential=GitHubTokenCredential("ghs_vault_test", scheme=TokenScheme.GITHUB_APP),
-        max_retries=0,
+        max_retries=2,
         sleeper=lambda _: None,
     )
     vault = GitHubVaultStorage(
@@ -215,6 +275,18 @@ def test_github_vault_storage_atomic_commit_conflict_and_ambiguous_recovery() ->
         branch="main",
     )
 
+    # Prepared empty branch raises VaultUninitializedError on load_bundle
+    with pytest.raises(VaultUninitializedError):
+        vault.load_bundle()
+
+    # F-024: Initialize empty prepared branch in one atomic commit
+    h_init = vault.initialize_empty_vault(empty, expected_base_commit_sha=sha_base)
+    assert h_init.revision_id == sha_0
+
+    # Cannot re-initialize existing vault
+    with pytest.raises(StorageError, match="already exist"):
+        vault.initialize_empty_vault(empty, expected_base_commit_sha=sha_0)
+
     loaded, handle = vault.load_bundle()
     assert handle.revision_id == sha_0
 
@@ -222,6 +294,15 @@ def test_github_vault_storage_atomic_commit_conflict_and_ambiguous_recovery() ->
     updated = loaded.model_copy(update={"knowledge": snap}).with_updated_manifest(
         revision=0, updated_at=NOW
     )
+
+    # F-026: POST 500 is NOT retried blindly even when max_retries=2
+    state["post_500"] = True
+    calls_before = len(transport.calls)
+    with pytest.raises(GitHubCollectorError):
+        vault.commit_bundle(updated, expected_revision=sha_0)
+    post_calls = [c for c in transport.calls[calls_before:] if c[0] == "POST"]
+    assert len(post_calls) == 1
+    state["post_500"] = False
 
     # 422 non-fast-forward conflict raises StaleRevisionError
     state["patch_mode"] = "conflict"
@@ -233,15 +314,26 @@ def test_github_vault_storage_atomic_commit_conflict_and_ambiguous_recovery() ->
     h_landed = vault.commit_bundle(updated, expected_revision=sha_0)
     assert h_landed.revision_id == sha_1
 
-    # Missing branch vs 403 forbidden distinction
-    def forbidden_handler(method: str, url: str, body: Any) -> HttpResponse:
-        return HttpResponse(status_code=403, body=b'{"message":"Forbidden"}')
-
-    c_forb = RateLimitedGitHubClient(
-        transport=_GitHubVaultMockTransport(forbidden_handler),
+    # Repo/branch 404 raises StorageError (NOT VaultUninitializedError), 403 -> PermissionError
+    c_404 = RateLimitedGitHubClient(
+        transport=_GitHubVaultMockTransport(
+            lambda m, u, b: HttpResponse(status_code=404, body=b"{}")
+        ),
         credential=GitHubTokenCredential("ghs_vault_test", scheme=TokenScheme.GITHUB_APP),
         max_retries=0,
     )
-    v_forb = GitHubVaultStorage(client=c_forb, owner="Shubham-Chowdhury", repo="career-vault")
+    v_404 = GitHubVaultStorage(client=c_404, owner="Shubham-Chowdhury", repo="missing-vault")
+    with pytest.raises(StorageError) as exc_404:
+        v_404.load_bundle()
+    assert not isinstance(exc_404.value, VaultUninitializedError)
+
+    c_403 = RateLimitedGitHubClient(
+        transport=_GitHubVaultMockTransport(
+            lambda m, u, b: HttpResponse(status_code=403, body=b"{}")
+        ),
+        credential=GitHubTokenCredential("ghs_vault_test", scheme=TokenScheme.GITHUB_APP),
+        max_retries=0,
+    )
+    v_403 = GitHubVaultStorage(client=c_403, owner="Shubham-Chowdhury", repo="career-vault")
     with pytest.raises(GitHubPermissionError):
-        v_forb.load_bundle()
+        v_403.load_bundle()

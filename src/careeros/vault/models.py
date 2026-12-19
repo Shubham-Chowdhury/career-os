@@ -5,11 +5,20 @@ import json
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
+from pydantic import (
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import PydanticSerializationError
 
 from careeros.change_detection import NonEmpty, SyncState
 from careeros.collectors.models import CollectionContinuationState
-from careeros.errors import SchemaMigrationError
+from careeros.errors import KnowledgeValidationError, SchemaMigrationError
 from careeros.knowledge.entities import Sha256Digest
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.models.checkpoint import SynchronisationCheckpoint
@@ -34,9 +43,7 @@ VAULT_DATA_PATHS: tuple[str, ...] = (
     VAULT_PATH_EXECUTION_STATE,
 )
 
-ALLOWED_VAULT_WRITE_PATHS: frozenset[str] = frozenset(
-    (*VAULT_DATA_PATHS, VAULT_PATH_MANIFEST)
-)
+ALLOWED_VAULT_WRITE_PATHS: frozenset[str] = frozenset((*VAULT_DATA_PATHS, VAULT_PATH_MANIFEST))
 
 
 def _sha256_text(text: str) -> str:
@@ -53,9 +60,7 @@ def migrate_vault_payload(path: str, payload: Any) -> dict[str, Any]:
         raise SchemaMigrationError(f"Vault file '{path}' must decode to a JSON object.")
     version = payload.get("schema_version")
     if version != VAULT_SCHEMA_VERSION:
-        raise SchemaMigrationError(
-            f"Unsupported vault schema_version '{version}' in '{path}'."
-        )
+        raise SchemaMigrationError(f"Unsupported vault schema_version in '{path}'.")
     return payload
 
 
@@ -156,37 +161,102 @@ class VaultStateBundle(StrictBaseModel):
             raise ValueError("Vault manifest file_digests do not match canonical state payloads.")
         return self
 
+    @classmethod
+    def build_validated(
+        cls,
+        *,
+        knowledge: KnowledgeSnapshot,
+        sync_state: SyncState,
+        continuation: CollectionContinuationState | None,
+        checkpoint: SynchronisationCheckpoint,
+        execution_state: ExecutionStateRecord,
+        revision: int,
+        updated_at: datetime,
+    ) -> "VaultStateBundle":
+        """Validate all components, compute manifest digests, and return a validated bundle."""
+        try:
+            k_val = KnowledgeSnapshot.model_validate(
+                knowledge.model_dump(mode="python", warnings="error")
+            )
+            s_val = SyncState.model_validate(
+                sync_state.model_dump(mode="python", warnings="error")
+            )
+            c_val = (
+                CollectionContinuationState.model_validate(
+                    continuation.model_dump(mode="python", warnings="error")
+                )
+                if continuation is not None
+                else None
+            )
+            cp_val = SynchronisationCheckpoint.model_validate(
+                checkpoint.model_dump(mode="python", warnings="error")
+            )
+            ex_val = ExecutionStateRecord.model_validate(
+                execution_state.model_dump(mode="python", warnings="error")
+            )
+            cont_payload: dict[str, Any] = {
+                "schema_version": VAULT_SCHEMA_VERSION,
+                "continuation": (
+                    c_val.model_dump(mode="json", warnings="error") if c_val is not None else None
+                ),
+            }
+            digests = {
+                VAULT_PATH_KNOWLEDGE: _sha256_text(k_val.canonical_json()),
+                VAULT_PATH_SYNC_STATE: _sha256_text(
+                    _canonical_json(s_val.model_dump(mode="json", warnings="error"))
+                ),
+                VAULT_PATH_CONTINUATION: _sha256_text(_canonical_json(cont_payload)),
+                VAULT_PATH_CHECKPOINT: _sha256_text(
+                    _canonical_json(cp_val.model_dump(mode="json", warnings="error"))
+                ),
+                VAULT_PATH_EXECUTION_STATE: _sha256_text(
+                    _canonical_json(ex_val.model_dump(mode="json", warnings="error"))
+                ),
+            }
+            manifest = VaultStateManifest(
+                schema_version=VAULT_SCHEMA_VERSION,
+                revision=revision,
+                file_digests=digests,
+                updated_at=updated_at,
+            )
+            return cls.model_validate(
+                {
+                    "knowledge": k_val,
+                    "sync_state": s_val,
+                    "continuation": c_val,
+                    "checkpoint": cp_val,
+                    "execution_state": ex_val,
+                    "manifest": manifest,
+                }
+            )
+        except (ValidationError, PydanticSerializationError) as exc:
+            raise KnowledgeValidationError("Vault state bundle failed validation.") from exc
+
     def with_updated_manifest(self, *, revision: int, updated_at: datetime) -> "VaultStateBundle":
-        """Return a new validated VaultStateBundle with recomputed manifest digests."""
-        manifest = VaultStateManifest(
-            schema_version=VAULT_SCHEMA_VERSION,
+        """Return a new fully validated VaultStateBundle with recomputed manifest digests."""
+        return self.build_validated(
+            knowledge=self.knowledge,
+            sync_state=self.sync_state,
+            continuation=self.continuation,
+            checkpoint=self.checkpoint,
+            execution_state=self.execution_state,
             revision=revision,
-            file_digests=self.compute_file_digests(),
             updated_at=updated_at,
         )
-        return self.model_copy(update={"manifest": manifest})
 
     @classmethod
     def empty(cls, *, now: datetime, run_id: str = "run_init_000") -> "VaultStateBundle":
-        """Construct a valid initial empty vault state bundle."""
-        knowledge = KnowledgeSnapshot()
-        sync_state = SyncState()
-        checkpoint = SynchronisationCheckpoint()
-        exec_state = ExecutionStateRecord(
-            run_id=run_id,
-            status="initialized",
-            updated_at=now,
-        )
-        draft = cls.model_construct(
-            knowledge=knowledge,
-            sync_state=sync_state,
+        """Construct a fully validated initial empty vault state bundle."""
+        return cls.build_validated(
+            knowledge=KnowledgeSnapshot(),
+            sync_state=SyncState(),
             continuation=None,
-            checkpoint=checkpoint,
-            execution_state=exec_state,
-            manifest=VaultStateManifest(
-                revision=0,
-                file_digests={p: f"sha256:{'0' * 64}" for p in VAULT_DATA_PATHS},
+            checkpoint=SynchronisationCheckpoint(),
+            execution_state=ExecutionStateRecord(
+                run_id=run_id,
+                status="initialized",
                 updated_at=now,
             ),
+            revision=0,
+            updated_at=now,
         )
-        return draft.with_updated_manifest(revision=0, updated_at=now)

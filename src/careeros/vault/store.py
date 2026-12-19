@@ -12,7 +12,12 @@ from pydantic_core import PydanticSerializationError
 
 from careeros.change_detection import SyncState
 from careeros.collectors.models import CollectionContinuationState
-from careeros.errors import KnowledgeValidationError, StaleRevisionError, StorageError
+from careeros.errors import (
+    KnowledgeValidationError,
+    StaleRevisionError,
+    StorageError,
+    VaultUninitializedError,
+)
 from careeros.knowledge.snapshot import KnowledgeSnapshot, migrate_snapshot_payload
 from careeros.models.checkpoint import SynchronisationCheckpoint
 from careeros.vault.models import (
@@ -73,9 +78,7 @@ def decode_bundle_from_files(raw_files: dict[str, str]) -> VaultStateBundle:
     cont_raw = parsed[VAULT_PATH_CONTINUATION].get("continuation")
     try:
         continuation = (
-            CollectionContinuationState.model_validate(cont_raw)
-            if cont_raw is not None
-            else None
+            CollectionContinuationState.model_validate(cont_raw) if cont_raw is not None else None
         )
         return VaultStateBundle(
             knowledge=KnowledgeSnapshot.model_validate(parsed[VAULT_PATH_KNOWLEDGE]),
@@ -121,7 +124,7 @@ class InMemoryVaultStorage:
 
     def load_bundle(self) -> tuple[VaultStateBundle, VaultRevisionHandle]:
         if self._files is None:
-            raise StorageError("Vault state is not initialized.")
+            raise VaultUninitializedError("Vault state is not initialized.")
         bundle = decode_bundle_from_files(self._files)
         return bundle, VaultRevisionHandle(
             revision_id=str(self._revision_counter),
@@ -181,14 +184,14 @@ class InMemoryVaultStorage:
 
 
 class FileVaultStorage:
-    """Atomic directory-backed VaultStorage adapter for isolated Linux CI tests."""
+    """Non-concurrent directory-backed VaultStorage fixture for isolated Linux CI tests."""
 
     def __init__(self, root_dir: Path) -> None:
         self._root = root_dir
 
     def _read_files(self) -> dict[str, str] | None:
-        manifest_path = self._root / VAULT_PATH_MANIFEST
-        if not manifest_path.exists():
+        state_dir = self._root / "state"
+        if not state_dir.exists() or not any(state_dir.iterdir()):
             return None
         raw_files: dict[str, str] = {}
         for rel_path in ALLOWED_VAULT_WRITE_PATHS:
@@ -204,7 +207,7 @@ class FileVaultStorage:
     def load_bundle(self) -> tuple[VaultStateBundle, VaultRevisionHandle]:
         raw_files = self._read_files()
         if raw_files is None:
-            raise StorageError("Vault state is not initialized.")
+            raise VaultUninitializedError("Vault state is not initialized.")
         bundle = decode_bundle_from_files(raw_files)
         return bundle, VaultRevisionHandle(
             revision_id=str(bundle.manifest.revision),
@@ -252,7 +255,10 @@ class FileVaultStorage:
 
         files_to_write = committed.all_files()
         validate_vault_write_paths(set(files_to_write))
-        for rel_path, content in files_to_write.items():
+        ordered_paths = [p for p in sorted(files_to_write) if p != VAULT_PATH_MANIFEST]
+        ordered_paths.append(VAULT_PATH_MANIFEST)
+        for rel_path in ordered_paths:
+            content = files_to_write[rel_path]
             dest = self._root / rel_path
             dest.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(

@@ -219,7 +219,7 @@ class EphemeralSQLiteIndex:
                         ev.contribution_scope.value,
                         ev.privacy_tier.value,
                     )
-                    for ev in sorted(validated.evidence_records, key=lambda x: x.id)
+                    for ev in sorted(validated.evidence, key=lambda x: x.id)
                 ],
             )
             self._conn.executemany(
@@ -327,13 +327,17 @@ class EphemeralSQLiteIndex:
         return [dict(row) for row in rows]
 
     def list_verified_skills(self) -> list[dict[str, Any]]:
-        """Return skills backed by at least one evidence record."""
+        """Return skills backed by at least one verified/confirmed/supported evidence record."""
         rows = self._conn.execute(
             """
             SELECT s.id, s.name, s.category, s.proficiency, s.privacy_tier,
                    COUNT(se.evidence_id) AS evidence_count
             FROM skills s
             INNER JOIN skill_evidence se ON se.skill_id = s.id
+            INNER JOIN evidence_records er ON er.id = se.evidence_id
+            WHERE er.verification_state IN (
+                'owner_confirmed', 'source_supported', 'issuer_verified'
+            )
             GROUP BY s.id
             ORDER BY s.id;
             """
@@ -371,15 +375,20 @@ class EphemeralSQLiteIndex:
         return [dict(row) for row in rows]
 
     def list_evidence_backed_claims(self) -> list[dict[str, Any]]:
-        """Return claims joined with evidence count."""
+        """Return claims backed by verified/supported evidence or explicit owner confirmation."""
         rows = self._conn.execute(
             """
             SELECT c.id, c.entity_id, c.text, c.verification_state, c.owner_confirmed,
-                   c.privacy_tier, COUNT(ce.evidence_id) AS evidence_count
+                   c.privacy_tier, COUNT(er.id) AS evidence_count
             FROM claims c
             LEFT JOIN claim_evidence ce ON ce.claim_id = c.id
+            LEFT JOIN evidence_records er
+                ON er.id = ce.evidence_id
+                AND er.verification_state IN (
+                    'owner_confirmed', 'source_supported', 'issuer_verified'
+                )
             GROUP BY c.id
-            HAVING COUNT(ce.evidence_id) > 0 OR c.owner_confirmed = 1
+            HAVING COUNT(er.id) > 0 OR c.owner_confirmed = 1
             ORDER BY c.id;
             """
         ).fetchall()

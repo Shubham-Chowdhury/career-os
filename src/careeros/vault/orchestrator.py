@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from careeros.collectors.github import GitHubCollector
-from careeros.errors import StorageError
+from careeros.errors import VaultUninitializedError
 from careeros.models.common import (
     DEFAULT_RECONCILIATION_INTERVAL_HOURS,
     StrictBaseModel,
@@ -14,6 +14,8 @@ from careeros.models.common import (
 )
 from careeros.models.run import ReasonCode, TriggerType
 from careeros.scheduling import evaluate_reconciliation_due
+from careeros.vault.github_store import GitHubVaultStorage
+from careeros.vault.materializer import materialize_collection_into_knowledge
 from careeros.vault.models import ExecutionStateRecord, VaultStateBundle
 from careeros.vault.store import VaultStorage
 
@@ -44,17 +46,26 @@ def run_vault_collection_cycle(
     run_id: str,
     trigger: TriggerType = TriggerType.SCHEDULE,
     interval_hours: int = DEFAULT_RECONCILIATION_INTERVAL_HOURS,
-    initialize_if_missing: bool = True,
+    allow_initialize: bool = False,
+    expected_base_commit_sha: str | None = None,
 ) -> CollectionCycleSummary:
     """Execute one bounded collection cycle against durable VaultStorage."""
     now_utc = now.astimezone(UTC) if now.tzinfo is not None else now
     try:
         bundle, rev_handle = storage.load_bundle()
-    except StorageError:
-        if not initialize_if_missing:
+    except VaultUninitializedError:
+        if not allow_initialize:
             raise
         empty_bundle = VaultStateBundle.empty(now=now_utc, run_id=run_id)
-        rev_handle = storage.commit_bundle(empty_bundle, expected_revision="0")
+        if isinstance(storage, GitHubVaultStorage):
+            if not expected_base_commit_sha:
+                raise
+            storage.initialize_empty_vault(
+                empty_bundle,
+                expected_base_commit_sha=expected_base_commit_sha,
+            )
+        else:
+            storage.commit_bundle(empty_bundle, expected_revision="0")
         bundle, rev_handle = storage.load_bundle()
 
     eval_result = evaluate_reconciliation_due(
@@ -88,14 +99,17 @@ def run_vault_collection_cycle(
         continuation=bundle.continuation,
     )
 
+    next_knowledge = materialize_collection_into_knowledge(
+        bundle.knowledge,
+        result,
+        now=now_utc,
+    )
     next_sync_state = (
         result.reconciliation.state if result.reconciliation is not None else bundle.sync_state
     )
     is_full_authoritative = result.complete_inventory and result.reconciliation is not None
     next_last_full = (
-        now_utc
-        if is_full_authoritative
-        else bundle.checkpoint.last_successful_full_reconciliation
+        now_utc if is_full_authoritative else bundle.checkpoint.last_successful_full_reconciliation
     )
     next_checkpoint = bundle.checkpoint.model_copy(
         update={
@@ -116,14 +130,12 @@ def run_vault_collection_cycle(
         last_error_code=result.partial_failures[0] if result.partial_failures else None,
         updated_at=now_utc,
     )
-    next_bundle = VaultStateBundle(
-        knowledge=bundle.knowledge,
+    next_bundle = VaultStateBundle.build_validated(
+        knowledge=next_knowledge,
         sync_state=next_sync_state,
         continuation=result.continuation,
         checkpoint=next_checkpoint,
         execution_state=next_exec,
-        manifest=bundle.manifest,
-    ).with_updated_manifest(
         revision=bundle.manifest.revision + 1,
         updated_at=now_utc,
     )
