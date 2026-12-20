@@ -38,9 +38,9 @@
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*
 - [x] `T-501`: Implement provider-independent inference interface + Gemini free-tier adapter + PII redaction *(CLOUD VERIFIED — `CI #39`, `runs/50600077287`; live Gemini integration unverified)*.
 - [x] `T-502`: Implement deterministic fallback analyser and template-based bullet generator *(CLOUD VERIFIED — `CI #39`, `runs/50600077287`)*.
-- [x] `T-503`: Implement `MOD-05` configurable weighted scorer (100% total), 5-pp replacement threshold, diversity, and explainability *(IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION after `009-C` `FIX-001`–`FIX-003`)*.
-- [ ] `T-504`: Implement preference learning & evaluation harness (`scikit-learn` CPU baseline) *(PENDING)*.
-- **Checkpoint `CP-5`:** AI eval suite verifies zero hallucinated claims and deterministic fallback parity.
+- [x] `T-503`: Implement `MOD-05` configurable weighted scorer (100% total), 5-pp replacement threshold, diversity, and explainability *(CLOUD VERIFIED — `CI #43`, `runs/50611638231`, `249 passed`, `94.89%` protected coverage)*.
+- [x] `T-504`: Implement preference learning & evaluation harness (`scikit-learn` CPU baseline) *(IMPLEMENTED — AWAITING HOSTED LOCK BOOTSTRAP & CI VERIFICATION)*.
+- **Checkpoint `CP-5`:** **PENDING** — Implemented in `src/careeros/intelligence/evaluation.py`; awaiting hosted lock bootstrap and CI verification.
 
 ## Phase 6 — Content Generation (`MOD-06`: CV & Portfolio)
 *Dependencies: `CP-5`, owner portfolio & CV inputs (`OPEN_QUESTIONS.md` `OQ-03`, `OQ-04`, `OQ-05`).*

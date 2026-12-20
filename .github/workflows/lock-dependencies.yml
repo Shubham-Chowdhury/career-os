@@ -33,7 +33,7 @@ jobs:
           pip-compile --generate-hashes --strip-extras --no-emit-index-url \
             --output-file=requirements-build.lock requirements-build.in
           pip-compile --generate-hashes --strip-extras --no-emit-index-url \
-            --extra=dev --output-file=requirements-ci.lock pyproject.toml
+            --extra=dev --extra=ml --output-file=requirements-ci.lock pyproject.toml
 
       - name: Print generated locks to workflow log and summary
         run: |

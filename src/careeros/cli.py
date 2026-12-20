@@ -32,6 +32,7 @@ from careeros.certificates.sandbox import SandboxExtractionResult
 from careeros.config import ExecutionMode, load_runtime_config
 from careeros.errors import CareerOSError, InputValidationError
 from careeros.intelligence.disclosure import build_disclosable_inference_request
+from careeros.intelligence.evaluation import run_cp5_ai_evaluation_harness
 from careeros.intelligence.grounding import validate_grounded_response
 from careeros.intelligence.models import (
     CandidateAssertion,
@@ -48,6 +49,7 @@ from careeros.knowledge.enums import PrivacyClassification, PublicationDestinati
 from careeros.knowledge.privacy import project_public_knowledge
 from careeros.knowledge.snapshot import KnowledgeSnapshot, export_json_schemas
 from careeros.knowledge.storage import JsonFileKnowledgeStorage
+from careeros.learning.service import run_synthetic_learning_demo
 from careeros.models.checkpoint import SynchronisationCheckpoint
 from careeros.models.common import DEFAULT_RECONCILIATION_INTERVAL_HOURS
 from careeros.models.run import TriggerType
@@ -165,6 +167,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     intel_sub = intel.add_subparsers(dest="intelligence_command")
     intel_sub.add_parser("demo", help="Run a synthetic zero-network intelligence demo.")
+    intel_sub.add_parser(
+        "evaluate-demo",
+        help="Run the CP-5 synthetic AI, grounding, privacy, ranking & ML evaluation harness.",
+    )
 
     ranking = subparsers.add_parser(
         "ranking",
@@ -172,6 +178,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ranking_sub = ranking.add_subparsers(dest="ranking_command")
     ranking_sub.add_parser("demo", help="Run a synthetic deterministic project ranking demo.")
+
+    learning = subparsers.add_parser(
+        "learning",
+        help="Personalized preference learning and model evaluation demo.",
+    )
+    learning_sub = learning.add_subparsers(dest="learning_command")
+    learning_sub.add_parser("demo", help="Run a synthetic zero-network preference learning demo.")
 
     return parser
 
@@ -386,8 +399,16 @@ def _handle_certificates(args: argparse.Namespace) -> str:
 
 def _handle_intelligence(args: argparse.Namespace) -> str:
     sub = getattr(args, "intelligence_command", None)
+    if sub == "evaluate-demo":
+        eval_res = run_cp5_ai_evaluation_harness()
+        return json.dumps(
+            {"status": "ok", "synthetic_demo": True, **eval_res.model_dump(mode="json")},
+            indent=2,
+        )
     if sub != "demo":
-        raise InputValidationError("Specify an intelligence subcommand (e.g. 'demo').")
+        raise InputValidationError(
+            "Specify an intelligence subcommand (e.g. 'demo' or 'evaluate-demo')."
+        )
 
     demo_snap = build_synthetic_disclosable_snapshot()
 
@@ -441,6 +462,12 @@ def _handle_ranking(args: argparse.Namespace) -> str:
     return json.dumps(run_synthetic_ranking_demo(), indent=2)
 
 
+def _handle_learning(args: argparse.Namespace) -> str:
+    if args.learning_command != "demo":
+        raise InputValidationError("Provide a valid learning subcommand (demo).")
+    return json.dumps(run_synthetic_learning_demo(), indent=2)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -482,6 +509,10 @@ def main(
             return 0
         if args.command == "ranking":
             payload = _handle_ranking(args)
+            out.write(f"{payload}\n")
+            return 0
+        if args.command == "learning":
+            payload = _handle_learning(args)
             out.write(f"{payload}\n")
             return 0
     except CareerOSError as exc:

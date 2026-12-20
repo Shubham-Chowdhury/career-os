@@ -21,6 +21,9 @@ dev = [
     "pytest-cov>=7.0,<8.0",
     "ruff>=0.8.0",
 ]
+ml = [
+    "scikit-learn>=1.5,<1.8",
+]
 
 [project.scripts]
 careeros = "careeros.cli:main"
@@ -55,6 +58,10 @@ mypy_path = "src"
 plugins = ["pydantic.mypy"]
 warn_unused_configs = true
 disallow_any_generics = true
+
+[[tool.mypy.overrides]]
+module = ["sklearn.*"]
+ignore_missing_imports = true
 
 # Dependency locking & update process:
 # 1. pyproject.toml and requirements-build.in are the authoritative declarations.

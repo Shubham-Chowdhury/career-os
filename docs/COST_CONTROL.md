@@ -47,3 +47,4 @@
 2. **If Free Tiers Change or Shrink:**
    - If GitHub Actions free private minutes drop: reduce Playwright runs to portfolio-change PRs only.
    - If Gemini free tier is discontinued or tightened: disable `GeminiFreeTierProvider` via config flag; CareerOS continues operating 100% deterministically at `$0`.
+- **ML Training Resource Limits (`T-504`):** `scikit-learn` CPU-only `LogisticRegression` (`ml` optional extra) is imported lazily only when `>= 20` adequate observations exist, targeting `< 10s` runtime and `< 100 MB` peak traced memory on GitHub-hosted `ubuntu-latest` runners (`$0`, zero GPU).

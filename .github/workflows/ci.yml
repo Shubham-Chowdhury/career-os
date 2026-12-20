@@ -128,6 +128,7 @@ jobs:
               "src/careeros/vault/",
               "src/careeros/certificates/",
               "src/careeros/intelligence/",
+              "src/careeros/learning/",
               "src/careeros/ranking/",
           )
           exempt = {
@@ -135,6 +136,7 @@ jobs:
               "src/careeros/collectors/__init__.py",
               "src/careeros/intelligence/__init__.py",
               "src/careeros/knowledge/__init__.py",
+              "src/careeros/learning/__init__.py",
               "src/careeros/ranking/__init__.py",
               "src/careeros/vault/__init__.py",
           }
@@ -156,6 +158,14 @@ jobs:
               "src/careeros/ranking/selection.py",
               "src/careeros/ranking/service.py",
               "src/careeros/ranking/similarity.py",
+              "src/careeros/learning/dataset.py",
+              "src/careeros/learning/evaluation.py",
+              "src/careeros/learning/models.py",
+              "src/careeros/learning/registry.py",
+              "src/careeros/learning/service.py",
+              "src/careeros/learning/splitting.py",
+              "src/careeros/learning/trainer.py",
+              "src/careeros/intelligence/evaluation.py",
           }
           norm_files = {k.replace("\\", "/"): v for k, v in files.items()}
           missing = sorted(m for m in required_cert_modules if m not in norm_files)
@@ -177,7 +187,7 @@ jobs:
         id: aggregate_coverage
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' && (steps.pytest_suite.outcome == 'success' || steps.pytest_suite.outcome == 'failure') }}
         run: |
-          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*,src/careeros/ranking/*" --precision=2 --fail-under=90
+          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*,src/careeros/ranking/*,src/careeros/learning/*" --precision=2 --fail-under=90
 
       - name: Run installed package & CLI smoke tests outside src/
         id: cli_smoke
@@ -214,6 +224,23 @@ jobs:
           assert "proj_dup_b" in rank_data["duplicate_suppressed_ids"], rank_data
           assert "proj_priv_nopin" in rank_data["privacy_blocked_ids"], rank_data
           assert rank_data["conflict_scenario"]["conflict_blocked"] is True, rank_data
+          '
+          careeros learning demo > /tmp/learn_demo.json
+          python -c '
+          import json
+          learn_data = json.load(open("/tmp/learn_demo.json", encoding="utf-8"))
+          assert learn_data["status"] == "ok", learn_data
+          assert learn_data["cold_start_status"] == "insufficient_data", learn_data
+          assert learn_data["trained_status"] == "candidate_trained", learn_data
+          assert learn_data["auto_promoted"] is False, learn_data
+          '
+          careeros intelligence evaluate-demo > /tmp/eval_demo.json
+          python -c '
+          import json
+          eval_data = json.load(open("/tmp/eval_demo.json", encoding="utf-8"))
+          assert eval_data["status"] == "ok", eval_data
+          assert eval_data["all_pillars_passed"] is True, eval_data
+          assert eval_data["unsupported_claim_acceptance_rate"] == 0.0, eval_data
           '
           careeros check-due \
             --now "2026-12-17T02:00:00Z" \

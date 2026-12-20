@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 009-C — FINAL RANKING ENGINE REGRESSION REPAIR`
-**Current Phase:** `Phase 5 — MOD-05 Project Ranking & Decision Engine (T-503)` (**`CI #42` Passed All Quality Gates Except 3 Pytest Regressions; `009-C` `FIX-001`–`FIX-003` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `T-504` & `CP-5` PENDING**)
+**Last Reviewed Prompt:** `PROMPT 010 — PERSONALIZED PREFERENCE LEARNING AND AI EVALUATION ENGINE (T-504 / CP-5)`
+**Current Phase:** `Phase 5 — T-504 Preference Learning & CP-5 AI Evaluation` (**`T-503` CLOUD VERIFIED (`CI #43`); `T-504` & `CP-5` IMPLEMENTED — AWAITING HOSTED LOCK BOOTSTRAP & CI VERIFICATION; `CP-5` PENDING**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -84,11 +84,15 @@
 
 ## 2E. Project Ranking & Decision Engine (`T-503`, `MOD-05`)
 
-- **Hosted CI #42 (`7823b1f7372695577a942036804baf044082729e`, FAILED solely on 3 pytest regressions):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50610684789 (Job `156166138248`) — Docker worker build, hash-verified install, parity (`23` packages), Ruff lint, Ruff format (`87` files), strict mypy (`87` source files), `95%` overall coverage, `94.79%` aggregate protected coverage, all per-module protected coverages (`eligibility.py` `91.76%`, `features.py` `93.14%`, `metrics.py` `100.00%`, `models.py` `95.47%`, `scoring.py` `92.16%`, `selection.py` `94.44%`, `service.py` `96.61%`, `similarity.py` `100.00%`), and installed CLI smoke tests passed; failed on `3` pytest regressions (`246 passed, 3 failed` in `25.94s`).
-- **Prompt 009-C (`FIX-001`–`FIX-003`, IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION):**
-  - `FIX-001` (`tests/test_ranking_features.py`): Replaced `proj` with `proj_noskill = proj.model_copy(update={"skill_ids": []})` in `snap_ok`, `snap_conf_c`, and `snap_proj_only` to eliminate dangling `skill_cov01` / `ev_cov02` references.
-  - `FIX-002` (`models.py`, `selection.py`, `tests/test_ranking_selection.py`): Reconciled incumbent stack diversity BEFORE capacity (`DIVERSITY_LIMIT` takes precedence for dual-violating incumbents), added `RankingReasonCode.CAPACITY_LIMIT`, and emitted `PINNED_BY_OWNER` on capacity drops ONLY when `added_pins` is non-empty (otherwise `CAPACITY_LIMIT`, `archived_non_featured`). Added over-capacity, distinct-stack, and owner-pin displacement regression tests.
-  - `FIX-003` (`tests/test_ranking_selection.py`): Aligned blocked-repository post-ranking projection expectation to `status="blocked_incomplete"` and added revoked-approval test. `T-504` and `CP-5` remain pending.
+- **Hosted CI #43 (`213fcd553c15849f0144fa810f4a771e4650788d`, PASSED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50611638231 (Job `156169110291`) — **All hosted quality gates passed.** `249` pytest tests passed in `25.96s` (`0` failed, `0` skipped), `23` hash-locked packages verified, Ruff lint/format passed, strict mypy passed (`87` source files), `95%` overall coverage, `94.89%` aggregate protected coverage, all protected modules `>= 90%`, and installed CLI smoke passed. **`T-503` is CLOUD VERIFIED.** Live Gemini integration remains unverified.
+
+---
+
+## 2F. Personalized Preference Learning & AI Evaluation (`T-504`, `CP-5`)
+
+- **Prompt 010 (`T-504` & `CP-5`, IMPLEMENTED — AWAITING HOSTED LOCK BOOTSTRAP & CI VERIFICATION):**
+  - Implemented `src/careeros/learning/` (`models.py`, `dataset.py`, `splitting.py`, `trainer.py`, `evaluation.py`, `registry.py`, `service.py`) with `LearningError` in `src/careeros/errors.py`, CP-5 evaluation harness in `src/careeros/intelligence/evaluation.py`, and CLI commands `careeros learning demo` + `careeros intelligence evaluate-demo` in `src/careeros/cli.py`.
+  - Declared optional `[project.optional-dependencies] ml = ["scikit-learn>=1.5,<1.8"]` in `pyproject.toml` and updated `.github/workflows/lock-dependencies.yml` (`--extra=dev --extra=ml`). **Hosted lock bootstrap is required** to regenerate `requirements-ci.lock` before Foundation CI verification. `CP-5` remains pending until hosted CI passes.
 
 ---
 

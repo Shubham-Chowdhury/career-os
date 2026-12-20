@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), and Phase 5 `MOD-04` `T-501`/`T-502` (`CI #39` at `8afd4f4`: `234 passed`, `94.74%` protected coverage) are **Cloud Verified**. `Prompt 009-C` (`T-503` `src/careeros/ranking/` + `careeros ranking demo`) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION**. Live `career-vault`, real GitHub/Gemini credentials, `T-504`, CV/Portfolio generation, and production scheduling are **not** connected yet.
+> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), `MOD-04` `T-501`/`T-502` (`CI #39`), and `MOD-05` `T-503` (`CI #43` at `213fcd5`: `249 passed`, `94.89%` protected coverage) are **Cloud Verified**. `Prompt 010` (`T-504` `src/careeros/learning/` + `CP-5` `evaluation.py` + `careeros learning demo` + `careeros intelligence evaluate-demo`) is **IMPLEMENTED — AWAITING HOSTED LOCK BOOTSTRAP & CI VERIFICATION**. Live `career-vault`, real GitHub/Gemini credentials, CV/Portfolio generation, and production scheduling are **not** connected yet.
 
 ---
 
@@ -42,6 +42,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system topology an
 | [docs/DATA_MODEL.md](docs/DATA_MODEL.md) | Canonical JSON schemas, privacy tiers, evidence tracking, and ephemeral SQLite |
 | [docs/AI_ML_STRATEGY.md](docs/AI_ML_STRATEGY.md) | Gemini free-tier contracts, deterministic fallbacks, scoring, and CPU ML |
 | [docs/RANKING_ENGINE.md](docs/RANKING_ENGINE.md) | Nine-dimensional scoring, eligibility, duplicate suppression, diversity, and 5-pp replacement |
+| [docs/PREFERENCE_LEARNING.md](docs/PREFERENCE_LEARNING.md) | Historical feedback dataset, leakage-safe splitting, CPU `LogisticRegression`, JSON artifacts, and lifecycle |
+| [docs/AI_EVALUATION.md](docs/AI_EVALUATION.md) | CP-5 five-pillar synthetic evaluation harness for grounding, privacy, fallback, ranking, and ML |
 | [docs/GITHUB_INTEGRATION.md](docs/GITHUB_INTEGRATION.md) | GitHub API discovery, incremental hashing, rate limits, and repo lifecycle |
 | [docs/CERTIFICATE_ENGINE.md](docs/CERTIFICATE_ENGINE.md) | Certificate OCR, field extraction, confidence scoring, and expiry handling |
 | [docs/CV_ENGINE.md](docs/CV_ENGINE.md) | CV selection, Typst/LaTeX PDF & `python-docx` rendering, and ATS validation |

@@ -94,6 +94,12 @@ class RankingError(CareerOSError):
     default_code = "RANKING_ERROR"
 
 
+class LearningError(CareerOSError):
+    """Raised when preference learning, dataset, artifact, or lifecycle checks fail."""
+
+    default_code = "LEARNING_ERROR"
+
+
 class VaultUninitializedError(StorageError):
     """Raised when a prepared vault store has no CareerOS state files yet."""
 

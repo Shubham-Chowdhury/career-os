@@ -6,6 +6,11 @@ from careeros.intelligence.disclosure import (
     assert_no_sensitive_content,
     build_disclosable_inference_request,
 )
+from careeros.intelligence.evaluation import (
+    AIEvaluationHarnessResult,
+    EvaluationPillarResult,
+    run_cp5_ai_evaluation_harness,
+)
 from careeros.intelligence.fallback import DeterministicFallbackProvider
 from careeros.intelligence.gemini import (
     VERIFIED_FREE_TIER_MODELS,
@@ -44,11 +49,13 @@ __all__ = [
     "PROMPT_VERSION",
     "VERIFIED_FREE_TIER_MODELS",
     "AIDisclosurePolicy",
+    "AIEvaluationHarnessResult",
     "ApprovedCertificationContext",
     "ApprovedEvidenceFact",
     "ApprovedProjectContext",
     "CandidateAssertion",
     "DeterministicFallbackProvider",
+    "EvaluationPillarResult",
     "GeminiCredential",
     "GeminiFreeTierConfig",
     "GeminiFreeTierProvider",
@@ -71,6 +78,7 @@ __all__ = [
     "build_synthetic_disclosable_snapshot",
     "compute_inference_fingerprint",
     "render_inference_prompt",
+    "run_cp5_ai_evaluation_harness",
     "run_grounded_intelligence",
     "validate_grounded_response",
 ]
