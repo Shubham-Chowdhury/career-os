@@ -97,8 +97,9 @@ def plan_content_patch(
     current_source_revision: str,
     current_ownership_digest: str,
     current_file_digest: str | None = None,
+    allow_create_new_file: bool = False,
 ) -> CandidatePatchPlan:
-    """Create a content-only CandidatePatchPlan allowing A != B (F-058)."""
+    """Create a content-only CandidatePatchPlan requiring explicit current file digest (FIX-004)."""
     blockers: list[str] = []
     candidate_id = f"cand_{change_plan.plan_digest.removeprefix('sha256:')[:16]}"
 
@@ -165,16 +166,23 @@ def plan_content_patch(
 
     payload_bytes = change_plan.merged_content.canonical_json().encode("utf-8")
     new_sha = f"sha256:{hashlib.sha256(payload_bytes).hexdigest()}"
-    # Bind expected_current_digest to the independently observed current B file digest
-    expected_file_sha = (
-        current_file_digest
-        if current_file_digest is not None
-        else baseline.file_digests.get(config.content_path)
-    )
+    # FIX-004: Never fall back to baseline.file_digests for existing-file modifications
+    if current_file_digest is None and not allow_create_new_file:
+        return CandidatePatchPlan(
+            status="blocked",
+            adapter_id=config.adapter_id,
+            source_revision=current_source_revision,
+            baseline_digest=baseline.content_digest,
+            ownership_policy_digest=current_ownership_digest,
+            plan_digest=change_plan.plan_digest,
+            candidate_id=candidate_id,
+            operations=[],
+            blockers=["missing_current_file_digest"],
+        )
     op = PatchFileOperation(
         relative_path=config.content_path,
         operation="write_json",
-        expected_current_digest=expected_file_sha,
+        expected_current_digest=current_file_digest,
         new_sha256=new_sha,
         content_bytes_len=len(payload_bytes),
     )

@@ -321,6 +321,7 @@ def test_fix008_patching_tamper_and_discovery_edges(tmp_path: Path) -> None:
         current_content_digest=base.content_digest,
         current_source_revision="rev_002",
         current_ownership_digest=compute_ownership_policy_digest(),
+        current_file_digest=f"sha256:{'a' * 64}",
     )
     with pytest.raises(ValueError, match="adapter identity mismatch"):
         apply_patch_in_isolated_dir(

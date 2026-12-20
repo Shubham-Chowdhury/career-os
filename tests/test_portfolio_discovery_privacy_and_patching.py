@@ -148,6 +148,7 @@ def test_group_g_patch_path_security_and_isolated_apply(tmp_path: Path) -> None:
         current_source_revision=base.source_revision,
         current_ownership_digest=compute_ownership_policy_digest(),
         current_file_digest=None,
+        allow_create_new_file=True,
     )
     assert ready_patch.status == "ready"
     iso_dir = tmp_path / "isolated"

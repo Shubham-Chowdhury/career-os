@@ -82,6 +82,19 @@ def _scan_public_text(text: str | None) -> bool:
     return _LEAK_RE.search(text) is None
 
 
+def _is_safe_cv_download_path(dp: str, allowed_download_path: str | None) -> bool:
+    if not dp or ":" in dp or dp.startswith("/") or "\\" in dp or ".." in dp:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in dp):
+        return False
+    low = dp.lower()
+    if "%2e" in low or "%2f" in low or "%5c" in low or not low.endswith(".pdf"):
+        return False
+    if allowed_download_path is not None and dp != allowed_download_path:
+        return False
+    return True
+
+
 def _verify_public_cv_authorization(
     public_cv: PortfolioPublicCV | None,
     *,
@@ -89,18 +102,10 @@ def _verify_public_cv_authorization(
     public_cv_bytes: bytes | None,
     allowed_download_path: str | None = None,
 ) -> tuple[PortfolioPublicCV | None, list[str]]:
-    """Reject unverified or unvalidated caller-supplied public CV metadata (F-064 / FIX-007)."""
+    """Reject unverified or unvalidated caller-supplied public CV metadata (F-064 / FIX-003)."""
     if public_cv is None:
         return None, []
-    dp = public_cv.download_path
-    if (
-        not dp
-        or dp.startswith("/")
-        or ".." in dp
-        or "\\" in dp
-        or not dp.endswith(".pdf")
-        or (allowed_download_path is not None and dp != allowed_download_path)
-    ):
+    if not _is_safe_cv_download_path(public_cv.download_path, allowed_download_path):
         return None, ["public_cv_invalid_download_path"]
     if cv_render_result is None:
         return None, ["public_cv_missing_render_authorization"]
@@ -139,6 +144,7 @@ def compose_public_portfolio_content(
     public_cv: PortfolioPublicCV | None = None,
     cv_render_result: CVRenderResult | None = None,
     public_cv_bytes: bytes | None = None,
+    allowed_download_path: str | None = None,
 ) -> PortfolioCompositionResult:
     """Compose strictly public-approved PortfolioContent from canonical KnowledgeSnapshot."""
     snap_digest = snapshot.compute_digest()
@@ -163,7 +169,10 @@ def compose_public_portfolio_content(
             )
 
     verified_cv, cv_blockers = _verify_public_cv_authorization(
-        public_cv, cv_render_result=cv_render_result, public_cv_bytes=public_cv_bytes
+        public_cv,
+        cv_render_result=cv_render_result,
+        public_cv_bytes=public_cv_bytes,
+        allowed_download_path=allowed_download_path,
     )
     if cv_blockers:
         return PortfolioCompositionResult(status="blocked", blockers=cv_blockers)

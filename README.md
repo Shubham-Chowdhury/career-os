@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), Phase 5 (`CI #48`, `20e817c`), and **`T-601` Parts 1 & 2** (`CI #59`, `c398abe`: `290 passed`, `95.40%` protected aggregate, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. **`T-602`** (`MOD-06B` hardened in `Prompt 013-B` for `FIX-001`–`FIX-008` after `CI #61`: `300/301` passed, `93.67%` aggregate) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION** (CI #62). `CP-6` is **PENDING**; `TEST-015` (Playwright visual QA) is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Zero modifications have been made to `Portfolio-v2`.
+> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), Phase 5 (`CI #48`, `20e817c`), and **`T-601` Parts 1 & 2** (`CI #59`, `c398abe`: `290 passed`, `95.40%` protected aggregate, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. **`T-602`** (`MOD-06B` hardened in `Prompt 013-C` for `FIX-001`–`FIX-004` and branch coverage closure after `CI #62`: `310 passed`, `93.96%` aggregate, 5 module coverage gates `< 90%`) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION**. `CP-6` is **PENDING**; `T-701` is **NOT STARTED**; `TEST-015` (Playwright visual QA) is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Zero modifications have been made to `Portfolio-v2`.
 
 ---
 

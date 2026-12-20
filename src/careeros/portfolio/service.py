@@ -5,7 +5,11 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from careeros.cv.eligibility import index_approvals_by_target, is_safe_https_url
+from careeros.cv.eligibility import (
+    index_approvals_by_target,
+    is_safe_https_url,
+    verify_destination_approval,
+)
 from careeros.cv.render_models import CVRenderResult
 from careeros.knowledge.enums import (
     PrivacyClassification,
@@ -13,7 +17,11 @@ from careeros.knowledge.enums import (
     VerificationState,
 )
 from careeros.knowledge.snapshot import KnowledgeSnapshot
-from careeros.portfolio.composition import _LEAK_RE, compose_public_portfolio_content
+from careeros.portfolio.composition import (
+    _LEAK_RE,
+    _is_safe_cv_download_path,
+    compose_public_portfolio_content,
+)
 from careeros.portfolio.discovery import discover_portfolio_adapter, extract_portfolio_content
 from careeros.portfolio.merge import plan_three_way_changes
 from careeros.portfolio.models import (
@@ -41,7 +49,11 @@ def _is_safe_local_image_ref(raw_ref: str | None) -> bool:
     return raw_ref.startswith("/images/") or raw_ref.startswith("/assets/")
 
 
-def validate_portfolio_content(content: PortfolioContent) -> tuple[bool, list[str]]:
+def validate_portfolio_content(
+    content: PortfolioContent,
+    *,
+    allowed_cv_download_path: str | None = None,
+) -> tuple[bool, list[str]]:
     """Validate public URLs, image refs, cross-references, and secret/internal-ID leaks."""
     errors: list[str] = []
     raw_json = content.canonical_json()
@@ -69,8 +81,7 @@ def validate_portfolio_content(content: PortfolioContent) -> tuple[bool, list[st
                 errors.append(f"dangling_skill_project_ref:{sk.id}")
 
     if content.public_cv is not None:
-        cv_path = content.public_cv.download_path
-        if ".." in cv_path or "\\" in cv_path or not cv_path.endswith(".pdf"):
+        if not _is_safe_cv_download_path(content.public_cv.download_path, allowed_cv_download_path):
             errors.append("unsafe_public_cv_path")
 
     return not errors, sorted(set(errors))
@@ -82,7 +93,7 @@ def _derive_revoked_entity_ids(
     baseline: BaselineSnapshot,
     current_b: PortfolioContent,
 ) -> set[str]:
-    """Derive confirmed revoked/disqualified managed entity IDs from canonical state (FIX-004)."""
+    """Derive confirmed revoked/disqualified managed entity IDs from canonical state (FIX-001)."""
     revoked: set[str] = set()
     approvals = index_approvals_by_target(snapshot.approvals)
     repos_by_id = {r.id: r for r in snapshot.repositories}
@@ -91,9 +102,13 @@ def _derive_revoked_entity_ids(
         baseline.content.projects,
         baseline.content.certifications,
         baseline.content.skills,
+        baseline.content.achievements,
+        baseline.content.educations,
         current_b.projects,
         current_b.certifications,
         current_b.skills,
+        current_b.achievements,
+        current_b.educations,
     ):
         for item in items:
             candidate_ids.add(item.id)
@@ -139,13 +154,37 @@ def _derive_revoked_entity_ids(
     for sk in snapshot.skills:
         if sk.id not in candidate_ids:
             continue
-        appr = approvals.get((sk.id, PublicationDestination.PUBLIC_PORTFOLIO))
-        if (
-            sk.archived
-            or sk.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
-            or (appr is not None and appr.decision != "approved")
-        ):
+        appr = verify_destination_approval(
+            sk, sk.id, PublicationDestination.PUBLIC_PORTFOLIO, approvals
+        )
+        if sk.archived or sk.privacy_tier != PrivacyClassification.PUBLIC_APPROVED or appr is None:
             revoked.add(sk.id)
+
+    for ach in snapshot.achievements:
+        if ach.id not in candidate_ids:
+            continue
+        appr = verify_destination_approval(
+            ach, ach.id, PublicationDestination.PUBLIC_PORTFOLIO, approvals
+        )
+        if (
+            ach.archived
+            or ach.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+            or appr is None
+        ):
+            revoked.add(ach.id)
+
+    for edu in snapshot.educations:
+        if edu.id not in candidate_ids:
+            continue
+        appr = verify_destination_approval(
+            edu, edu.id, PublicationDestination.PUBLIC_PORTFOLIO, approvals
+        )
+        if (
+            edu.archived
+            or edu.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+            or appr is None
+        ):
+            revoked.add(edu.id)
 
     return revoked
 
@@ -186,11 +225,14 @@ def reconcile_portfolio_candidate(
         public_cv=public_cv,
         cv_render_result=cv_render_result,
         public_cv_bytes=public_cv_bytes,
+        allowed_download_path=cfg.public_cv_path,
     )
     if comp.status != "ready" or comp.content is None:
         return None, None, list(comp.blockers) or ["composition_failed"]
 
-    valid_ok, val_errs = validate_portfolio_content(comp.content)
+    valid_ok, val_errs = validate_portfolio_content(
+        comp.content, allowed_cv_download_path=cfg.public_cv_path
+    )
     if not valid_ok:
         return None, None, val_errs
 
@@ -206,8 +248,26 @@ def reconcile_portfolio_candidate(
         revoked_entity_ids=revoked_ids,
     )
 
-    # F-062: Revalidate final merged output before planning any patch write
-    merged_ok, merged_errs = validate_portfolio_content(change_plan.merged_content)
+    # F-062 / FIX-002: Revalidate final merged output (structure, CV path, & revoked entities)
+    merged_ok, merged_errs = validate_portfolio_content(
+        change_plan.merged_content, allowed_cv_download_path=cfg.public_cv_path
+    )
+    retained_ids = {
+        item.id
+        for col in (
+            change_plan.merged_content.projects,
+            change_plan.merged_content.certifications,
+            change_plan.merged_content.skills,
+            change_plan.merged_content.achievements,
+            change_plan.merged_content.educations,
+        )
+        for item in col
+    }
+    leaked_revoked = sorted(retained_ids & revoked_ids)
+    if leaked_revoked:
+        rev_errs = [f"revoked_retained:{r}" for r in leaked_revoked]
+        merged_errs = sorted(set([*merged_errs, *rev_errs]))
+        merged_ok = False
     if not merged_ok:
         return change_plan, None, merged_errs
 
