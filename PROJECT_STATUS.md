@@ -1,7 +1,7 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 010-A — PREFERENCE LEARNING INTEGRITY HARDENING, CP-5 EVALUATION AND CI RECOVERY`
+**Last Reviewed Prompt:** `PROMPT 010-B — ML RUNTIME ISOLATION, REGRESSION RECOVERY AND CP-5 CLOSURE`
 **Current Phase:** `Phase 5 — T-504 Preference Learning & CP-5 AI Evaluation` (**`T-503` CLOUD VERIFIED (`CI #43`); `T-504` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `CP-5` PENDING**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
@@ -95,9 +95,10 @@
   - Declared optional `[project.optional-dependencies] ml = ["scikit-learn>=1.5,<1.8"]` in `pyproject.toml` and updated `.github/workflows/lock-dependencies.yml` (`--extra=dev --extra=ml`).
 - **Hosted Lock Bootstrap #4 (`45bb08fa37d3ddafd89430040202e6b1addb83b6`, PASSED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50613542005` (Job `156175135033`) regenerated `requirements-ci.lock` cleanly (`SUCCESS`).
 - **Hosted CI #44 (`45bb08fa37d3ddafd89430040202e6b1addb83b6`, FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50613736289` (Job `156175704213`) — `252 passed, 2 failed`, `95%` overall coverage, `94.51%` aggregate protected coverage; failed Ruff format (`evaluation.py`), mypy strict (`Literal` defaults), `A_grounding_integrity` (`2/3`), CLI smoke, and per-module `<90%` coverage (`registry.py` `88.75%`, `splitting.py` `89.19%`, `trainer.py` `79.31%`).
-- **Prompt 010-A Hardening (`FIX-001`–`FIX-010`, `T-504` `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION`; `CP-5` `PENDING`):**
-  - Resolved CI #44 formatting (`FIX-001`), mypy `Final[Literal[...]]` schema/policy constants (`FIX-002`), and `A_grounding_integrity` `ContributionScope` + dedicated certification grounding case (`FIX-003`).
-  - Hardened ML integrity (`FIX-004`–`FIX-010`): `parameter_digest` vs finalized `artifact_digest` binding `evaluation_metrics`, `evaluation_digest`, `eval_split_digest`, contradictory label & duplicate `observation_id` rejection, `RecommendationRecord` + `join_feedback_to_recommendation()`, shared cohort evaluation with `bootstrap_pairwise_range`, single-thread BLAS env + `max_samples` + `ConvergenceWarning` + `training_timeout_seconds` + `LearningResourceMetrics` (`tracemalloc`, RSS, `measure_isolated_training_process()`), and branch coverage tests. Awaiting hosted CI verification; do not advance to Phase 6.
+- **Prompt 010-A Hardening (`FIX-001`–`FIX-010`):** Resolved CI #44 formatting, mypy `Final[Literal[...]]` constants, `A_grounding_integrity` (`4/4`), `parameter_digest` vs `artifact_digest`, contradictory label & duplicate `observation_id` rejection, `RecommendationRecord`, shared cohort evaluation, and coverage tests.
+- **Hosted CI #45 (`e3a7fa6356b0b41789f0bbe37cee16bffbc05c28`, FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50615363153` (Job `156180822006`) — Docker cert build, hash-verified install (`29` packages), `pip check`, Ruff lint/format, CLI smoke, and `94.25%` aggregate protected coverage (`94%` overall) passed. Failed: mypy strict (`1` error in `test_learning_dataset_and_splitting.py` `model_construct`), pytest (`252 passed, 2 failed` in `30.80s`: duplicate `observation_id` fixture collision & retrospective `8.0s` training deadline in `test_group_k_l_cp5_evaluation_harness`), and per-module coverage (`dataset.py` `83.87%`, `registry.py` `85.00%`, `splitting.py` `89.19%`, `trainer.py` `89.17%`).
+- **Prompt 010-B Corrections (`FIX-001`–`FIX-008`, `T-504` `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION`; `CP-5` `PENDING`):**
+  - Replaced retrospective in-process timing check with a true isolated CPU worker subprocess (`src/careeros/learning/worker.py`, `python -m careeros.learning.worker`) with process-group termination/reaping on wall-clock timeout (`20.0s` bounded default, `<= 30.0s` max), Linux-worker `rss_status="measured"|"unavailable"`, `tracemalloc` scoped strictly to fitting, `revalidate_dataset_boundary()` against nested-list mutation & stale digests, `proposal_id` + `for_production=True` guard on `capture_recommendation_observation()`, sanitized CP-5 worker-failure reporting, and expanded branch coverage tests. Implementation and static review completed; hosted CI verification, real-world predictive effectiveness, and durable live recommendation persistence remain pending.
 
 ---
 
@@ -112,4 +113,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: Run `CareerOS Foundation CI` on `main` for `Prompt 010-A` (`T-504` / `CP-5` verification); await explicit owner authorisation before Phase 6 (`MOD-06`). Live `career-vault` repo creation and real credentials remain governed by `T-801`.**
+**Next: Run `CareerOS Foundation CI` on `main` for `Prompt 010-B` (`T-504` / `CP-5` verification); await explicit owner authorisation before Phase 6 (`MOD-06`). Live `career-vault` repo creation, durable recommendation persistence, and real credentials remain governed by later integration/cutover phases (`T-801`).**

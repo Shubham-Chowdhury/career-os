@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from pydantic import ValidationError
+
 from careeros.errors import LearningError
 from careeros.knowledge.entities import FeedbackEvent, ProjectRecord, RepositoryRecord
 from careeros.knowledge.enums import PrivacyClassification
@@ -53,6 +55,7 @@ def build_recommendation_record(
     recommended_at: datetime,
     snapshot_digest: str,
     policy_digest: str,
+    proposal_id: str | None = None,
 ) -> RecommendationRecord:
     """Capture immutable recommendation-time features before any owner feedback occurs."""
     if score.project_id != project.id:
@@ -82,6 +85,7 @@ def build_recommendation_record(
         baseline_score=float(score.total_score),
         group_keys=group_keys,
         evidence_completeness=float(score.evidence_completeness),
+        proposal_id=proposal_id,
     )
 
 
@@ -102,6 +106,12 @@ def join_feedback_to_recommendation(
     if label_kind not in {FeedbackLabelKind.POSITIVE, FeedbackLabelKind.NEGATIVE}:
         return None, label_kind
     if feedback_event.target_id != recommendation.target_project_id:
+        return None, FeedbackLabelKind.UNRELATED
+    if (
+        feedback_event.proposal_id is not None
+        and recommendation.proposal_id is not None
+        and feedback_event.proposal_id != recommendation.proposal_id
+    ):
         return None, FeedbackLabelKind.UNRELATED
     if feedback_event.occurred_at < recommendation.recommended_at:
         raise LearningError("Feedback timestamp precedes recommendation timestamp.")
@@ -138,8 +148,18 @@ def capture_recommendation_observation(
     known_project_ids: set[str],
     valid_proposal_project_ids: set[str] | None = None,
     recommendation_id: str | None = None,
+    for_production: bool = False,
 ) -> tuple[HistoricalFeedbackObservation | None, FeedbackLabelKind]:
-    """Build an immutable recommendation record and join it with a FeedbackEvent."""
+    """SYNTHETIC / TEST-ONLY helper: build recommendation and join feedback in one call.
+
+    Production ingestion MUST capture RecommendationRecord via build_recommendation_record()
+    at recommendation time and later join via join_feedback_to_recommendation().
+    """
+    if for_production:
+        raise LearningError(
+            "capture_recommendation_observation() is synthetic/test-only; "
+            "production ingestion must join against a previously captured RecommendationRecord."
+        )
     rec_id = recommendation_id or f"rec_{observation_id.removeprefix('obs_')}"
     rec = build_recommendation_record(
         recommendation_id=rec_id,
@@ -270,3 +290,13 @@ def build_preference_dataset(
         skipped_reasons=sorted(set(skipped_reasons)),
         dataset_digest=digest,
     )
+
+
+def revalidate_dataset_boundary(dataset: PreferenceDataset) -> PreferenceDataset:
+    """Revalidate PreferenceDataset & nested observations against canonical digest & bounds."""
+    try:
+        return PreferenceDataset.model_validate(dataset.model_dump(mode="python"))
+    except ValidationError as exc:
+        raise LearningError(
+            "PreferenceDataset failed integrity revalidation at training boundary."
+        ) from exc

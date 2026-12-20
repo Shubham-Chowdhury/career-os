@@ -1,86 +1,100 @@
-"""Bounded CPU-only LogisticRegression adapter with resource & deadline controls (`T-504`).
+"""Bounded CPU-only LogisticRegression adapter with isolated worker deadline (`T-504`).
 
-Note: `scikit-learn` is imported lazily inside `_fit_sklearn_logistic()` so
-ordinary deterministic ranking and `< 20` cold-start fallbacks never load ML libraries.
+`scikit-learn` is never imported in the parent process; candidate training runs in a
+dedicated child process (`careeros.learning.worker`) with wall-clock timeout reaping.
 """
 
 from __future__ import annotations
 
-import importlib.metadata
 import json
+import math
 import os
+import signal
 import subprocess
 import sys
 import time
-import tracemalloc
-import warnings
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from careeros.errors import LearningError
 from careeros.learning.models import (
     ARTIFACT_SCHEMA_VERSION,
+    EXPECTED_FEATURE_DIM,
     FEATURE_SCHEMA_VERSION,
     CandidateModelArtifact,
     HistoricalFeedbackObservation,
     LearningResourceMetrics,
     TrainingConfig,
 )
+from careeros.learning.worker import _BLAS_THREAD_ENV
 
-_BLAS_THREAD_ENV: dict[str, str] = {
-    "OMP_NUM_THREADS": "1",
-    "OPENBLAS_NUM_THREADS": "1",
-    "MKL_NUM_THREADS": "1",
-    "NUMEXPR_NUM_THREADS": "1",
-}
+MAX_SERIALIZED_TRAINING_BYTES = 2_000_000
 
 
-def _apply_single_thread_blas_env() -> None:
-    for key, val in _BLAS_THREAD_ENV.items():
-        os.environ.setdefault(key, val)
-
-
-def _fit_sklearn_logistic(
-    x_train: list[list[float]],
-    y_train: list[int],
-    config: TrainingConfig,
-) -> tuple[list[float], list[float], list[float], float, list[int], str, float]:
-    """Narrowly isolate third-party scikit-learn types behind strict Python primitives."""
-    _apply_single_thread_blas_env()
-    t_imp0 = time.monotonic()
+def _terminate_and_reap_process(proc: subprocess.Popen[str]) -> None:
+    """Kill and reap a timed-out worker process (including POSIX process group)."""
+    if sys.platform != "win32":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+    else:
+        proc.kill()
     try:
-        from sklearn.exceptions import ConvergenceWarning
-        from sklearn.linear_model import LogisticRegression
-        from sklearn.preprocessing import StandardScaler
-    except ImportError as exc:
-        raise LearningError("Optional ML training dependency is unavailable.") from exc
-    cold_import_seconds = max(0.0, time.monotonic() - t_imp0)
+        proc.communicate(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        proc.wait()
 
-    scaler: Any = StandardScaler()
-    x_scaled: Any = scaler.fit_transform(x_train)
 
-    clf: Any = LogisticRegression(
-        C=config.c_regularization,
-        solver=config.solver,
-        max_iter=config.max_iter,
-        random_state=config.random_state,
-    )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", ConvergenceWarning)
-        clf.fit(x_scaled, y_train)
-        if any(issubclass(w.category, ConvergenceWarning) for w in caught):
-            raise LearningError("Candidate LogisticRegression failed to converge.")
+def _run_isolated_worker(payload: str, *, timeout_seconds: float) -> dict[str, Any]:
+    """Execute fixed internal ML worker subprocess with true wall-clock deadline."""
+    env = {**os.environ, **_BLAS_THREAD_ENV}
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "env": env,
+    }
+    if sys.platform != "win32":
+        popen_kwargs["start_new_session"] = True
 
-    means = [float(v) for v in scaler.mean_.tolist()]
-    scales = [float(v) if float(v) > 0.0 else 1.0 for v in scaler.scale_.tolist()]
-    coefs = [float(v) for v in clf.coef_[0].tolist()]
-    intercept = float(clf.intercept_[0])
-    classes = [int(c) for c in clf.classes_.tolist()]
     try:
-        sk_ver = importlib.metadata.version("scikit-learn")
-    except importlib.metadata.PackageNotFoundError:
-        sk_ver = "unknown"
-    return means, scales, coefs, intercept, classes, f"scikit-learn=={sk_ver}", cold_import_seconds
+        proc: subprocess.Popen[str] = subprocess.Popen(
+            [sys.executable, "-m", "careeros.learning.worker"],
+            **popen_kwargs,
+        )
+    except OSError as exc:
+        raise LearningError("Failed to start isolated ML training worker.") from exc
+
+    try:
+        stdout, _stderr = proc.communicate(input=payload, timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        _terminate_and_reap_process(proc)
+        raise LearningError("Candidate model training exceeded wall-clock deadline.") from None
+
+    if proc.returncode != 0:
+        raise LearningError("Isolated ML training worker failed.")
+
+    try:
+        parsed = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise LearningError("Isolated ML training worker returned invalid JSON.") from exc
+    if not isinstance(parsed, dict):
+        raise LearningError("Isolated ML training worker output must be a JSON object.")
+    return parsed
+
+
+def _extract_finite_float_list(raw: object, *, name: str) -> list[float]:
+    if not isinstance(raw, list) or len(raw) != EXPECTED_FEATURE_DIM:
+        raise LearningError(f"Worker output '{name}' has invalid dimension.")
+    out: list[float] = []
+    for item in raw:
+        val = float(item)
+        if not math.isfinite(val):
+            raise LearningError(f"Worker output '{name}' contains non-finite value.")
+        out.append(val)
+    return out
 
 
 def train_logistic_regression(
@@ -91,7 +105,7 @@ def train_logistic_regression(
     trained_at: datetime,
     config: TrainingConfig | None = None,
 ) -> tuple[CandidateModelArtifact, LearningResourceMetrics]:
-    """Train CPU-only LogisticRegression with deadline, thread, and sample bounds."""
+    """Train CPU-only LogisticRegression in an isolated worker with true deadline."""
     cfg = config or TrainingConfig()
     if len(train_obs) < 4:
         raise LearningError("Insufficient training samples.")
@@ -102,32 +116,39 @@ def train_logistic_regression(
         raise LearningError("Training data must contain both classes 0 and 1.")
 
     x_train = [[float(v) for v in o.features] for o in train_obs]
-    dataset_size_bytes = len(
-        json.dumps([o.model_dump(mode="json") for o in train_obs], separators=(",", ":")).encode(
-            "utf-8"
-        )
+    for row in x_train:
+        if len(row) != EXPECTED_FEATURE_DIM or any(
+            not math.isfinite(v) or v < 0.0 or v > 100.0 for v in row
+        ):
+            raise LearningError("Training features contain invalid or non-finite values.")
+
+    payload = json.dumps(
+        {"x": x_train, "y": labels, "config": cfg.model_dump(mode="json")},
+        separators=(",", ":"),
     )
+    dataset_size_bytes = len(payload.encode("utf-8"))
+    if dataset_size_bytes > MAX_SERIALIZED_TRAINING_BYTES:
+        raise LearningError("Serialized training payload exceeds maximum byte budget.")
 
-    tracemalloc.start()
     t0 = time.monotonic()
-    try:
-        means, scales, coefs, intercept, classes, dep_prov, cold_imp = _fit_sklearn_logistic(
-            x_train, labels, cfg
-        )
-    except LearningError:
-        tracemalloc.stop()
-        raise
-    except Exception:
-        tracemalloc.stop()
-        raise LearningError("Candidate model training failed.") from None
-    total_elapsed = max(0.0, time.monotonic() - t0)
-    _, py_peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    parsed = _run_isolated_worker(payload, timeout_seconds=cfg.training_timeout_seconds)
+    parent_elapsed = max(0.0, time.monotonic() - t0)
 
-    if total_elapsed > cfg.training_timeout_seconds:
-        raise LearningError("Candidate model training exceeded wall-clock deadline.")
-    if classes != [0, 1]:
+    means = _extract_finite_float_list(parsed.get("scaler_means"), name="scaler_means")
+    scales = _extract_finite_float_list(parsed.get("scaler_scales"), name="scaler_scales")
+    if any(s <= 0.0 for s in scales):
+        raise LearningError("Worker output 'scaler_scales' must be strictly positive.")
+    coefs = _extract_finite_float_list(parsed.get("coefficients"), name="coefficients")
+    raw_intercept = parsed.get("intercept")
+    if not isinstance(raw_intercept, (int, float)) or not math.isfinite(float(raw_intercept)):
+        raise LearningError("Worker output 'intercept' must be finite.")
+    intercept = float(raw_intercept)
+
+    classes_raw = parsed.get("classes")
+    if not isinstance(classes_raw, list) or [int(c) for c in classes_raw] != [0, 1]:
         raise LearningError("Unexpected trained class ordering.")
+    classes = [0, 1]
+    dep_prov = str(parsed.get("dependency_provenance", "scikit-learn==unknown"))
 
     draft = CandidateModelArtifact(
         model_id=model_id,
@@ -152,18 +173,20 @@ def train_logistic_regression(
     if not signed.verify_digest():
         raise LearningError("Trained model artifact failed size or digest validation.")
 
-    rss_bytes = 0
-    if sys.platform != "win32":
-        import resource
-
-        rss_bytes = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+    raw_rss = parsed.get("process_peak_rss_bytes")
+    rss_val = int(raw_rss) if isinstance(raw_rss, int) and raw_rss > 0 else None
+    rss_status_raw = str(parsed.get("rss_status", "unavailable"))
+    rss_status = (
+        "measured" if rss_status_raw == "measured" and rss_val is not None else "unavailable"
+    )
 
     metrics = LearningResourceMetrics(
-        cold_import_seconds=round(cold_imp, 6),
-        training_seconds=round(max(0.0, total_elapsed - cold_imp), 6),
-        total_seconds=round(total_elapsed, 6),
-        python_peak_bytes=int(py_peak),
-        process_peak_rss_bytes=rss_bytes,
+        cold_import_seconds=round(max(0.0, float(parsed.get("cold_import_seconds", 0.0))), 6),
+        training_seconds=round(max(0.0, float(parsed.get("training_seconds", 0.0))), 6),
+        total_seconds=round(parent_elapsed, 6),
+        python_peak_bytes=max(0, int(parsed.get("python_peak_bytes", 0))),
+        process_peak_rss_bytes=rss_val,
+        rss_status="measured" if rss_status == "measured" else "unavailable",
         dataset_size_bytes=dataset_size_bytes,
         artifact_size_bytes=len(signed.model_dump_json().encode("utf-8")),
     )
@@ -173,64 +196,14 @@ def train_logistic_regression(
 def measure_isolated_training_process(
     train_obs: list[HistoricalFeedbackObservation],
     *,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = 20.0,
 ) -> LearningResourceMetrics:
-    """Measure fresh-process cold import, training time, and peak RSS via bounded JSON."""
-    payload = json.dumps(
-        {
-            "x": [o.features for o in train_obs],
-            "y": [int(o.label) for o in train_obs],
-        },
-        separators=(",", ":"),
+    """Diagnostic wrapper returning resource metrics from an isolated worker run."""
+    _, metrics = train_logistic_regression(
+        train_obs,
+        dataset_digest=f"sha256:{'0' * 64}",
+        model_id="mlv_diag_01",
+        trained_at=datetime.now(UTC),
+        config=TrainingConfig(training_timeout_seconds=timeout_seconds),
     )
-    script = (
-        "import json, sys, time, tracemalloc\n"
-        "t0 = time.monotonic()\n"
-        "from sklearn.linear_model import LogisticRegression\n"
-        "from sklearn.preprocessing import StandardScaler\n"
-        "t_imp = time.monotonic() - t0\n"
-        "data = json.loads(sys.stdin.read())\n"
-        "tracemalloc.start()\n"
-        "t1 = time.monotonic()\n"
-        "sc = StandardScaler()\n"
-        "xs = sc.fit_transform(data['x'])\n"
-        "clf = LogisticRegression(random_state=42, max_iter=200).fit(xs, data['y'])\n"
-        "t_fit = time.monotonic() - t1\n"
-        "_, py_peak = tracemalloc.get_traced_memory()\n"
-        "tracemalloc.stop()\n"
-        "rss = 0\n"
-        "if sys.platform != 'win32':\n"
-        "    import resource\n"
-        "    rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024\n"
-        "print(json.dumps({'cold_import_seconds': t_imp, 'training_seconds': t_fit, "
-        "'total_seconds': time.monotonic() - t0, 'python_peak_bytes': py_peak, "
-        "'process_peak_rss_bytes': rss}))\n"
-    )
-    env = {**os.environ, **_BLAS_THREAD_ENV}
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            input=payload,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            env=env,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        raise LearningError("Isolated ML training subprocess exceeded deadline.") from None
-    if proc.returncode != 0:
-        raise LearningError("Isolated ML training subprocess failed.")
-    try:
-        parsed = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        raise LearningError("Isolated ML training subprocess returned invalid JSON.") from None
-    return LearningResourceMetrics(
-        cold_import_seconds=round(float(parsed["cold_import_seconds"]), 6),
-        training_seconds=round(float(parsed["training_seconds"]), 6),
-        total_seconds=round(float(parsed["total_seconds"]), 6),
-        python_peak_bytes=int(parsed["python_peak_bytes"]),
-        process_peak_rss_bytes=int(parsed["process_peak_rss_bytes"]),
-        dataset_size_bytes=len(payload.encode("utf-8")),
-        artifact_size_bytes=0,
-    )
+    return metrics

@@ -260,7 +260,11 @@ def test_group_a_b_c_feedback_semantics_dataset_hashing_and_validation() -> None
         }
     )
     obs_mismatch = obs_ok.model_copy(
-        update={"feedback_event_id": "fb_mis001", "target_project_id": "proj_other"}
+        update={
+            "observation_id": "obs_mis001",
+            "feedback_event_id": "fb_mis001",
+            "target_project_id": "proj_other",
+        }
     )
     ev_mis = ev_app.model_copy(update={"id": "fb_mis001"})
     ds_dedup = build_preference_dataset(
@@ -300,13 +304,8 @@ def test_group_a_b_c_feedback_semantics_dataset_hashing_and_validation() -> None
     bad_sc = _score("proj_ds001")
     with pytest.raises(LearningError):
         extract_numeric_feature_vector(bad_sc, evidence_completeness=0.5)
-    dup_dims_sc = bad_sc.model_construct(
-        project_id="proj_ds001",
-        total_score_bp=bad_sc.total_score_bp,
-        total_score=bad_sc.total_score,
-        career_relevance_score=bad_sc.career_relevance_score,
-        dimensions=[bad_sc.dimensions[0], *bad_sc.dimensions[:-1]],
-        evidence_completeness=1.0,
+    dup_dims_sc = bad_sc.model_copy(
+        update={"dimensions": [bad_sc.dimensions[0], *bad_sc.dimensions[:-1]]}
     )
     with pytest.raises(LearningError):
         extract_numeric_feature_vector(dup_dims_sc, evidence_completeness=1.0)
@@ -365,3 +364,118 @@ def test_group_d_e_leakage_safe_splitting_and_cold_start_no_sklearn_import() -> 
     one_group = [_obs(i, group_keys=["shared_all"], label=i % 2, hours_offset=i) for i in range(24)]
     bad_split = chronological_group_split(one_group, policy=AdequacyPolicy())
     assert bad_split.adequate is False
+
+    # Deterministic split reproduction
+    split_again = chronological_group_split(obs_list, policy=AdequacyPolicy())
+    assert [o.observation_id for o in split.train] == [
+        o.observation_id for o in split_again.train
+    ]
+    assert [o.observation_id for o in split.eval_obs] == [
+        o.observation_id for o in split_again.eval_obs
+    ]
+
+    # Eval partition inadequacy (all eval observations positive -> insufficient_eval_class_balance)
+    bad_eval_obs = [
+        _obs(i, label=(i % 2 if i < 18 else 1), hours_offset=i * 2) for i in range(24)
+    ]
+    bad_eval_split = chronological_group_split(bad_eval_obs, policy=AdequacyPolicy())
+    assert bad_eval_split.adequate is False
+    assert "eval" in bad_eval_split.reason
+
+    # Training boundary integrity: nested-list mutation and stale dataset_digest rejected
+    mut_obs = [_obs(i, label=i % 2, hours_offset=i * 2) for i in range(20)]
+    mut_ds = PreferenceDataset(
+        observations=mut_obs,
+        dataset_digest=compute_dataset_digest(mut_obs),
+    )
+    mut_ds.observations[0].features[0] = 99.0
+    with pytest.raises(LearningError, match="revalidation"):
+        run_preference_learning_pipeline(
+            mut_ds,
+            model_id="mlv_mut01",
+            trained_at=datetime(2026, 12, 5, 0, 0, 0, tzinfo=UTC),
+        )
+
+    stale_ds = mut_ds.model_copy(update={"dataset_digest": f"sha256:{'f' * 64}"})
+    with pytest.raises(LearningError, match="revalidation"):
+        run_preference_learning_pipeline(
+            stale_ds,
+            model_id="mlv_stale01",
+            trained_at=datetime(2026, 12, 5, 0, 0, 0, tzinfo=UTC),
+        )
+
+    # Provenance & duplicate-event guards
+    from careeros.learning.dataset import (
+        build_recommendation_record,
+        capture_recommendation_observation,
+        join_feedback_to_recommendation,
+    )
+
+    ts0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=UTC)
+    proj0 = ProjectRecord(
+        id="proj_prov01",
+        title="Prov Project",
+        repo_ids=["repo_prov01"],
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=ts0,
+        updated_at=ts0,
+    )
+    repo0 = RepositoryRecord(
+        id="repo_prov01",
+        github_node_id="R_prov01",
+        full_name="owner/prov",
+        owner_login="owner",
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=ts0,
+        updated_at=ts0,
+    )
+    rec0 = build_recommendation_record(
+        recommendation_id="rec_prov01",
+        project=proj0,
+        repositories=[repo0],
+        score=_score("proj_prov01"),
+        recommended_at=ts0,
+        snapshot_digest=f"sha256:{'a' * 64}",
+        policy_digest=f"sha256:{'b' * 64}",
+        proposal_id="prop_001",
+    )
+    ev_bad_prop = FeedbackEvent(
+        id="fb_prop01",
+        target_id="proj_prov01",
+        target_kind="project",
+        action="approved",
+        occurred_at=ts0 + timedelta(minutes=5),
+        proposal_id="prop_other",
+        privacy_tier=PrivacyClassification.PRIVATE,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=ts0,
+        updated_at=ts0,
+    )
+    joined_bad, kind_bad = join_feedback_to_recommendation(
+        observation_id="obs_prop01",
+        feedback_event=ev_bad_prop,
+        recommendation=rec0,
+        known_project_ids={"proj_prov01"},
+    )
+    assert joined_bad is None and kind_bad == FeedbackLabelKind.UNRELATED
+
+    with pytest.raises(LearningError):
+        capture_recommendation_observation(
+            observation_id="obs_prod01",
+            feedback_event=ev_bad_prop,
+            project=proj0,
+            repositories=[repo0],
+            score=_score("proj_prov01"),
+            recommended_at=ts0,
+            snapshot_digest=f"sha256:{'a' * 64}",
+            policy_digest=f"sha256:{'b' * 64}",
+            known_project_ids={"proj_prov01"},
+            for_production=True,
+        )
+
+    dup_a = _obs(0, label=1, hours_offset=0)
+    dup_b = dup_a.model_copy(update={"baseline_score": 12.0})
+    with pytest.raises(LearningError):
+        build_preference_dataset([], [dup_a, dup_b], known_project_ids={"proj_ds000"})

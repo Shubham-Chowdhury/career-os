@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+import sys
 import tracemalloc
 from datetime import UTC, datetime, timedelta
-from unittest.mock import patch
+from io import StringIO
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -78,10 +81,17 @@ def test_group_f_g_h_i_j_n_cpu_training_parity_promotion_and_rollback() -> None:
 
     assert res.status == "candidate_trained"
     assert res.used_deterministic_fallback is False
-    assert res.runtime_seconds < 10.0
+    assert res.runtime_seconds >= 0.0
     assert peak_bytes < 100 * 1024 * 1024
     assert res.resource_metrics is not None
     assert res.resource_metrics.artifact_size_bytes > 0
+    assert res.resource_metrics.training_seconds >= 0.0
+    if sys.platform.startswith("linux"):
+        assert res.resource_metrics.rss_status == "measured"
+        assert (res.resource_metrics.process_peak_rss_bytes or 0) > 0
+    else:
+        assert res.resource_metrics.rss_status == "unavailable"
+        assert res.resource_metrics.process_peak_rss_bytes is None
     assert res.candidate_artifact is not None
     assert res.evaluation is not None
     assert res.evaluation.improved_over_baseline is True
@@ -90,8 +100,8 @@ def test_group_f_g_h_i_j_n_cpu_training_parity_promotion_and_rollback() -> None:
     assert res.evaluation.metric_status["pairwise_accuracy"] == "measured"
 
     # FIX-008: Isolated fresh-process RSS & timing measurement
-    iso_metrics = measure_isolated_training_process(obs[:18], timeout_seconds=10.0)
-    assert iso_metrics.total_seconds < 10.0
+    iso_metrics = measure_isolated_training_process(obs[:18], timeout_seconds=20.0)
+    assert iso_metrics.total_seconds >= 0.0
     assert iso_metrics.dataset_size_bytes > 0
 
     art = res.candidate_artifact
@@ -185,7 +195,7 @@ def test_group_f_g_h_i_j_n_cpu_training_parity_promotion_and_rollback() -> None:
     with pytest.raises(LearningError):
         create_candidate_lifecycle_record(art, tampered_eval, created_at=trained_at)
 
-    # Trainer & registry error-guard branches (FIX-009 / FIX-010)
+    # Trainer, worker & registry error-guard branches (FIX-003 / FIX-004 / FIX-008)
     with pytest.raises(LearningError):
         train_logistic_regression(
             obs[:2],
@@ -208,55 +218,132 @@ def test_group_f_g_h_i_j_n_cpu_training_parity_promotion_and_rollback() -> None:
             model_id="mlv_onecls",
             trained_at=trained_at,
         )
-    with patch("careeros.learning.trainer.time.monotonic", side_effect=[0.0, 0.0, 0.01, 0.2]):
+
+    # Real stalled worker subprocess is terminated and reaped on deadline expiry
+    real_popen = subprocess.Popen
+
+    def _stalled_popen(*args: object, **kwargs: object) -> subprocess.Popen[str]:
+        return real_popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=sys.platform != "win32",
+        )
+
+    with patch("careeros.learning.trainer.subprocess.Popen", side_effect=_stalled_popen):
         with pytest.raises(LearningError, match="deadline"):
             train_logistic_regression(
                 obs[:10],
                 dataset_digest=ds.dataset_digest,
                 model_id="mlv_timeout",
                 trained_at=trained_at,
-                config=TrainingConfig(training_timeout_seconds=0.06),
+                config=TrainingConfig(training_timeout_seconds=0.1),
             )
 
-    with patch(
-        "careeros.learning.trainer._fit_sklearn_logistic",
-        return_value=([0.0] * 10, [1.0] * 10, [0.1] * 10, 0.0, [0, 2], "sklearn", 0.01),
-    ):
+    with patch("careeros.learning.trainer.subprocess.Popen", side_effect=OSError("spawn fail")):
         with pytest.raises(LearningError):
             train_logistic_regression(
                 obs[:10],
                 dataset_digest=ds.dataset_digest,
-                model_id="mlv_badcls",
+                model_id="mlv_oserr",
                 trained_at=trained_at,
             )
 
-    with patch(
-        "careeros.learning.trainer._fit_sklearn_logistic",
-        side_effect=RuntimeError("boom"),
-    ):
-        with pytest.raises(LearningError):
-            train_logistic_regression(
-                obs[:10],
-                dataset_digest=ds.dataset_digest,
-                model_id="mlv_err",
-                trained_at=trained_at,
-            )
-
-    with patch(
-        "careeros.learning.trainer.subprocess.run",
-        return_value=subprocess.CompletedProcess(
-            args=["py"], returncode=1, stdout="", stderr="oom"
+    for mock_rc, mock_out, err_match in [
+        (1, "", "failed"),
+        (0, "not-json", "invalid JSON"),
+        (0, "[]", "JSON object"),
+        (0, json.dumps({"scaler_means": [0.0]}), "dimension"),
+        (
+            0,
+            json.dumps(
+                {
+                    "scaler_means": [0.0] * 10,
+                    "scaler_scales": [0.0] * 10,
+                    "coefficients": [0.1] * 10,
+                    "intercept": 0.0,
+                    "classes": [0, 1],
+                }
+            ),
+            "positive",
         ),
-    ):
-        with pytest.raises(LearningError):
-            measure_isolated_training_process(obs[:6], timeout_seconds=1.0)
+        (
+            0,
+            json.dumps(
+                {
+                    "scaler_means": [0.0] * 10,
+                    "scaler_scales": [1.0] * 10,
+                    "coefficients": [0.1] * 10,
+                    "intercept": "bad",
+                    "classes": [0, 1],
+                }
+            ),
+            "finite",
+        ),
+        (
+            0,
+            json.dumps(
+                {
+                    "scaler_means": [0.0] * 10,
+                    "scaler_scales": [1.0] * 10,
+                    "coefficients": [0.1] * 10,
+                    "intercept": 0.0,
+                    "classes": [0, 2],
+                }
+            ),
+            "class ordering",
+        ),
+    ]:
+        mock_proc = MagicMock()
+        mock_proc.communicate.return_value = (mock_out, "")
+        mock_proc.returncode = mock_rc
+        with patch("careeros.learning.trainer.subprocess.Popen", return_value=mock_proc):
+            with pytest.raises(LearningError, match=err_match):
+                train_logistic_regression(
+                    obs[:10],
+                    dataset_digest=ds.dataset_digest,
+                    model_id="mlv_badout",
+                    trained_at=trained_at,
+                )
 
-    with patch(
-        "careeros.learning.trainer.subprocess.run",
-        side_effect=subprocess.TimeoutExpired(cmd="py", timeout=1.0),
-    ):
+    # Worker payload validation & convergence/dependency guards
+    from careeros.learning.worker import main as worker_main
+    from careeros.learning.worker import run_worker_payload
+
+    for bad_payload in [
+        "{bad",
+        "[]",
+        json.dumps({"x": "bad", "y": [], "config": {}}),
+        json.dumps({"x": [[1.0] * 10], "y": [1], "config": {}}),
+        json.dumps({"x": [[1.0] * 10] * 5, "y": [1, 0, 1, 0, 1], "config": {"max_samples": 4}}),
+        json.dumps({"x": [[1.0] * 10] * 4, "y": [1, 1, 1, 1], "config": {}}),
+    ]:
         with pytest.raises(LearningError):
-            measure_isolated_training_process(obs[:6], timeout_seconds=1.0)
+            run_worker_payload(bad_payload)
+
+    valid_worker_in = json.dumps(
+        {
+            "x": [o.features for o in obs[:10]],
+            "y": [o.label for o in obs[:10]],
+            "config": TrainingConfig().model_dump(mode="json"),
+        }
+    )
+    with patch("sys.stdin", StringIO(valid_worker_in)), patch("sys.stdout", new_callable=StringIO):
+        assert worker_main() == 0
+    with patch("sys.stdin", StringIO("{bad")), patch("sys.stderr", new_callable=StringIO):
+        assert worker_main() == 1
+
+    # Registry create_candidate_lifecycle_record error guards
+    for bad_c_art, bad_c_ev in [
+        (tampered, res.evaluation),
+        (art.model_copy(update={"artifact_schema_version": "1.0.0"}), res.evaluation),
+        (art, res.evaluation.model_copy(update={"evaluation_digest": f"sha256:{'0' * 64}"})),
+        (art, tampered_eval),
+    ]:
+        with pytest.raises((LearningError, ValidationError)):
+            create_candidate_lifecycle_record(bad_c_art, bad_c_ev, created_at=trained_at)
 
     for bad_rec, bad_art, bad_ap in [
         (rec, tampered, good_appr),

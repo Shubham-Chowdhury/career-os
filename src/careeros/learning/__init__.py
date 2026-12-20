@@ -7,6 +7,7 @@ from careeros.learning.dataset import (
     classify_feedback_label,
     extract_numeric_feature_vector,
     join_feedback_to_recommendation,
+    revalidate_dataset_boundary,
 )
 from careeros.learning.evaluation import evaluate_candidate_against_baseline
 from careeros.learning.models import (
@@ -83,6 +84,7 @@ __all__ = [
     "extract_numeric_feature_vector",
     "join_feedback_to_recommendation",
     "predict_advisory_preferences",
+    "revalidate_dataset_boundary",
     "promote_candidate",
     "rollback_model",
     "run_preference_learning_pipeline",

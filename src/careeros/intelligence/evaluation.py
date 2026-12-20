@@ -432,15 +432,24 @@ def _evaluate_ml_pillar() -> EvaluationPillarResult:
                 evidence_completeness=1.0,
             )
         )
-    # Use direct trainer + tampered artifact check + lifecycle rollback check
+    # Use isolated trainer + tampered artifact check + lifecycle rollback check
     from careeros.learning.trainer import train_logistic_regression
 
-    art, _ = train_logistic_regression(
-        obs_list[:16],
-        dataset_digest=f"sha256:{'c' * 64}",
-        model_id="mlv_eval_v1",
-        trained_at=base_ts + timedelta(days=2),
-    )
+    try:
+        art, _ = train_logistic_regression(
+            obs_list[:16],
+            dataset_digest=f"sha256:{'c' * 64}",
+            model_id="mlv_eval_v1",
+            trained_at=base_ts + timedelta(days=2),
+        )
+    except LearningError as exc:
+        return EvaluationPillarResult(
+            pillar="E_ml_integrity",
+            passed=False,
+            checks_passed=int(cold_ok),
+            checks_total=4,
+            details=[f"ml_worker_unavailable:{exc.message}"],
+        )
     tampered = art.model_copy(update={"intercept": art.intercept + 1.0})
     tamper_rejected = not tampered.verify_digest()
 

@@ -8,7 +8,11 @@ from datetime import UTC, datetime, timedelta
 from careeros.errors import LearningError
 from careeros.knowledge.entities import FeedbackEvent, ProjectRecord, RepositoryRecord
 from careeros.knowledge.enums import PrivacyClassification, ProvenanceSource
-from careeros.learning.dataset import build_preference_dataset, capture_recommendation_observation
+from careeros.learning.dataset import (
+    build_preference_dataset,
+    capture_recommendation_observation,
+    revalidate_dataset_boundary,
+)
 from careeros.learning.evaluation import evaluate_candidate_against_baseline
 from careeros.learning.models import (
     AdequacyPolicy,
@@ -60,25 +64,27 @@ def run_preference_learning_pipeline(
     training_config: TrainingConfig | None = None,
 ) -> LearningPipelineResult:
     """Run bounded CPU preference learning with cold-start and leakage protections."""
+    validated_dataset = revalidate_dataset_boundary(dataset)
     pol = adequacy_policy or AdequacyPolicy()
-    if len(dataset.observations) < pol.min_samples:
-        pos = sum(1 for o in dataset.observations if o.label == 1)
-        neg = sum(1 for o in dataset.observations if o.label == 0)
+    if len(validated_dataset.observations) < pol.min_samples:
+        pos = sum(1 for o in validated_dataset.observations if o.label == 1)
+        neg = sum(1 for o in validated_dataset.observations if o.label == 0)
+        n_obs = len(validated_dataset.observations)
         return LearningPipelineResult(
             status="insufficient_data",
             used_deterministic_fallback=True,
-            reason=f"insufficient_samples:{len(dataset.observations)}<{pol.min_samples}",
+            reason=f"insufficient_samples:{n_obs}<{pol.min_samples}",
             adequacy=AdequacyReport(
                 adequate=False,
-                reason=f"insufficient_samples:{len(dataset.observations)}<{pol.min_samples}",
-                sample_count=len(dataset.observations),
-                group_count=len({o.target_project_id for o in dataset.observations}),
+                reason=f"insufficient_samples:{n_obs}<{pol.min_samples}",
+                sample_count=n_obs,
+                group_count=len({o.target_project_id for o in validated_dataset.observations}),
                 positive_count=pos,
                 negative_count=neg,
             ),
         )
 
-    split = chronological_group_split(dataset.observations, policy=pol)
+    split = chronological_group_split(validated_dataset.observations, policy=pol)
     if not split.adequate:
         return LearningPipelineResult(
             status="insufficient_data",
@@ -90,7 +96,7 @@ def run_preference_learning_pipeline(
     try:
         artifact, res_metrics = train_logistic_regression(
             split.train,
-            dataset_digest=dataset.dataset_digest,
+            dataset_digest=validated_dataset.dataset_digest,
             model_id=model_id,
             trained_at=trained_at,
             config=training_config,

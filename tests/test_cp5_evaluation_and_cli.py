@@ -47,3 +47,19 @@ def test_group_m_cli_learning_demo_and_evaluate_demo() -> None:
     rc_bad = cli_main(["learning"], stdout=out_bad, stderr=StringIO())
     assert rc_bad == 2
     assert json.loads(out_bad.getvalue())["error_code"] == "INPUT_VALIDATION_ERROR"
+
+
+def test_cp5_ml_pillar_reports_failure_when_worker_times_out() -> None:
+    from unittest.mock import patch
+
+    from careeros.errors import LearningError
+    from careeros.intelligence.evaluation import _evaluate_ml_pillar
+
+    with patch(
+        "careeros.learning.trainer.train_logistic_regression",
+        side_effect=LearningError("Candidate model training exceeded wall-clock deadline."),
+    ):
+        pillar = _evaluate_ml_pillar()
+    assert pillar.pillar == "E_ml_integrity"
+    assert pillar.passed is False
+    assert any("ml_worker_unavailable" in d for d in pillar.details)

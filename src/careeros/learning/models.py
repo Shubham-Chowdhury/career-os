@@ -61,6 +61,7 @@ class RecommendationRecord(StrictBaseModel):
     baseline_score: StrictFloat = Field(ge=0.0, le=100.0)
     group_keys: list[StrictStr] = Field(min_length=1, max_length=32)
     evidence_completeness: StrictFloat = Field(ge=0.0, le=1.0)
+    proposal_id: StableId | None = None
 
     @field_validator("features")
     @classmethod
@@ -201,7 +202,7 @@ class TrainingConfig(StrictBaseModel):
     max_iter: StrictInt = Field(default=200, ge=50, le=1000)
     c_regularization: StrictFloat = Field(default=1.0, gt=0.0, le=100.0)
     solver: Literal["lbfgs"] = "lbfgs"
-    training_timeout_seconds: StrictFloat = Field(default=8.0, gt=0.05, le=30.0)
+    training_timeout_seconds: StrictFloat = Field(default=20.0, gt=0.05, le=30.0)
     max_samples: StrictInt = Field(default=2_000, ge=20, le=5_000)
 
     def config_digest(self) -> Sha256Digest:
@@ -397,7 +398,8 @@ class LearningResourceMetrics(StrictBaseModel):
     training_seconds: StrictFloat = Field(default=0.0, ge=0.0)
     total_seconds: StrictFloat = Field(default=0.0, ge=0.0)
     python_peak_bytes: StrictInt = Field(default=0, ge=0)
-    process_peak_rss_bytes: StrictInt = Field(default=0, ge=0)
+    process_peak_rss_bytes: StrictInt | None = Field(default=None, ge=0)
+    rss_status: Literal["measured", "unavailable"] = "unavailable"
     dataset_size_bytes: StrictInt = Field(default=0, ge=0)
     artifact_size_bytes: StrictInt = Field(default=0, ge=0)
 

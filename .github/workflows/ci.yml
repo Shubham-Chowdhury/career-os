@@ -165,6 +165,7 @@ jobs:
               "src/careeros/learning/service.py",
               "src/careeros/learning/splitting.py",
               "src/careeros/learning/trainer.py",
+              "src/careeros/learning/worker.py",
               "src/careeros/intelligence/evaluation.py",
           }
           norm_files = {k.replace("\\", "/"): v for k, v in files.items()}
