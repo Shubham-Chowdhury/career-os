@@ -83,6 +83,8 @@ def _scan_public_text(text: str | None) -> bool:
 
 
 def _is_safe_cv_download_path(dp: str, allowed_download_path: str | None) -> bool:
+    if not allowed_download_path:
+        return False
     if not dp or ":" in dp or dp.startswith("/") or "\\" in dp or ".." in dp:
         return False
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in dp):
@@ -90,9 +92,7 @@ def _is_safe_cv_download_path(dp: str, allowed_download_path: str | None) -> boo
     low = dp.lower()
     if "%2e" in low or "%2f" in low or "%5c" in low or not low.endswith(".pdf"):
         return False
-    if allowed_download_path is not None and dp != allowed_download_path:
-        return False
-    return True
+    return dp == allowed_download_path
 
 
 def _verify_public_cv_authorization(

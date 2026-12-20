@@ -219,7 +219,10 @@ def test_group_b_c_i_composition_privacy_and_integration(tmp_path: Path) -> None
     )
     # Unverified caller-supplied public_cv is blocked (F-064)
     comp_unv_cv = compose_public_portfolio_content(
-        snap_port, evaluation_date=date(2026, 12, 20), public_cv=pub_cv
+        snap_port,
+        evaluation_date=date(2026, 12, 20),
+        public_cv=pub_cv,
+        allowed_download_path=pub_cv.download_path,
     )
     assert comp_unv_cv.status == "blocked"
     assert "public_cv_missing_render_authorization" in comp_unv_cv.blockers

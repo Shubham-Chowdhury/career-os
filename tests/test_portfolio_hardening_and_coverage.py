@@ -298,6 +298,7 @@ def test_f059_f060_f064_new_entity_ownership_revocation_and_cv_auth() -> None:
         public_cv=cv_meta,
         cv_render_result=cv_res,
         public_cv_bytes=pdf_bytes,
+        allowed_download_path=cv_meta.download_path,
     )
     assert ok_cv.status == "ready" and ok_cv.content is not None
     assert ok_cv.content.public_cv == cv_meta
@@ -308,6 +309,7 @@ def test_f059_f060_f064_new_entity_ownership_revocation_and_cv_auth() -> None:
         public_cv=cv_meta,
         cv_render_result=cv_res,
         public_cv_bytes=b"tampered bytes",
+        allowed_download_path=cv_meta.download_path,
     )
     assert bad_cv.status == "blocked" and "public_cv_bytes_digest_mismatch" in bad_cv.blockers
 

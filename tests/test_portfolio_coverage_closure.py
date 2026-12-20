@@ -50,6 +50,8 @@ from careeros.portfolio.discovery import (
 from careeros.portfolio.merge import plan_three_way_changes
 from careeros.portfolio.models import (
     DEFAULT_CONTENT_PATH,
+    DEFAULT_PUBLIC_CV_PATH,
+    PORTFOLIO_SCHEMA_VERSION,
     AdapterConfig,
     AdapterStatus,
     ConflictReason,
@@ -237,7 +239,7 @@ def test_fix001_revoked_ids_cover_all_five_entity_types() -> None:
         certifications=[
             PortfolioCertification(id="cert_disp1", title="C", issuer="G", status="active")
         ],
-        skills=[PortfolioSkill(id="skill_den1", name="DeniedSkill", category="Backend")],
+        skills=[PortfolioSkill(id="skill_den1", name="DeniedSkill", category="framework")],
         achievements=[PortfolioAchievement(id="ach_arch1", title="Archived Win", year=2025)],
         educations=[
             PortfolioEducation(
@@ -248,7 +250,9 @@ def test_fix001_revoked_ids_cover_all_five_entity_types() -> None:
     base = build_synthetic_portfolio_baseline().model_copy(update={"content": content})
     base = base.model_copy(update={"content_digest": content.compute_digest()})
 
-    revoked = _derive_revoked_entity_ids(snap2, baseline=base, current_b=content)
+    revoked = _derive_revoked_entity_ids(
+        snap2, baseline=base, current_b=content, evaluation_date=_EVAL
+    )
     assert {"proj_rpriv1", "cert_disp1", "skill_den1", "ach_arch1", "edu_priv1"} <= revoked
 
 
@@ -257,15 +261,16 @@ def test_fix002_reconcile_blocks_if_revoked_entity_retained(
 ) -> None:
     snap = build_synthetic_cv_snapshot()
     base = build_synthetic_portfolio_baseline()
+    revoked_id = base.content.projects[0].id
     repo_dir = tmp_path / "repo_rev"
     cfile = repo_dir / DEFAULT_CONTENT_PATH
     cfile.parent.mkdir(parents=True)
     cfile.write_text(base.content.canonical_json(), encoding="utf-8")
 
-    # Simulate a buggy/stale merge retaining a revoked ID
+    # Simulate a buggy/stale merge retaining a revoked ID from the real baseline fixture
     import careeros.portfolio.service as svc
 
-    monkeypatch.setattr(svc, "_derive_revoked_entity_ids", lambda *_, **__: {"proj_alpha01"})
+    monkeypatch.setattr(svc, "_derive_revoked_entity_ids", lambda *_, **__: {revoked_id})
     monkeypatch.setattr(
         svc,
         "plan_three_way_changes",
@@ -284,20 +289,145 @@ def test_fix002_reconcile_blocks_if_revoked_entity_retained(
         current_source_revision="rev_head_010",
     )
     assert cp is not None and pp is None
-    assert "revoked_retained:proj_alpha01" in errs
+    assert f"revoked_retained:{revoked_id}" in errs
+
+
+def test_fix006_real_authorization_distinguishes_revocation_vs_unverified(
+    tmp_path: Path,
+) -> None:
+    snap = build_synthetic_cv_snapshot()
+    base = build_synthetic_portfolio_baseline()
+    repo_dir = tmp_path / "repo_real_auth"
+    cfile = repo_dir / DEFAULT_CONTENT_PATH
+    cfile.parent.mkdir(parents=True)
+
+    # 1. Missing/stale approval on project & cert -> revoked (no mock!)
+    proj_unauth = ProjectRecord(
+        id="proj_noap1",
+        title="Unapproved",
+        excluded=True,  # excluded alone is NOT revocation; missing approval IS
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    proj_excl_ok = ProjectRecord(
+        id="proj_exok1",
+        title="Excluded But Approved",
+        excluded=True,
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    cert_exp = CertificationRecord(
+        id="cert_exps1",
+        title="Expired Cert",
+        issuer="Guild",
+        issue_date=date(2024, 1, 1),
+        expiry_date=_EVAL - timedelta(days=1),
+        verification_state=VerificationState.OWNER_CONFIRMED,
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    content_rev = PortfolioContent(
+        projects=[
+            PortfolioProject(id="proj_noap1", title="Unapproved", summary="S"),
+            PortfolioProject(id="proj_exok1", title="Excluded But Approved", summary="S"),
+        ],
+        certifications=[PortfolioCertification(id="cert_exps1", title="Expired Cert", issuer="G")],
+    )
+    base_rev = base.model_copy(
+        update={"content": content_rev, "content_digest": content_rev.compute_digest()}
+    )
+    cfile.write_text(content_rev.canonical_json(), encoding="utf-8")
+    snap_rev = snap.model_copy(
+        update={
+            "projects": [*snap.projects, proj_unauth, proj_excl_ok],
+            "certifications": [cert_exp],
+            "approvals": [
+                *snap.approvals,
+                _appr("appr_exok1", proj_excl_ok, proj_excl_ok.id),
+                _appr("appr_cexp1", cert_exp, cert_exp.id),
+            ],
+        }
+    )
+    cp_rev, pp_rev, errs_rev = reconcile_portfolio_candidate(
+        snapshot=snap_rev,
+        repo_root=repo_dir,
+        baseline=base_rev,
+        evaluation_date=_EVAL,
+        current_source_revision="rev_auth_001",
+    )
+    assert errs_rev == [] and cp_rev is not None and pp_rev is not None
+    # proj_noap1 (missing approval) & cert_exps1 (expired) removed; excluded-but-approved preserved
+    assert [p.id for p in cp_rev.merged_content.projects] == ["proj_exok1"]
+    assert cp_rev.merged_content.certifications == []
+
+    # 2. Temporary unavailable repository fails closed WITHOUT destructive deletion
+    proj_unav = ProjectRecord(
+        id="proj_rtemp1",
+        title="Temp Repo",
+        repo_ids=["repo_temp1"],
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    repo_temp = RepositoryRecord(
+        id="repo_temp1",
+        github_node_id="R_kgDOtemp1",
+        name="temp",
+        default_branch="main",
+        visibility="public",
+        availability_status="unconfirmed",
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    content_temp = PortfolioContent(
+        projects=[PortfolioProject(id="proj_rtemp1", title="Temp Repo", summary="S")]
+    )
+    base_temp = base.model_copy(
+        update={"content": content_temp, "content_digest": content_temp.compute_digest()}
+    )
+    cfile.write_text(content_temp.canonical_json(), encoding="utf-8")
+    snap_temp = snap.model_copy(
+        update={
+            "repositories": [*snap.repositories, repo_temp],
+            "projects": [*snap.projects, proj_unav],
+            "approvals": [*snap.approvals, _appr("appr_rtmp1", proj_unav, proj_unav.id)],
+        }
+    )
+    cp_t, pp_t, errs_t = reconcile_portfolio_candidate(
+        snapshot=snap_temp,
+        repo_root=repo_dir,
+        baseline=base_temp,
+        evaluation_date=_EVAL,
+        current_source_revision="rev_auth_002",
+    )
+    assert cp_t is None and pp_t is None
+    assert errs_t == ["repo_availability_unverified:proj_rtemp1"]
 
 
 @pytest.mark.parametrize(
     ("dp", "allow", "expected"),
     [
-        ("", None, False),
-        ("C:/evil.pdf", None, False),
-        ("/abs/cv.pdf", None, False),
-        ("assets\\cv.pdf", None, False),
-        ("../cv.pdf", None, False),
-        ("assets/cv\n.pdf", None, False),
-        ("assets/%2e%2e/cv.pdf", None, False),
-        ("assets/cv.txt", None, False),
+        ("", DEFAULT_PUBLIC_CV_PATH, False),
+        (DEFAULT_PUBLIC_CV_PATH, None, False),
+        (DEFAULT_PUBLIC_CV_PATH, "", False),
+        ("C:/evil.pdf", "C:/evil.pdf", False),
+        ("/abs/cv.pdf", "/abs/cv.pdf", False),
+        ("\\\\server\\share\\cv.pdf", "\\\\server\\share\\cv.pdf", False),
+        ("assets\\cv.pdf", "assets\\cv.pdf", False),
+        ("../cv.pdf", "../cv.pdf", False),
+        ("assets/cv\n.pdf", "assets/cv\n.pdf", False),
+        ("assets/%2e%2e/cv.pdf", "assets/%2e%2e/cv.pdf", False),
+        ("assets/cv.txt", "assets/cv.txt", False),
+        ("https://evil.example/cv.pdf", "https://evil.example/cv.pdf", False),
         ("assets/other.pdf", "assets/public_cv.pdf", False),
         ("assets/public_cv.pdf", "assets/public_cv.pdf", True),
     ],
@@ -399,24 +529,33 @@ def test_group_a_composition_ranking_and_cv_auth_blockers() -> None:
     cv_meta = PortfolioPublicCV(artifact_id="cvpub_001", sha256=_SHA_A, version="1.0.0")
     assert compose_public_portfolio_content(
         snap, evaluation_date=_EVAL, public_cv=cv_meta
+    ).blockers == ["public_cv_invalid_download_path"]
+    assert compose_public_portfolio_content(
+        snap,
+        evaluation_date=_EVAL,
+        public_cv=cv_meta,
+        allowed_download_path=cv_meta.download_path,
     ).blockers == ["public_cv_missing_render_authorization"]
     assert compose_public_portfolio_content(
         snap,
         evaluation_date=_EVAL,
         public_cv=cv_meta,
         cv_render_result=_valid_render_result(status="blocked"),
+        allowed_download_path=cv_meta.download_path,
     ).blockers == ["public_cv_unauthorized_render_result"]
     assert compose_public_portfolio_content(
         snap,
         evaluation_date=_EVAL,
         public_cv=cv_meta,
         cv_render_result=_valid_render_result(with_pdf=False),
+        allowed_download_path=cv_meta.download_path,
     ).blockers == ["public_cv_missing_pdf_artifact"]
     assert compose_public_portfolio_content(
         snap,
         evaluation_date=_EVAL,
         public_cv=cv_meta,
         cv_render_result=_valid_render_result(sha=_SHA_B),
+        allowed_download_path=cv_meta.download_path,
     ).blockers == ["public_cv_digest_mismatch"]
     assert compose_public_portfolio_content(
         snap,
@@ -424,6 +563,7 @@ def test_group_a_composition_ranking_and_cv_auth_blockers() -> None:
         public_cv=cv_meta,
         cv_render_result=_valid_render_result(sha=_SHA_A),
         public_cv_bytes=b"tampered",
+        allowed_download_path=cv_meta.download_path,
     ).blockers == ["public_cv_bytes_digest_mismatch"]
 
 
@@ -688,7 +828,7 @@ def test_group_a_composition_entity_exclusions_and_education_present() -> None:
 
 
 def test_group_b_discovery_edges_and_errors(tmp_path: Path) -> None:
-    cfg = AdapterConfig(max_content_bytes=64)
+    cfg = AdapterConfig(max_content_bytes=1024)
     big = tmp_path / "big.json"
     big.write_text("x" * 100, encoding="utf-8")
     with pytest.raises(ValueError, match="byte limit"):
@@ -726,9 +866,9 @@ def test_group_b_discovery_edges_and_errors(tmp_path: Path) -> None:
     p_dir = tmp_path / "pres_over"
     p_app = p_dir / "src" / "App.tsx"
     p_app.parent.mkdir(parents=True)
-    p_app.write_text("z" * 120, encoding="utf-8")
+    p_app.write_text("z" * 2048, encoding="utf-8")
     man_ov = discover_portfolio_adapter(
-        p_dir, AdapterConfig(presentation_paths=["src/App.tsx"], max_content_bytes=64)
+        p_dir, AdapterConfig(presentation_paths=["src/App.tsx"], max_content_bytes=1024)
     )
     assert "presentation_file_unreadable_or_oversized" in man_ov.issues
 
@@ -737,9 +877,7 @@ def test_group_b_discovery_edges_and_errors(tmp_path: Path) -> None:
     tsx_f = tsx_dir / "src" / "components" / "Projects.tsx"
     tsx_f.parent.mkdir(parents=True)
     tsx_f.write_text("export const p = [];", encoding="utf-8")
-    assert (
-        discover_portfolio_adapter(tsx_dir).status == AdapterStatus.UNSUPPORTED_HARDCODED_TSX
-    )
+    assert discover_portfolio_adapter(tsx_dir).status == AdapterStatus.UNSUPPORTED_HARDCODED_TSX
 
     # Moved content file
     moved_dir = tmp_path / "moved"
@@ -748,7 +886,7 @@ def test_group_b_discovery_edges_and_errors(tmp_path: Path) -> None:
     m_file.write_text("{}", encoding="utf-8")
     assert discover_portfolio_adapter(moved_dir).status == AdapterStatus.MOVED_CONTENT_FILE
 
-    # Invalid JSON / UTF-8 / schema_version / ValidationError
+    # Invalid JSON / UTF-8 / schema_version / ValidationError under canonical schema
     bad_dir = tmp_path / "bad_content"
     bc = bad_dir / DEFAULT_CONTENT_PATH
     bc.parent.mkdir(parents=True)
@@ -756,8 +894,19 @@ def test_group_b_discovery_edges_and_errors(tmp_path: Path) -> None:
     assert discover_portfolio_adapter(bad_dir).status == AdapterStatus.INVALID_CONTENT
     bc.write_text('{"schema_version":"999.0"}', encoding="utf-8")
     assert discover_portfolio_adapter(bad_dir).status == AdapterStatus.CONTRACT_CHANGED
-    bc.write_text('{"schema_version":"1.0","projects":"not_a_list"}', encoding="utf-8")
+    bc.write_text(
+        f'{{"schema_version":"{PORTFOLIO_SCHEMA_VERSION}","projects":"not_a_list"}}',
+        encoding="utf-8",
+    )
     assert discover_portfolio_adapter(bad_dir).status == AdapterStatus.INVALID_CONTENT
+    assert discover_portfolio_adapter(bad_dir).issues == ["content_schema_validation_failed"]
+
+    # Oversized content file
+    big_dir = tmp_path / "big_content"
+    big_c = big_dir / DEFAULT_CONTENT_PATH
+    big_c.parent.mkdir(parents=True)
+    big_c.write_text("{" + (" " * 2048) + "}", encoding="utf-8")
+    assert discover_portfolio_adapter(big_dir, cfg).status == AdapterStatus.INVALID_CONTENT
 
 
 # ---------------------------------------------------------------------------
@@ -771,9 +920,7 @@ def test_group_c_merge_ownership_and_conflicts() -> None:
     c_new = base.content.model_copy(
         update={
             "achievements": [
-                PortfolioAchievement(
-                    id="ach_new01", title="Hackathon", summary="Desc", year=2026
-                )
+                PortfolioAchievement(id="ach_new01", title="Hackathon", summary="Desc", year=2026)
             ]
         }
     )
@@ -796,11 +943,23 @@ def test_group_c_merge_ownership_and_conflicts() -> None:
     assert p_sh.status == "awaiting_approval"
     assert any(c.reason == ConflictReason.SHARED_REVIEW_REQUIRED for c in p_sh.conflicts)
 
+    # Scenario A: unapproved new achievement must not be added when SHARED_REVIEW fields unapproved
+    p_om_unapp = plan_three_way_changes(
+        baseline_a=base,
+        current_b=base.content,
+        proposal_c=c_new,
+        ownership_overrides={"achievements.summary": OwnershipPolicy.OWNER_MANAGED},
+    )
+    assert p_om_unapp.status == "awaiting_approval"
+    assert p_om_unapp.merged_content.achievements == []
+
+    # Scenario B: authorized new achievement still keeps OWNER_MANAGED summary as None
     p_om = plan_three_way_changes(
         baseline_a=base,
         current_b=base.content,
         proposal_c=c_new,
         ownership_overrides={"achievements.summary": OwnershipPolicy.OWNER_MANAGED},
+        owner_approved_shared=True,
     )
     assert p_om.merged_content.achievements[0].summary is None
 
@@ -904,7 +1063,7 @@ def test_group_c_merge_ownership_and_conflicts() -> None:
         proposal_c=base.content.model_copy(update={"public_cv": cv_c}),
         ownership_overrides={"public_cv": OwnershipPolicy.OWNER_MANAGED},
     )
-    assert p_cv_own.merged_content.public_cv is None
+    assert p_cv_own.merged_content.public_cv == base.content.public_cv
 
 
 # ---------------------------------------------------------------------------
@@ -1062,9 +1221,11 @@ def test_group_d_patching_blockers_and_apply_guards(tmp_path: Path) -> None:
             isolated_root=sym_iso, config=cfg, patch_plan=pp_ready, change_plan=plan_ready
         )
 
-    # Oversized current target file
-    real_sha = f"sha256:{hashlib.sha256(ex_file.read_bytes()).hexdigest()}"
-    small_cfg = AdapterConfig(max_content_bytes=4)
+    # Oversized current target file (> 1024-byte valid AdapterConfig limit)
+    oversized_bytes = ("x" * 2048).encode("utf-8")
+    ex_file.write_bytes(oversized_bytes)
+    real_sha = f"sha256:{hashlib.sha256(oversized_bytes).hexdigest()}"
+    small_cfg = AdapterConfig(max_content_bytes=1024)
     pp_small = pp_ready.model_copy(
         update={
             "operations": [
@@ -1076,6 +1237,7 @@ def test_group_d_patching_blockers_and_apply_guards(tmp_path: Path) -> None:
         apply_patch_in_isolated_dir(
             isolated_root=ex_dir, config=small_cfg, patch_plan=pp_small, change_plan=plan_ready
         )
+    assert ex_file.read_bytes() == oversized_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -1148,3 +1310,133 @@ def test_group_e_service_validation_and_reconcile_guards(tmp_path: Path) -> None
     )
     assert cp_b is None and pp_b is None
     assert errs_b == ["public_cv_missing_render_authorization"]
+
+
+def test_group_b_c_d_extra_branch_coverage(tmp_path: Path) -> None:
+    # discovery.py: content file symlink & unreadable/missing root & valid extract
+    sym_dir = tmp_path / "sym_content"
+    cf = sym_dir / DEFAULT_CONTENT_PATH
+    cf.parent.mkdir(parents=True)
+    ext = tmp_path / "outside.json"
+    ext.write_text('{"schema_version":"1.0.0"}', encoding="utf-8")
+    cf.symlink_to(ext)
+    assert discover_portfolio_adapter(sym_dir).status == AdapterStatus.INVALID_CONTENT
+
+    # discovery.py: moved file search inside src/ ignores symlinks & finds moved JSON
+    # merge.py: new entity with display_order/image_ref OWNER_MANAGED & existing SHARED_REVIEW
+    base = build_synthetic_portfolio_baseline()
+    c_new_proj = base.content.model_copy(
+        update={
+            "projects": [
+                *base.content.projects,
+                PortfolioProject(
+                    id="proj_new02",
+                    title="New Proj",
+                    summary="Fresh project summary.",
+                    image_ref="/images/auto.png",
+                    display_order=1,
+                ),
+            ]
+        }
+    )
+    p_new_proj = plan_three_way_changes(
+        baseline_a=base,
+        current_b=base.content,
+        proposal_c=c_new_proj,
+        owner_approved_shared=True,
+    )
+    added = next(p for p in p_new_proj.merged_content.projects if p.id == "proj_new02")
+    assert added.image_ref is None
+    assert added.display_order == 100
+
+    # merge.py: existing field SHARED_REVIEW_REQUIRED without approval
+    c_sum = base.content.model_copy(
+        update={
+            "projects": [
+                base.content.projects[0].model_copy(update={"summary": "Proposed summary."}),
+                base.content.projects[1],
+            ]
+        }
+    )
+    p_sh_ex = plan_three_way_changes(
+        baseline_a=base,
+        current_b=base.content,
+        proposal_c=c_sum,
+        ownership_overrides={"projects.summary": OwnershipPolicy.SHARED_REVIEW},
+        owner_approved_shared=False,
+    )
+    assert p_sh_ex.status == "awaiting_approval"
+    assert any(c.reason == ConflictReason.SHARED_REVIEW_REQUIRED for c in p_sh_ex.conflicts)
+
+    # merge.py: existing field manual deletion preserved (A had image_ref, B cleared to None)
+    b_del_img = base.content.model_copy(
+        update={
+            "projects": [
+                base.content.projects[0].model_copy(update={"image_ref": None}),
+                base.content.projects[1],
+            ]
+        }
+    )
+    c_img = base.content.model_copy(
+        update={
+            "projects": [
+                base.content.projects[0].model_copy(update={"image_ref": "/images/new.png"}),
+                base.content.projects[1],
+            ]
+        }
+    )
+    p_del = plan_three_way_changes(baseline_a=base, current_b=b_del_img, proposal_c=c_img)
+    assert p_del.merged_content.projects[0].image_ref is None
+
+    # patching.py: symlink ancestor inside isolated root rejected
+    iso_dir = tmp_path / "iso_sym"
+    iso_cf = iso_dir / DEFAULT_CONTENT_PATH
+    iso_cf.parent.mkdir(parents=True)
+    iso_cf.symlink_to(ext)
+    plan_ready = plan_three_way_changes(baseline_a=base, current_b=base.content, proposal_c=c_sum)
+    pp = plan_content_patch(
+        config=AdapterConfig(),
+        baseline=base,
+        change_plan=plan_ready,
+        current_content_digest=base.content_digest,
+        current_source_revision="rev_sym",
+        current_ownership_digest=compute_ownership_policy_digest(),
+        current_file_digest=f"sha256:{'a' * 64}",
+    )
+    with pytest.raises(ValueError, match="symlink"):
+        apply_patch_in_isolated_dir(
+            isolated_root=iso_dir,
+            config=AdapterConfig(),
+            patch_plan=pp,
+            change_plan=plan_ready,
+        )
+
+    # patching.py: blocked change_plan & awaiting_approval change_plan
+    assert (
+        plan_content_patch(
+            config=AdapterConfig(),
+            baseline=base,
+            change_plan=p_sh_ex,
+            current_content_digest=base.content_digest,
+            current_source_revision="rev_aw",
+            current_ownership_digest=compute_ownership_policy_digest(),
+            current_file_digest=f"sha256:{'a' * 64}",
+        ).status
+        == "blocked"
+    )
+    # patching.py: apply rejects merged_content digest mismatch
+    with pytest.raises(ValueError, match="merged content digest mismatch"):
+        apply_patch_in_isolated_dir(
+            isolated_root=tmp_path,
+            config=AdapterConfig(),
+            patch_plan=pp,
+            change_plan=plan_ready.model_copy(update={"merged_content": base.content}),
+        )
+    # patching.py: apply rejects tampered ChangePlan.plan_digest
+    with pytest.raises(ValueError, match="digest does not match"):
+        apply_patch_in_isolated_dir(
+            isolated_root=tmp_path,
+            config=AdapterConfig(),
+            patch_plan=pp,
+            change_plan=plan_ready.model_copy(update={"plan_digest": _SHA_B}),
+        )

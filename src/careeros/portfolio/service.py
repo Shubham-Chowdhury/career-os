@@ -5,8 +5,14 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+from careeros.certificates.lifecycle import assess_certificate_lifecycle
+from careeros.certificates.models import (
+    CertificateLifecycleStatus,
+    CertificateProcessingPolicy,
+)
 from careeros.cv.eligibility import (
     index_approvals_by_target,
+    is_evidence_valid,
     is_safe_https_url,
     verify_destination_approval,
 )
@@ -37,6 +43,8 @@ from careeros.portfolio.models import (
 from careeros.portfolio.ownership import compute_ownership_policy_digest
 from careeros.portfolio.patching import plan_content_patch
 from careeros.ranking.models import RankingResult
+
+_CERT_POLICY = CertificateProcessingPolicy()
 
 
 def _is_safe_local_image_ref(raw_ref: str | None) -> bool:
@@ -87,16 +95,19 @@ def validate_portfolio_content(
     return not errors, sorted(set(errors))
 
 
-def _derive_revoked_entity_ids(
+def _derive_entity_authorization_state(
     snapshot: KnowledgeSnapshot,
     *,
     baseline: BaselineSnapshot,
     current_b: PortfolioContent,
-) -> set[str]:
-    """Derive confirmed revoked/disqualified managed entity IDs from canonical state (FIX-001)."""
+    evaluation_date: date | None = None,
+) -> tuple[set[str], list[str]]:
+    """Classify revoked entities vs unverified availability (FIX-006)."""
     revoked: set[str] = set()
+    unverified_blockers: list[str] = []
     approvals = index_approvals_by_target(snapshot.approvals)
     repos_by_id = {r.id: r for r in snapshot.repositories}
+    evidence_by_id = {e.id: e for e in snapshot.evidence}
     candidate_ids: set[str] = set()
     for items in (
         baseline.content.projects,
@@ -116,23 +127,26 @@ def _derive_revoked_entity_ids(
     for proj in snapshot.projects:
         if proj.id not in candidate_ids:
             continue
-        appr = approvals.get((proj.id, PublicationDestination.PUBLIC_PORTFOLIO))
+        appr = verify_destination_approval(
+            proj, proj.id, PublicationDestination.PUBLIC_PORTFOLIO, approvals
+        )
         if (
             proj.archived
-            or proj.excluded
             or proj.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
-            or (appr is not None and appr.decision != "approved")
+            or appr is None
         ):
             revoked.add(proj.id)
             continue
         for rid in proj.repo_ids:
             repo = repos_by_id.get(rid)
+            if repo is None or repo.availability_status != "observed":
+                # Temporary unavailability or missing inventory must not auto-delete
+                unverified_blockers.append(f"repo_availability_unverified:{proj.id}")
+                continue
             if (
-                repo is None
-                or repo.archived
+                repo.archived
                 or repo.visibility != "public"
                 or repo.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
-                or repo.availability_status != "observed"
             ):
                 revoked.add(proj.id)
                 break
@@ -140,14 +154,33 @@ def _derive_revoked_entity_ids(
     for cert in snapshot.certifications:
         if cert.id not in candidate_ids:
             continue
-        appr = approvals.get((cert.id, PublicationDestination.PUBLIC_PORTFOLIO))
+        appr = verify_destination_approval(
+            cert, cert.id, PublicationDestination.PUBLIC_PORTFOLIO, approvals
+        )
+        cert_ev_invalid = bool(cert.evidence_ids) and not all(
+            (ev := evidence_by_id.get(eid)) is not None
+            and ev.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+            and is_evidence_valid(ev)
+            for eid in cert.evidence_ids
+        )
+        is_expired = (
+            evaluation_date is not None
+            and assess_certificate_lifecycle(
+                cert.expiry_date,
+                evaluation_date=evaluation_date,
+                expiring_soon_days=_CERT_POLICY.expiring_soon_days,
+            ).status
+            == CertificateLifecycleStatus.EXPIRED
+        )
         if (
             cert.archived
             or cert.superseded_by is not None
             or cert.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
             or cert.verification_state
             in (VerificationState.DISPUTED, VerificationState.REVOKED, VerificationState.UNKNOWN)
-            or (appr is not None and appr.decision != "approved")
+            or appr is None
+            or cert_ev_invalid
+            or is_expired
         ):
             revoked.add(cert.id)
 
@@ -157,7 +190,18 @@ def _derive_revoked_entity_ids(
         appr = verify_destination_approval(
             sk, sk.id, PublicationDestination.PUBLIC_PORTFOLIO, approvals
         )
-        if sk.archived or sk.privacy_tier != PrivacyClassification.PUBLIC_APPROVED or appr is None:
+        sk_ev_invalid = bool(sk.evidence_ids) and not any(
+            (ev := evidence_by_id.get(eid)) is not None
+            and ev.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+            and is_evidence_valid(ev)
+            for eid in sk.evidence_ids
+        )
+        if (
+            sk.archived
+            or sk.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+            or appr is None
+            or sk_ev_invalid
+        ):
             revoked.add(sk.id)
 
     for ach in snapshot.achievements:
@@ -186,6 +230,23 @@ def _derive_revoked_entity_ids(
         ):
             revoked.add(edu.id)
 
+    return revoked, sorted(set(unverified_blockers))
+
+
+def _derive_revoked_entity_ids(
+    snapshot: KnowledgeSnapshot,
+    *,
+    baseline: BaselineSnapshot,
+    current_b: PortfolioContent,
+    evaluation_date: date | None = None,
+) -> set[str]:
+    """Derive confirmed revoked/disqualified managed entity IDs from canonical state (FIX-006)."""
+    revoked, _ = _derive_entity_authorization_state(
+        snapshot,
+        baseline=baseline,
+        current_b=current_b,
+        evaluation_date=evaluation_date,
+    )
     return revoked
 
 
@@ -236,7 +297,20 @@ def reconcile_portfolio_candidate(
     if not valid_ok:
         return None, None, val_errs
 
-    revoked_ids = _derive_revoked_entity_ids(snapshot, baseline=baseline, current_b=current_b)
+    revoked_ids = _derive_revoked_entity_ids(
+        snapshot,
+        baseline=baseline,
+        current_b=current_b,
+        evaluation_date=evaluation_date,
+    )
+    _, unverified_blockers = _derive_entity_authorization_state(
+        snapshot,
+        baseline=baseline,
+        current_b=current_b,
+        evaluation_date=evaluation_date,
+    )
+    if unverified_blockers:
+        return None, None, unverified_blockers
     change_plan = plan_three_way_changes(
         baseline_a=baseline,
         current_b=current_b,

@@ -200,7 +200,11 @@ def test_fix007_public_cv_requires_validation_and_safe_path() -> None:
         rendered_at=ts,
     )
     r_noval = compose_public_portfolio_content(
-        snap, evaluation_date=date(2026, 12, 20), public_cv=cv_meta, cv_render_result=no_val_res
+        snap,
+        evaluation_date=date(2026, 12, 20),
+        public_cv=cv_meta,
+        cv_render_result=no_val_res,
+        allowed_download_path=cv_meta.download_path,
     )
     assert r_noval.status == "blocked"
     assert r_noval.blockers == ["public_cv_missing_or_invalid_validation_report"]
@@ -216,7 +220,11 @@ def test_fix007_public_cv_requires_validation_and_safe_path() -> None:
         }
     )
     r_unv = compose_public_portfolio_content(
-        snap, evaluation_date=date(2026, 12, 20), public_cv=cv_meta, cv_render_result=unver_res
+        snap,
+        evaluation_date=date(2026, 12, 20),
+        public_cv=cv_meta,
+        cv_render_result=unver_res,
+        allowed_download_path=cv_meta.download_path,
     )
     assert r_unv.status == "blocked" and r_unv.blockers == ["public_cv_page_count_unverified"]
 
