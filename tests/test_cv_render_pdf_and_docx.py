@@ -160,7 +160,7 @@ def test_group_b_real_typst_pdf_and_error_paths(tmp_path: Path) -> None:
         }
     )
     with (
-        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.13.1"),
+        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.14.2"),
         patch("careeros.cv.render_pdf.shutil.which", return_value="/usr/local/bin/typst"),
         pytest.raises(CVRenderingError) as exc_in,
     ):
@@ -169,7 +169,7 @@ def test_group_b_real_typst_pdf_and_error_paths(tmp_path: Path) -> None:
 
     # Compile timeout, OSError, non-zero exit, missing/empty output
     with (
-        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.13.1"),
+        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.14.2"),
         patch("careeros.cv.render_pdf.shutil.which", return_value="/usr/local/bin/typst"),
         patch(
             "careeros.cv.render_pdf.subprocess.run",
@@ -181,7 +181,7 @@ def test_group_b_real_typst_pdf_and_error_paths(tmp_path: Path) -> None:
     assert exc_to.value.code == "PDF_RENDER_TIMEOUT"
 
     with (
-        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.13.1"),
+        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.14.2"),
         patch("careeros.cv.render_pdf.shutil.which", return_value="/usr/local/bin/typst"),
         patch("careeros.cv.render_pdf.subprocess.run", side_effect=OSError("no exec")),
         pytest.raises(CVRenderingError) as exc_os,
@@ -190,7 +190,7 @@ def test_group_b_real_typst_pdf_and_error_paths(tmp_path: Path) -> None:
     assert exc_os.value.code == "PDF_RENDER_ERROR"
 
     with (
-        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.13.1"),
+        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.14.2"),
         patch("careeros.cv.render_pdf.shutil.which", return_value="/usr/local/bin/typst"),
         patch(
             "careeros.cv.render_pdf.subprocess.run",
@@ -202,7 +202,7 @@ def test_group_b_real_typst_pdf_and_error_paths(tmp_path: Path) -> None:
     assert exc_cmp.value.code == "PDF_COMPILE_FAILED"
 
     with (
-        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.13.1"),
+        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.14.2"),
         patch("careeros.cv.render_pdf.shutil.which", return_value="/usr/local/bin/typst"),
         patch(
             "careeros.cv.render_pdf.subprocess.run",

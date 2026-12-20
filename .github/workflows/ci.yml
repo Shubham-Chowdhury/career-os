@@ -37,20 +37,31 @@ jobs:
           pdftoppm -v
           libreoffice --version
 
-      - name: Install pinned Typst v0.13.1 binary (SHA-256 verified)
+      - name: Install pinned Typst v0.14.2 binary (SHA-256 & size verified)
         id: install_typst
         run: |
-          TYPST_VERSION="0.13.1"
+          TYPST_VERSION="0.14.2"
           TYPST_ARCHIVE="typst-x86_64-unknown-linux-musl.tar.xz"
-          TYPST_SHA256="a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c"
+          TYPST_SIZE="15877252"
+          TYPST_SHA256="a6044cbad2a954deb921167e257e120ac0a16b20339ec01121194ff9d394996d"
           curl -fsSL \
             "https://github.com/typst/typst/releases/download/v${TYPST_VERSION}/${TYPST_ARCHIVE}" \
             -o "/tmp/${TYPST_ARCHIVE}"
+          ACTUAL_SIZE="$(stat -c%s "/tmp/${TYPST_ARCHIVE}")"
+          if [ "${ACTUAL_SIZE}" != "${TYPST_SIZE}" ]; then
+            echo "Typst archive size mismatch: expected ${TYPST_SIZE}, got ${ACTUAL_SIZE}"
+            exit 1
+          fi
           echo "${TYPST_SHA256}  /tmp/${TYPST_ARCHIVE}" | sha256sum -c -
           tar -xJf "/tmp/${TYPST_ARCHIVE}" -C /tmp
           sudo install -m 0755 "/tmp/typst-x86_64-unknown-linux-musl/typst" /usr/local/bin/typst
           rm -rf "/tmp/${TYPST_ARCHIVE}" "/tmp/typst-x86_64-unknown-linux-musl"
-          typst --version
+          INSTALLED_VERSION="$(typst --version)"
+          echo "${INSTALLED_VERSION}"
+          echo "${INSTALLED_VERSION}" | grep -Eq "^typst ${TYPST_VERSION}(\s|$)" || {
+            echo "Unexpected Typst version: ${INSTALLED_VERSION}"
+            exit 1
+          }
 
       - name: Build isolated certificate worker container image
         id: build_cert_worker
