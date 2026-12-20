@@ -91,7 +91,7 @@ def compute_ownership_policy_digest(
     """Compute canonical SHA-256 digest of the active ownership policy map."""
     effective: dict[str, str] = {k: v.value for k, v in DEFAULT_FIELD_OWNERSHIP.items()}
     if overrides:
-        for k, v in overrides.items():
+        for k in overrides:
             effective[k] = resolve_ownership(k, overrides).value
     encoded = json.dumps(effective, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"

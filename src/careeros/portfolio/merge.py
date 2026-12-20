@@ -23,6 +23,112 @@ class _AbsentSentinel:
 _ABSENT = _AbsentSentinel()
 
 
+def _reconcile_new_entity(
+    *,
+    collection_name: str,
+    entity_id: str,
+    ec: dict[str, Any],
+    ownership_overrides: dict[str, OwnershipPolicy] | None,
+    changes: list[FieldChange],
+    conflicts: list[ConflictRecord],
+    owner_approved_shared: bool,
+) -> dict[str, Any] | None:
+    """Evaluate field-level ownership on every newly proposed entity (F-059)."""
+    out: dict[str, Any] = {"id": entity_id}
+    blocked = False
+    for fname in sorted(set(ec.keys()) - {"id"}):
+        field_key = f"{collection_name}.{fname}"
+        policy = resolve_ownership(field_key, ownership_overrides)
+        val = ec[fname]
+
+        if policy == OwnershipPolicy.IMMUTABLE:
+            if val is not None:
+                conflicts.append(
+                    ConflictRecord(
+                        entity_kind=collection_name,
+                        entity_id=entity_id,
+                        field_path=field_key,
+                        reason=ConflictReason.IMMUTABLE_FIELD_BLOCKED,
+                        ownership=policy,
+                        detail="New entity attempted to set IMMUTABLE field.",
+                    )
+                )
+                blocked = True
+            continue
+
+        if policy == OwnershipPolicy.PRIVATE_ONLY:
+            if val is not None:
+                conflicts.append(
+                    ConflictRecord(
+                        entity_kind=collection_name,
+                        entity_id=entity_id,
+                        field_path=field_key,
+                        reason=ConflictReason.PRIVATE_ONLY_FIELD_BLOCKED,
+                        ownership=policy,
+                        detail="New entity attempted to export PRIVATE_ONLY field.",
+                    )
+                )
+                blocked = True
+            continue
+
+        if policy == OwnershipPolicy.SHARED_REVIEW and not owner_approved_shared:
+            if val is not None:
+                conflicts.append(
+                    ConflictRecord(
+                        entity_kind=collection_name,
+                        entity_id=entity_id,
+                        field_path=field_key,
+                        reason=ConflictReason.SHARED_REVIEW_REQUIRED,
+                        ownership=policy,
+                        detail="New SHARED_REVIEW entity field requires explicit owner approval.",
+                    )
+                )
+                changes.append(
+                    FieldChange(
+                        entity_kind=collection_name,
+                        entity_id=entity_id,
+                        field_path=field_key,
+                        ownership=policy,
+                        action="conflict",
+                        reason="new_entity_shared_review_required",
+                        baseline_present=False,
+                        current_present=False,
+                        proposal_present=True,
+                    )
+                )
+                blocked = True
+            continue
+
+        if policy == OwnershipPolicy.OWNER_MANAGED:
+            # Never silently select owner-managed visual assets or ordering for a new entity
+            if fname == "image_ref":
+                out[fname] = None
+            elif fname == "display_order":
+                out[fname] = 100
+            elif fname == "summary" and collection_name == "achievements":
+                out[fname] = None
+            continue
+
+        out[fname] = val
+        changes.append(
+            FieldChange(
+                entity_kind=collection_name,
+                entity_id=entity_id,
+                field_path=field_key,
+                ownership=policy,
+                action="apply",
+                reason="new_entity_field_applied",
+                baseline_present=False,
+                current_present=False,
+                proposal_present=True,
+            )
+        )
+
+    if blocked:
+        return None
+    return out
+
+
 def _reconcile_value(
     *,
     entity_kind: str,
@@ -275,13 +381,14 @@ def _reconcile_collection(
     changes: list[FieldChange],
     conflicts: list[ConflictRecord],
     owner_approved_shared: bool,
+    complete_inventory: bool,
+    revoked_entity_ids: set[str],
 ) -> list[dict[str, Any]]:
     """Reconcile a list of entities strictly by stable `id` (never array index)."""
     map_a = {str(x["id"]): x for x in items_a}
     map_b = {str(x["id"]): x for x in items_b}
     map_c = {str(x["id"]): x for x in items_c}
 
-    # Preserve owner's ordering from B first, then append newly proposed IDs from C
     ordered_ids: list[str] = list(map_b.keys())
     for cid in map_c:
         if cid not in map_b:
@@ -321,26 +428,60 @@ def _reconcile_collection(
                 )
             continue
 
-        # New entity added in C (not in A or B)
+        # New entity added in C (not in A or B) -> enforce field-level ownership (F-059)
         if ea is None and eb is None and ec is not None:
-            changes.append(
-                FieldChange(
-                    entity_kind=collection_name,
-                    entity_id=eid,
-                    field_path=f"{collection_name}.{eid}",
-                    ownership=OwnershipPolicy.CAREEROS_MANAGED,
-                    action="apply",
-                    reason="new_entity_proposed",
-                    baseline_present=False,
-                    current_present=False,
-                    proposal_present=True,
-                )
+            new_ent = _reconcile_new_entity(
+                collection_name=collection_name,
+                entity_id=eid,
+                ec=ec,
+                ownership_overrides=ownership_overrides,
+                changes=changes,
+                conflicts=conflicts,
+                owner_approved_shared=owner_approved_shared,
             )
-            merged.append(dict(ec))
+            if new_ent is not None:
+                merged.append(new_ent)
             continue
 
-        # Owner-only entity in B (absent in C) -> preserve untouched
+        # Present in B, absent in C -> distinguish revocation, incomplete scan, vs owner (F-060)
         if eb is not None and ec is None:
+            if eid in revoked_entity_ids:
+                if ea is not None and eb != ea:
+                    conflicts.append(
+                        ConflictRecord(
+                            entity_kind=collection_name,
+                            entity_id=eid,
+                            field_path=f"{collection_name}.{eid}",
+                            reason=ConflictReason.UNAUTHORIZED_OR_UNKNOWN_DATA,
+                            ownership=OwnershipPolicy.CAREEROS_MANAGED,
+                            detail="Revoked entity was manually edited; escalated for review.",
+                        )
+                    )
+                changes.append(
+                    FieldChange(
+                        entity_kind=collection_name,
+                        entity_id=eid,
+                        field_path=f"{collection_name}.{eid}",
+                        ownership=OwnershipPolicy.CAREEROS_MANAGED,
+                        action="apply",
+                        reason="revoked_entity_removed",
+                        baseline_present=ea is not None,
+                        current_present=True,
+                        proposal_present=False,
+                    )
+                )
+                continue
+            if ea is not None and not complete_inventory:
+                conflicts.append(
+                    ConflictRecord(
+                        entity_kind=collection_name,
+                        entity_id=eid,
+                        field_path=f"{collection_name}.{eid}",
+                        reason=ConflictReason.UNAUTHORIZED_OR_UNKNOWN_DATA,
+                        ownership=OwnershipPolicy.CAREEROS_MANAGED,
+                        detail="Incomplete inventory scan; refusing to drop existing entity.",
+                    )
+                )
             changes.append(
                 FieldChange(
                     entity_kind=collection_name,
@@ -357,7 +498,6 @@ def _reconcile_collection(
             merged.append(dict(eb))
             continue
 
-        # Present in both B and C -> field-level reconciliation
         assert eb is not None and ec is not None
         out: dict[str, Any] = {"id": eid}
         all_fields = sorted((set(eb.keys()) | set(ec.keys()) | set((ea or {}).keys())) - {"id"})
@@ -395,21 +535,24 @@ def plan_three_way_changes(
     current_presentation_digests: dict[str, str] | None = None,
     ownership_overrides: dict[str, OwnershipPolicy] | None = None,
     owner_approved_shared: bool = False,
+    complete_inventory: bool = True,
+    revoked_entity_ids: set[str] | None = None,
 ) -> ChangePlan:
     """Compute authoritative three-way A/B/C ChangePlan without advancing baseline."""
     changes: list[FieldChange] = []
     conflicts: list[ConflictRecord] = []
     blockers: list[str] = []
+    revoked = revoked_entity_ids or set()
 
     base_dict = baseline_a.content.model_dump(mode="python")
     curr_dict = current_b.model_dump(mode="python")
     prop_dict = proposal_c.model_dump(mode="python")
 
-    # Scenario 10: Detect presentation redesign via immutable file digests
+    # Scenario 10: Detect presentation redesign or missing immutable files
     if current_presentation_digests is not None and baseline_a.presentation_digests:
         for path, old_dig in sorted(baseline_a.presentation_digests.items()):
             new_dig = current_presentation_digests.get(path)
-            if new_dig is not None and new_dig != old_dig:
+            if new_dig is None or new_dig != old_dig:
                 conflicts.append(
                     ConflictRecord(
                         entity_kind="presentation",
@@ -417,7 +560,7 @@ def plan_three_way_changes(
                         field_path="presentation",
                         reason=ConflictReason.PRESENTATION_REDESIGNED,
                         ownership=OwnershipPolicy.IMMUTABLE,
-                        detail="Presentation file digest changed; visual review required.",
+                        detail="Presentation file changed or missing; visual review required.",
                     )
                 )
 
@@ -432,20 +575,38 @@ def plan_three_way_changes(
             changes=changes,
             conflicts=conflicts,
             owner_approved_shared=owner_approved_shared,
+            complete_inventory=complete_inventory,
+            revoked_entity_ids=revoked,
         )
 
-    # Scenario 12: Public CV SHA-256 manual replacement detection
+    # Scenario 12: Public CV reconciliation respecting ownership policy (F-059)
+    cv_policy = resolve_ownership("public_cv", ownership_overrides)
     cv_a = base_dict.get("public_cv")
     cv_b = curr_dict.get("public_cv")
     cv_c = prop_dict.get("public_cv")
-    if cv_a is not None and cv_b is not None and cv_b != cv_a and cv_c != cv_b:
+    if cv_policy in (OwnershipPolicy.IMMUTABLE, OwnershipPolicy.PRIVATE_ONLY):
+        merged_dict["public_cv"] = cv_b
+        if cv_c != cv_b:
+            conflicts.append(
+                ConflictRecord(
+                    entity_kind="public_cv",
+                    entity_id="public_cv",
+                    field_path="public_cv",
+                    reason=ConflictReason.IMMUTABLE_FIELD_BLOCKED,
+                    ownership=cv_policy,
+                    detail="Ownership policy forbids automated public CV writes.",
+                )
+            )
+    elif cv_policy == OwnershipPolicy.OWNER_MANAGED:
+        merged_dict["public_cv"] = cv_b
+    elif cv_a is not None and cv_b is not None and cv_b != cv_a and cv_c != cv_b:
         conflicts.append(
             ConflictRecord(
                 entity_kind="public_cv",
                 entity_id=str(cv_b.get("artifact_id", "public_cv")),
                 field_path="public_cv",
                 reason=ConflictReason.MANUAL_CV_REPLACEMENT,
-                ownership=OwnershipPolicy.CAREEROS_MANAGED,
+                ownership=cv_policy,
                 detail="Public CV SHA-256 differs from baseline; refusing auto-overwrite.",
             )
         )
@@ -454,7 +615,7 @@ def plan_three_way_changes(
                 entity_kind="public_cv",
                 entity_id=str(cv_b.get("artifact_id", "public_cv")),
                 field_path="public_cv",
-                ownership=OwnershipPolicy.CAREEROS_MANAGED,
+                ownership=cv_policy,
                 action="conflict",
                 reason="manual_cv_replacement",
                 baseline_present=True,
@@ -471,7 +632,7 @@ def plan_three_way_changes(
                     entity_kind="public_cv",
                     entity_id=str((cv_c or {}).get("artifact_id", "public_cv")),
                     field_path="public_cv",
-                    ownership=OwnershipPolicy.CAREEROS_MANAGED,
+                    ownership=cv_policy,
                     action="apply",
                     reason="fast_forward_public_cv",
                     baseline_present=cv_a is not None,
@@ -482,7 +643,6 @@ def plan_three_way_changes(
     else:
         merged_dict["public_cv"] = cv_b
 
-    # Scenario 7: Preserve owner-authored custom_sections untouched
     merged_dict["custom_sections"] = dict(curr_dict.get("custom_sections", {}))
 
     merged_content = PortfolioContent.model_validate(merged_dict)
@@ -491,7 +651,6 @@ def plan_three_way_changes(
     prop_digest = proposal_c.compute_digest()
     merged_digest = merged_content.compute_digest()
 
-    # Scenario 3: Convergence recommendation when B == C but B != A
     converge = curr_digest == prop_digest and curr_digest != base_digest
     has_blocking = any(
         c.reason

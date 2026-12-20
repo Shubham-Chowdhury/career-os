@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, date, datetime
 from io import StringIO
 from pathlib import Path
+
+import pytest
 
 from careeros.cli import main as cli_main
 from careeros.cv.synthetic import build_synthetic_cv_snapshot
@@ -77,7 +80,10 @@ def test_group_f_adapter_discovery_and_hardcoded_tsx_fail_closed(tmp_path: Path)
     ok_repo = tmp_path / "ok_repo"
     ofile = ok_repo / DEFAULT_CONTENT_PATH
     ofile.parent.mkdir(parents=True)
-    (ok_repo / "package.json").write_text('{"name":"portfolio"}', encoding="utf-8")
+    (ok_repo / "package.json").write_text(
+        '{"name":"portfolio","dependencies":{"react":"19.0.0"},"devDependencies":{"vite":"6.0.0"}}',
+        encoding="utf-8",
+    )
     sample = build_synthetic_portfolio_baseline().content
     ofile.write_text(sample.canonical_json(), encoding="utf-8")
     ok_man = discover_portfolio_adapter(ok_repo, cfg)
@@ -131,10 +137,9 @@ def test_group_g_patch_path_security_and_isolated_apply(tmp_path: Path) -> None:
         current_ownership_digest=base.ownership_policy_digest,
     )
     assert stale_patch.status == "blocked"
-    assert "stale_source_revision" in stale_patch.blockers
-    assert "stale_baseline_content_digest" in stale_patch.blockers
+    assert "stale_current_content_digest" in stale_patch.blockers
 
-    # Ready patch applies atomically inside isolated directory
+    # Ready patch applies atomically inside isolated directory (file initially absent)
     ready_patch = plan_content_patch(
         config=cfg,
         baseline=base,
@@ -142,14 +147,45 @@ def test_group_g_patch_path_security_and_isolated_apply(tmp_path: Path) -> None:
         current_content_digest=base.content_digest,
         current_source_revision=base.source_revision,
         current_ownership_digest=compute_ownership_policy_digest(),
+        current_file_digest=None,
     )
     assert ready_patch.status == "ready"
     iso_dir = tmp_path / "isolated"
+    iso_file = iso_dir / DEFAULT_CONTENT_PATH
+    iso_file.parent.mkdir(parents=True)
+    iso_file.write_text("stale", encoding="utf-8")
+    stale_apply_patch = ready_patch.model_copy(
+        update={
+            "operations": [
+                ready_patch.operations[0].model_copy(
+                    update={"expected_current_digest": f"sha256:{'b' * 64}"}
+                )
+            ]
+        }
+    )
+    # Stale target file digest fails closed without overwriting human edits
+    with pytest.raises(ValueError, match="Stale target file digest"):
+        apply_patch_in_isolated_dir(
+            isolated_root=iso_dir, config=cfg, patch_plan=stale_apply_patch, change_plan=plan
+        )
+    assert iso_file.read_text(encoding="utf-8") == "stale"
+
+    # Matching current file digest applies atomically
+    real_sha = f"sha256:{hashlib.sha256(iso_file.read_bytes()).hexdigest()}"
+    matched_patch = plan_content_patch(
+        config=cfg,
+        baseline=base,
+        change_plan=plan,
+        current_content_digest=base.content_digest,
+        current_source_revision="rev_current_002",
+        current_ownership_digest=compute_ownership_policy_digest(),
+        current_file_digest=real_sha,
+    )
     written = apply_patch_in_isolated_dir(
-        isolated_root=iso_dir, config=cfg, patch_plan=ready_patch, change_plan=plan
+        isolated_root=iso_dir, config=cfg, patch_plan=matched_patch, change_plan=plan
     )
     assert DEFAULT_CONTENT_PATH in written
-    assert (iso_dir / DEFAULT_CONTENT_PATH).is_file()
+    assert iso_file.is_file()
 
 
 def test_group_b_c_i_composition_privacy_and_integration(tmp_path: Path) -> None:
@@ -180,10 +216,31 @@ def test_group_b_c_i_composition_privacy_and_integration(tmp_path: Path) -> None
         sha256=f"sha256:{'a' * 64}",
         version="1.0.0",
     )
+    # Unverified caller-supplied public_cv is blocked (F-064)
+    comp_unv_cv = compose_public_portfolio_content(
+        snap_port, evaluation_date=date(2026, 12, 20), public_cv=pub_cv
+    )
+    assert comp_unv_cv.status == "blocked"
+    assert "public_cv_missing_render_authorization" in comp_unv_cv.blockers
+
+    # Explicit PUBLIC_PORTFOLIO approvals for project + its claim allow composition
+    pub_claim = next(c for c in snap.claims if c.entity_id == "proj_cvpub01")
+    claim_appr = ApprovalRecord(
+        id="appr_portc1",
+        target_id=pub_claim.id,
+        target_digest=record_content_digest(pub_claim),
+        destination=PublicationDestination.PUBLIC_PORTFOLIO,
+        decision="approved",
+        approved_at=ts,
+        approver="owner",
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=ts,
+        updated_at=ts,
+    )
+    snap_port_full = snap_port.model_copy(update={"approvals": [*snap_port.approvals, claim_appr]})
     comp = compose_public_portfolio_content(
-        snap_port,
+        snap_port_full,
         evaluation_date=date(2026, 12, 20),
-        public_cv=pub_cv,
     )
     assert comp.status == "ready" and comp.content is not None
     assert [p.id for p in comp.content.projects] == ["proj_cvpub01"]
@@ -213,11 +270,11 @@ def test_group_b_c_i_composition_privacy_and_integration(tmp_path: Path) -> None
     base = build_synthetic_portfolio_baseline()
     cfile.write_text(base.content.canonical_json(), encoding="utf-8")
     change_plan, patch_plan, svc_errs = reconcile_portfolio_candidate(
-        snapshot=snap_port,
+        snapshot=snap_port_full,
         repo_root=repo_dir,
         baseline=base,
         evaluation_date=date(2026, 12, 20),
-        public_cv=pub_cv,
+        current_source_revision="rev_current_002",
     )
     assert svc_errs == []
     assert change_plan is not None and patch_plan is not None

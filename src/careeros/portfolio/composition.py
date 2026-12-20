@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import date
 
@@ -10,7 +11,14 @@ from careeros.certificates.models import (
     CertificateLifecycleStatus,
     CertificateProcessingPolicy,
 )
-from careeros.cv.eligibility import index_approvals_by_target, is_evidence_valid, is_safe_https_url
+from careeros.cv.eligibility import (
+    index_approvals_by_target,
+    is_evidence_valid,
+    is_safe_https_url,
+    verify_destination_approval,
+)
+from careeros.cv.models import CVAudience
+from careeros.cv.render_models import CVRenderResult, RenderFormat
 from careeros.knowledge.entities import ApprovalRecord
 from careeros.knowledge.enums import (
     ContributionScope,
@@ -18,7 +26,6 @@ from careeros.knowledge.enums import (
     PublicationDestination,
     VerificationState,
 )
-from careeros.knowledge.privacy import record_content_digest
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.models.common import StrictBaseModel
 from careeros.portfolio.models import (
@@ -39,6 +46,9 @@ _LEAK_RE = re.compile(
     r"|\bev_[a-zA-Z0-9_-]{3,}\b|\bappr_[a-zA-Z0-9_-]{3,}\b)"
 )
 _CERT_POLICY = CertificateProcessingPolicy()
+_DISALLOWED_STATES = frozenset(
+    {VerificationState.UNKNOWN, VerificationState.DISPUTED, VerificationState.REVOKED}
+)
 
 
 def _is_public_portfolio_approved(
@@ -47,24 +57,22 @@ def _is_public_portfolio_approved(
     record_id: str,
     privacy_tier: PrivacyClassification,
     archived: bool,
-    approvals_by_target: dict[str, list[ApprovalRecord]],
+    approvals_by_target: dict[tuple[str, PublicationDestination], ApprovalRecord],
 ) -> tuple[bool, str | None]:
     if archived:
         return False, f"archived:{record_id}"
     if privacy_tier != PrivacyClassification.PUBLIC_APPROVED:
         return False, f"non_public_tier:{record_id}"
-    digest = record_content_digest(record)
-    matching = [
-        appr
-        for appr in approvals_by_target.get(record_id, [])
-        if appr.destination == PublicationDestination.PUBLIC_PORTFOLIO
-        and appr.target_digest == digest
-    ]
-    if not matching:
-        return False, f"missing_public_portfolio_approval:{record_id}"
-    latest = max(matching, key=lambda a: (a.approved_at, a.id))
-    if latest.decision != "approved":
-        return False, f"explicitly_denied:{record_id}"
+    # Reuse canonical latest-approval & explicit-denial semantics (no PUBLIC_CV/PRIVATE_CV fallback)
+    appr = verify_destination_approval(
+        record,
+        record_id,
+        PublicationDestination.PUBLIC_PORTFOLIO,
+        approvals_by_target,
+        allow_public_fallback_for_private_cv=False,
+    )
+    if appr is None:
+        return False, f"missing_or_denied_public_portfolio_approval:{record_id}"
     return True, None
 
 
@@ -74,26 +82,69 @@ def _scan_public_text(text: str | None) -> bool:
     return _LEAK_RE.search(text) is None
 
 
+def _verify_public_cv_authorization(
+    public_cv: PortfolioPublicCV | None,
+    *,
+    cv_render_result: CVRenderResult | None,
+    public_cv_bytes: bytes | None,
+) -> tuple[PortfolioPublicCV | None, list[str]]:
+    """Reject unverified caller-supplied public CV metadata (F-064)."""
+    if public_cv is None:
+        return None, []
+    if cv_render_result is None:
+        return None, ["public_cv_missing_render_authorization"]
+    if (
+        cv_render_result.status != "rendered"
+        or cv_render_result.audience != CVAudience.PUBLIC
+        or cv_render_result.destination != PublicationDestination.PUBLIC_CV
+    ):
+        return None, ["public_cv_unauthorized_render_result"]
+    pdf_art = next((a for a in cv_render_result.artifacts if a.format == RenderFormat.PDF), None)
+    if pdf_art is None:
+        return None, ["public_cv_missing_pdf_artifact"]
+    if public_cv.sha256 != pdf_art.sha256:
+        return None, ["public_cv_digest_mismatch"]
+    if public_cv_bytes is not None:
+        actual_sha = f"sha256:{hashlib.sha256(public_cv_bytes).hexdigest()}"
+        if actual_sha != public_cv.sha256:
+            return None, ["public_cv_bytes_digest_mismatch"]
+    return public_cv, []
+
+
 def compose_public_portfolio_content(
     snapshot: KnowledgeSnapshot,
     *,
     evaluation_date: date,
     ranking_result: RankingResult | None = None,
     public_cv: PortfolioPublicCV | None = None,
+    cv_render_result: CVRenderResult | None = None,
+    public_cv_bytes: bytes | None = None,
 ) -> PortfolioCompositionResult:
     """Compose strictly public-approved PortfolioContent from canonical KnowledgeSnapshot."""
     snap_digest = snapshot.compute_digest()
     if ranking_result is not None:
         if ranking_result.snapshot_digest != snap_digest:
+            return PortfolioCompositionResult(status="blocked", blockers=["stale_ranking_decision"])
+        if ranking_result.destination != PublicationDestination.PUBLIC_PORTFOLIO:
             return PortfolioCompositionResult(
-                status="blocked",
-                blockers=["stale_ranking_decision"],
+                status="blocked", blockers=["invalid_ranking_destination"]
             )
         if ranking_result.conflict_blocked:
             return PortfolioCompositionResult(
-                status="blocked",
-                blockers=["ranking_conflict_blocked"],
+                status="blocked", blockers=["ranking_conflict_blocked"]
             )
+        if not set(ranking_result.selected_featured_ids).issubset(
+            set(ranking_result.eligible_ranked_ids)
+        ):
+            return PortfolioCompositionResult(
+                status="blocked", blockers=["ranking_selected_not_in_eligible"]
+            )
+
+    verified_cv, cv_blockers = _verify_public_cv_authorization(
+        public_cv, cv_render_result=cv_render_result, public_cv_bytes=public_cv_bytes
+    )
+    if cv_blockers:
+        return PortfolioCompositionResult(status="blocked", blockers=cv_blockers)
 
     approvals = index_approvals_by_target(snapshot.approvals)
     repos_by_id = {r.id: r for r in snapshot.repositories}
@@ -113,9 +164,10 @@ def compose_public_portfolio_content(
     eligible_project_ids: set[str] = set()
     for order_idx, pid in enumerate(ordered_proj_ids):
         proj = proj_by_id.get(pid)
-        if proj is None or proj.excluded:
-            if proj is not None and proj.excluded:
-                excluded.append(f"excluded_project:{pid}")
+        if proj is None:
+            continue
+        if proj.excluded:
+            excluded.append(f"excluded_project:{pid}")
             continue
         ok, reason = _is_public_portfolio_approved(
             proj,
@@ -133,9 +185,9 @@ def compose_public_portfolio_content(
         repo_blocked = False
         for rid in proj.repo_ids:
             repo = repos_by_id.get(rid)
-            if repo is None or repo.archived:
+            if repo is None or repo.archived or repo.availability_status != "observed":
                 repo_blocked = True
-                excluded.append(f"missing_or_archived_repo:{proj.id}")
+                excluded.append(f"unavailable_repo:{proj.id}")
                 break
             if (
                 repo.visibility != "public"
@@ -149,23 +201,44 @@ def compose_public_portfolio_content(
         if repo_blocked:
             continue
 
-        claims = [
-            c
-            for c in snapshot.claims
-            if c.entity_id == proj.id
-            and not c.archived
-            and c.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
-            and all(
-                (ev := evidence_by_id.get(eid)) is not None
-                and ev.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
-                and ev.contribution_scope != ContributionScope.UNSPECIFIED
-                and is_evidence_valid(ev)
-                for eid in c.evidence_ids
+        claims = []
+        for c in snapshot.claims:
+            if c.entity_id != proj.id or c.archived:
+                continue
+            if c.verification_state in _DISALLOWED_STATES:
+                continue
+            c_ok, _ = _is_public_portfolio_approved(
+                c,
+                record_id=c.id,
+                privacy_tier=c.privacy_tier,
+                archived=c.archived,
+                approvals_by_target=approvals,
             )
-        ]
+            if not c_ok:
+                continue
+            if c.evidence_ids:
+                ev_ok = all(
+                    (ev := evidence_by_id.get(eid)) is not None
+                    and ev.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+                    and ev.contribution_scope != ContributionScope.UNSPECIFIED
+                    and is_evidence_valid(ev)
+                    for eid in c.evidence_ids
+                )
+                if not ev_ok:
+                    continue
+            elif not c.owner_confirmed:
+                continue
+            claims.append(c)
+
         summary = proj.summary or (claims[0].text if claims else "")
+        if not claims and not proj.summary:
+            excluded.append(f"no_current_evidence:{proj.id}")
+            continue
         if not summary or not _scan_public_text(summary) or not _scan_public_text(proj.title):
             excluded.append(f"unsafe_or_empty_project:{proj.id}")
+            continue
+        if not claims:
+            excluded.append(f"missing_verified_claim_evidence:{proj.id}")
             continue
 
         highlights = [c.text for c in claims if _scan_public_text(c.text)][:4]
@@ -181,24 +254,33 @@ def compose_public_portfolio_content(
                 archived=sk.archived,
                 approvals_by_target=approvals,
             )
-            if sk_ok and _scan_public_text(sk.name) and sk.name not in techs:
+            has_sk_ev = bool(sk.evidence_ids) and any(
+                (ev := evidence_by_id.get(eid)) is not None
+                and ev.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+                and is_evidence_valid(ev)
+                for eid in sk.evidence_ids
+            )
+            if sk_ok and has_sk_ev and _scan_public_text(sk.name) and sk.name not in techs:
                 techs.append(sk.name)
 
-        demo_url = None
-        if proj.demo_url and is_safe_https_url(proj.demo_url):
-            demo_url = proj.demo_url
-
+        demo_url = (
+            proj.demo_url if proj.demo_url and is_safe_https_url(proj.demo_url) else None
+        )
+        # Never re-enable pinned project as featured when ranking did not select it
+        is_featured = (
+            (proj.id in featured_ids) if ranking_result is not None else proj.pinned
+        )
         projects.append(
             PortfolioProject(
                 id=proj.id,
                 title=proj.title,
-                category="Featured" if proj.id in featured_ids else "Engineering",
+                category="Featured" if is_featured else "Engineering",
                 summary=summary,
                 highlights=highlights,
                 technologies=techs,
                 github_url=github_url,
                 demo_url=demo_url,
-                featured=proj.id in featured_ids or proj.pinned,
+                featured=is_featured,
                 display_order=order_idx,
             )
         )
@@ -206,6 +288,9 @@ def compose_public_portfolio_content(
 
     certifications: list[PortfolioCertification] = []
     for cert_idx, cert in enumerate(sorted(snapshot.certifications, key=lambda c: c.id)):
+        if cert.superseded_by is not None:
+            excluded.append(f"superseded_cert:{cert.id}")
+            continue
         ok, reason = _is_public_portfolio_approved(
             cert,
             record_id=cert.id,
@@ -217,17 +302,24 @@ def compose_public_portfolio_content(
             if reason:
                 excluded.append(reason)
             continue
-        lc = assess_certificate_lifecycle(
-            cert.expiry_date,
-            evaluation_date=evaluation_date,
-            expiring_soon_days=_CERT_POLICY.expiring_soon_days,
-        )
         if cert.verification_state not in (
             VerificationState.ISSUER_VERIFIED,
             VerificationState.OWNER_CONFIRMED,
         ):
             excluded.append(f"unverified_cert:{cert.id}")
             continue
+        if (
+            cert.confidence is not None
+            and cert.confidence < _CERT_POLICY.auto_accept_confidence
+            and cert.verification_state != VerificationState.OWNER_CONFIRMED
+        ):
+            excluded.append(f"low_confidence_cert:{cert.id}")
+            continue
+        lc = assess_certificate_lifecycle(
+            cert.expiry_date,
+            evaluation_date=evaluation_date,
+            expiring_soon_days=_CERT_POLICY.expiring_soon_days,
+        )
         if lc.status == CertificateLifecycleStatus.EXPIRED:
             excluded.append(f"expired_cert:{cert.id}")
             continue
@@ -236,7 +328,7 @@ def compose_public_portfolio_content(
             if cert.verification_url and is_safe_https_url(cert.verification_url)
             else None
         )
-        cert_status: str = (
+        cert_status = (
             "expiring_soon" if lc.status == CertificateLifecycleStatus.EXPIRING_SOON else "active"
         )
         if not _scan_public_text(cert.title) or not _scan_public_text(cert.issuer):
@@ -267,7 +359,7 @@ def compose_public_portfolio_content(
             if reason:
                 excluded.append(reason)
             continue
-        has_valid_ev = any(
+        has_valid_ev = bool(sk.evidence_ids) and any(
             (ev := evidence_by_id.get(eid)) is not None
             and ev.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
             and is_evidence_valid(ev)
@@ -303,11 +395,7 @@ def compose_public_portfolio_content(
             excluded.append(f"unsafe_achievement:{ach.id}")
             continue
         achievements.append(
-            PortfolioAchievement(
-                id=ach.id,
-                title=ach.title,
-                year=ach.achieved_date.year,
-            )
+            PortfolioAchievement(id=ach.id, title=ach.title, year=ach.achieved_date.year)
         )
 
     educations: list[PortfolioEducation] = []
@@ -326,11 +414,11 @@ def compose_public_portfolio_content(
         if not _scan_public_text(edu.institution) or not _scan_public_text(edu.degree):
             excluded.append(f"unsafe_education:{edu.id}")
             continue
-        date_range = None
-        if edu.start_date and edu.end_date:
-            date_range = f"{edu.start_date.year}–{edu.end_date.year}"
-        elif edu.start_date:
-            date_range = f"{edu.start_date.year}–Present"
+        date_range = (
+            f"{edu.start_date.year}–{edu.end_date.year}"
+            if edu.end_date
+            else f"{edu.start_date.year}–Present"
+        )
         educations.append(
             PortfolioEducation(
                 id=edu.id,
@@ -346,7 +434,7 @@ def compose_public_portfolio_content(
         skills=skills,
         achievements=achievements,
         educations=educations,
-        public_cv=public_cv,
+        public_cv=verified_cv,
     )
     return PortfolioCompositionResult(
         status="ready",

@@ -1,7 +1,7 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 013 — PRODUCTION-GRADE PORTFOLIO CONTENT AUTOMATION ENGINE (MOD-06B / T-602)`
+**Last Reviewed Prompt:** `PROMPT 013-A — PORTFOLIO ENGINE PRODUCTION HARDENING (F-056..F-064)`
 **Current Phase:** `Phase 6 — T-602 Portfolio Content Automation` (**`T-504` & `CP-5` CLOUD VERIFIED (`CI #48`); `T-601` PARTS 1 & 2 CLOUD VERIFIED (`CI #59`); `T-602` (`MOD-06B`) IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `CP-6` PENDING; `OQ-05` PENDING OWNER CV TEMPLATE INPUT**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
@@ -136,6 +136,8 @@
   - Implemented `src/careeros/portfolio/` (`__init__.py`, `models.py`, `ownership.py`, `discovery.py`, `composition.py`, `merge.py`, `patching.py`, `service.py`, `synthetic.py`), `PortfolioError` in `src/careeros/errors.py`, CLI commands `careeros portfolio demo|inspect|validate`, CI coverage & smoke integration in `.github/workflows/ci.yml`, and Groups A–J tests across `tests/test_portfolio_contracts_and_merge.py` and `tests/test_portfolio_discovery_privacy_and_patching.py`.
   - **Reconnaissance:** Public search did not index `Shubham-Chowdhury/Portfolio-v2` (commit SHA, branch, and live Vercel linkage remain unverified). Existing prior-inspection notes (`React 19`, `TypeScript`, `Vite`, `Tailwind CSS`, `Framer Motion`, `src/components/Projects.tsx` hardcoded `realProjects`) are handled fail-closed (`AdapterStatus.UNSUPPORTED_HARDCODED_TSX`). **Zero modifications made to `Portfolio-v2`.**
   - `CP-6` remains **PENDING**; `TEST-015` (Playwright visual QA) remains **PENDING**; `0` new dependencies added (all 3 lockfiles preserved).
+- **Hosted CI #60 (`2610e3f7f1df38d4305af14a91630343c8dfe8f0`, FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50677140103` (Job `156374243632`) — **PASSED:** Ruff format (`135` files), deps, Docker, CLI smoke, `93.60%` aggregate protected coverage (`94%` overall). **FAILED:** Ruff lint (`1` `B007` in `ownership.py:94`), strict mypy (`6` errors in `composition.py`), pytest (`296 passed, 2 failed`, `298` collected in `45.46s`: `proj_a1` invalid `StableId`, and `index_approvals_by_target` tuple-key mismatch), and `< 90%` coverage (`composition.py` `38.27%`, `discovery.py` `78.64%`, `merge.py` `82.83%`, `patching.py` `79.73%`, `service.py` `50.00%`). `models.py` `98.48%`, `ownership.py` `100.00%`, `synthetic.py` `100.00%`.
+- **Prompt 013-A Hardening (`FIX-001`–`FIX-002`, `F-056`–`F-064`, `T-602` `AWAITING HOSTED CLOUD VERIFICATION`):** Fixed Ruff `B007` (`ownership.py`), `proj_a001` fixture (`test_portfolio_contracts_and_merge.py`), reused `verify_destination_approval()` (`F-056`), implemented stale-write current-file digest preflight (`F-057`), separated baseline `A` from current `B` (`F-058`), enforced new-entity & `public_cv` ownership (`F-059`), handled revoked/incomplete inventories (`F-060`), completed public eligibility checks (`F-061`), revalidated final merged output (`F-062`), hardened bounded discovery reads/symlinks/React-Vite check (`F-063`), and required `CVRenderResult` + bytes verification for `public_cv` (`F-064`). Added `tests/test_portfolio_hardening_and_coverage.py`. Awaiting hosted CI #61.
 
 ---
 

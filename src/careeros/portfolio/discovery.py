@@ -16,10 +16,22 @@ from careeros.portfolio.models import (
     AdapterStatus,
     PortfolioContent,
 )
+from careeros.portfolio.patching import _has_symlink_ancestor
+
+_MAX_MOVED_SEARCH_FILES = 500
 
 
-def _sha256_file(path: Path) -> str:
-    return f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+def _read_bounded_bytes(path: Path, max_bytes: int) -> bytes:
+    """Read at most max_bytes + 1 directly from open handle (avoids stat-then-read TOCTOU)."""
+    with path.open("rb") as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("File exceeds configured byte limit.")
+    return data
+
+
+def _sha256_bounded_file(path: Path, max_bytes: int) -> str:
+    return f"sha256:{hashlib.sha256(_read_bounded_bytes(path, max_bytes)).hexdigest()}"
 
 
 def _parse_strict_json_object(raw_text: str) -> dict[str, Any]:
@@ -32,7 +44,7 @@ def _parse_strict_json_object(raw_text: str) -> dict[str, Any]:
         obj: dict[str, Any] = {}
         for k, v in pairs:
             if k in obj:
-                raise ValueError(f"Duplicate JSON key rejected: '{k}'.")
+                raise ValueError("Duplicate JSON key rejected.")
             obj[k] = v
         return obj
 
@@ -46,14 +58,39 @@ def _parse_strict_json_object(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+def _is_react_vite_repo(repo_root: Path, max_bytes: int) -> bool:
+    pkg_json = repo_root / "package.json"
+    if not pkg_json.is_file() or pkg_json.is_symlink():
+        return False
+    try:
+        data = _parse_strict_json_object(
+            _read_bounded_bytes(pkg_json, min(max_bytes, 131_072)).decode("utf-8", errors="strict")
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    deps = data.get("dependencies")
+    dev_deps = data.get("devDependencies")
+    has_react = isinstance(deps, dict) and "react" in deps
+    has_vite = (isinstance(dev_deps, dict) and "vite" in dev_deps) or (
+        isinstance(deps, dict) and "vite" in deps
+    )
+    return has_react and has_vite
+
+
 def discover_portfolio_adapter(
     repo_root: Path,
     config: AdapterConfig | None = None,
 ) -> AdapterManifest:
-    """Discover structured content interface without executing JS/TS/React code."""
+    """Discover structured content interface without executing JS/TS/React code (F-063)."""
     cfg = config or AdapterConfig()
     issues: list[str] = []
 
+    if repo_root.is_symlink():
+        return AdapterManifest(
+            adapter_id=cfg.adapter_id,
+            status=AdapterStatus.INVALID_CONTENT,
+            issues=["repo_root_is_symlink"],
+        )
     if not repo_root.exists() or not repo_root.is_dir():
         return AdapterManifest(
             adapter_id=cfg.adapter_id,
@@ -61,14 +98,24 @@ def discover_portfolio_adapter(
             issues=["repo_root_missing"],
         )
 
+    root_resolved = repo_root.resolve()
     presentation_digests: dict[str, str] = {}
     for p_rel in sorted(cfg.presentation_paths):
-        p_full = repo_root / p_rel
-        if p_full.is_file() and not p_full.is_symlink():
-            presentation_digests[p_rel] = _sha256_file(p_full)
+        p_full = root_resolved / p_rel
+        if _has_symlink_ancestor(p_full, root_resolved):
+            return AdapterManifest(
+                adapter_id=cfg.adapter_id,
+                status=AdapterStatus.INVALID_CONTENT,
+                issues=["presentation_path_is_symlink"],
+            )
+        if p_full.is_file():
+            try:
+                presentation_digests[p_rel] = _sha256_bounded_file(p_full, cfg.max_content_bytes)
+            except (OSError, ValueError):
+                issues.append("presentation_file_unreadable_or_oversized")
 
-    content_file = repo_root / cfg.content_path
-    if content_file.is_symlink():
+    content_file = root_resolved / cfg.content_path
+    if _has_symlink_ancestor(content_file, root_resolved):
         return AdapterManifest(
             adapter_id=cfg.adapter_id,
             status=AdapterStatus.INVALID_CONTENT,
@@ -78,9 +125,8 @@ def discover_portfolio_adapter(
         )
 
     if not content_file.is_file():
-        # Detect hardcoded TSX portfolio (e.g. Portfolio-v2 src/components/Projects.tsx)
-        tsx_projects = repo_root / "src" / "components" / "Projects.tsx"
-        if tsx_projects.is_file():
+        tsx_projects = root_resolved / "src" / "components" / "Projects.tsx"
+        if tsx_projects.is_file() and not _has_symlink_ancestor(tsx_projects, root_resolved):
             return AdapterManifest(
                 adapter_id=cfg.adapter_id,
                 status=AdapterStatus.UNSUPPORTED_HARDCODED_TSX,
@@ -91,18 +137,15 @@ def discover_portfolio_adapter(
                     "owner_approved_content_decoupling_required",
                 ],
             )
-        # Detect moved content file by basename elsewhere under src/
         target_name = Path(cfg.content_path).name
-        src_dir = repo_root / "src"
-        moved_hits = (
-            [
-                str(p.relative_to(repo_root).as_posix())
-                for p in src_dir.rglob(target_name)
-                if p.is_file()
-            ]
-            if src_dir.is_dir()
-            else []
-        )
+        src_dir = root_resolved / "src"
+        moved_hits: list[str] = []
+        if src_dir.is_dir() and not src_dir.is_symlink():
+            for idx, p in enumerate(src_dir.rglob(target_name)):
+                if idx >= _MAX_MOVED_SEARCH_FILES:
+                    break
+                if p.is_file() and not _has_symlink_ancestor(p, root_resolved):
+                    moved_hits.append(str(p.relative_to(root_resolved).as_posix()))
         if moved_hits:
             return AdapterManifest(
                 adapter_id=cfg.adapter_id,
@@ -118,25 +161,25 @@ def discover_portfolio_adapter(
             issues=["content_file_not_found"],
         )
 
-    if content_file.stat().st_size > cfg.max_content_bytes:
-        return AdapterManifest(
-            adapter_id=cfg.adapter_id,
-            status=AdapterStatus.INVALID_CONTENT,
-            content_path=cfg.content_path,
-            presentation_digests=presentation_digests,
-            issues=["content_file_exceeds_size_limit"],
-        )
-
     try:
-        raw_text = content_file.read_text(encoding="utf-8", errors="strict")
+        raw_bytes = _read_bounded_bytes(content_file, cfg.max_content_bytes)
+        raw_text = raw_bytes.decode("utf-8", errors="strict")
         parsed = _parse_strict_json_object(raw_text)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except ValueError:
         return AdapterManifest(
             adapter_id=cfg.adapter_id,
             status=AdapterStatus.INVALID_CONTENT,
             content_path=cfg.content_path,
             presentation_digests=presentation_digests,
-            issues=["content_json_invalid_or_duplicate_keys"],
+            issues=["content_json_invalid_or_oversized"],
+        )
+    except (OSError, UnicodeDecodeError):
+        return AdapterManifest(
+            adapter_id=cfg.adapter_id,
+            status=AdapterStatus.INVALID_CONTENT,
+            content_path=cfg.content_path,
+            presentation_digests=presentation_digests,
+            issues=["content_file_unreadable"],
         )
 
     schema_ver = parsed.get("schema_version")
@@ -146,7 +189,7 @@ def discover_portfolio_adapter(
             status=AdapterStatus.CONTRACT_CHANGED,
             content_path=cfg.content_path,
             presentation_digests=presentation_digests,
-            issues=[f"unsupported_schema_version:{schema_ver}"],
+            issues=["unsupported_schema_version"],
         )
 
     try:
@@ -160,8 +203,11 @@ def discover_portfolio_adapter(
             issues=["content_schema_validation_failed"],
         )
 
-    pkg_json = repo_root / "package.json"
-    detected_fw = "react_vite_json" if pkg_json.is_file() else "generic_json"
+    detected_fw = (
+        "react_vite_json"
+        if _is_react_vite_repo(root_resolved, cfg.max_content_bytes)
+        else "generic_json"
+    )
     return AdapterManifest(
         adapter_id=cfg.adapter_id,
         status=AdapterStatus.READY,
@@ -180,12 +226,13 @@ def extract_portfolio_content(
 ) -> tuple[PortfolioContent, str]:
     """Safely extract and validate current PortfolioContent (`B`) and file SHA-256."""
     cfg = config or AdapterConfig()
-    content_file = repo_root / cfg.content_path
-    if content_file.is_symlink() or not content_file.is_file():
+    if repo_root.is_symlink() or not repo_root.is_dir():
+        raise ValueError("Portfolio repository root is missing or unsafe.")
+    root_resolved = repo_root.resolve()
+    content_file = root_resolved / cfg.content_path
+    if _has_symlink_ancestor(content_file, root_resolved) or not content_file.is_file():
         raise ValueError("Portfolio content file is missing or unsafe.")
-    if content_file.stat().st_size > cfg.max_content_bytes:
-        raise ValueError("Portfolio content file exceeds configured byte limit.")
-    raw_bytes = content_file.read_bytes()
+    raw_bytes = _read_bounded_bytes(content_file, cfg.max_content_bytes)
     file_sha = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
     parsed = _parse_strict_json_object(raw_bytes.decode("utf-8", errors="strict"))
     content = PortfolioContent.model_validate(parsed)

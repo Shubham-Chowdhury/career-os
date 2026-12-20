@@ -22,8 +22,8 @@ from careeros.portfolio.synthetic import build_synthetic_portfolio_baseline
 
 
 def test_group_a_contracts_duplicate_ids_and_determinism() -> None:
-    p1 = PortfolioProject(id="proj_a1", title="A1", summary="Summary A1.")
-    p2 = PortfolioProject(id="proj_a1", title="A1 dup", summary="Summary dup.")
+    p1 = PortfolioProject(id="proj_a001", title="A1", summary="Summary A1.")
+    p2 = PortfolioProject(id="proj_a001", title="A1 dup", summary="Summary dup.")
     with pytest.raises(ValidationError, match="Duplicate stable ID"):
         PortfolioContent(projects=[p1, p2])
 

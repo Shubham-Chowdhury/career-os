@@ -47,7 +47,7 @@
 - [x] `T-601`: Implement CV Generator (`MOD-06A`):
   - **Part 1 (Content Generation, Privacy, Tailoring, Budget, Semantic Diff):** [x] `CLOUD VERIFIED` (`CI #54`, `d9a4ba1`, `runs/50650169874`, `276 passed`, `95.21%` protected coverage, CV modules `95.10%`–`100.00%`).
   - **Part 2 (Typst PDF & `python-docx` Rendering & Validation):** [x] `CLOUD VERIFIED` (`CI #59`, `c398abe`, `runs/50675135050`, `290 passed`, `95.40%` protected aggregate, rendering modules `95.25%`–`100.00%`; `OQ-05`: `PENDING OWNER CV TEMPLATE INPUT`).
-- [-] `T-602`: Implement content-only Portfolio Adapter (`MOD-06B`): `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`src/careeros/portfolio/`, `careeros portfolio demo|inspect|validate`, Groups A–J tests, `0` new dependencies; zero modifications to `Portfolio-v2`).
+- [-] `T-602`: Implement content-only Portfolio Adapter (`MOD-06B`): `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 013-A` resolved CI #60 & `F-056`–`F-064`; awaiting hosted CI #61; zero modifications to `Portfolio-v2`).
 - [ ] **Checkpoint `CP-6`:** **PENDING** — Awaiting hosted CI verification for `T-602` (`MOD-06B`), owner-approved portfolio decoupling migration, and Playwright visual verification (`TEST-015`).
 
 ## Phase 7 — Quality Assurance, Automation & Release Recovery (`MOD-07`, `MOD-08`)

@@ -48,6 +48,16 @@ _FORBIDDEN_BASENAMES: frozenset[str] = frozenset(
 )
 
 
+def _has_symlink_ancestor(path: Path, stop_at: Path) -> bool:
+    """Return True if any path segment strictly between stop_at and path is a symlink."""
+    cur = path
+    while cur != stop_at and cur != cur.parent:
+        if cur.is_symlink():
+            return True
+        cur = cur.parent
+    return False
+
+
 def validate_safe_relative_content_path(
     raw_path: str,
     *,
@@ -70,7 +80,6 @@ def validate_safe_relative_content_path(
     if posix.suffix.lower() in _FORBIDDEN_EXTENSIONS:
         return False, "immutable_presentation_extension_rejected"
 
-    # Case-normalized allowlist matching prevents case-collision bypasses
     allow_low = {p.lower(): p for p in allowlisted_paths}
     if raw_path.lower() not in allow_low:
         return False, "path_not_in_allowlist"
@@ -87,19 +96,24 @@ def plan_content_patch(
     current_content_digest: str,
     current_source_revision: str,
     current_ownership_digest: str,
+    current_file_digest: str | None = None,
 ) -> CandidatePatchPlan:
-    """Create a fail-closed content-only CandidatePatchPlan bound to expected digests."""
+    """Create a content-only CandidatePatchPlan allowing A != B (F-058)."""
     blockers: list[str] = []
     candidate_id = f"cand_{change_plan.plan_digest.removeprefix('sha256:')[:16]}"
 
+    if baseline.content.compute_digest() != baseline.content_digest:
+        blockers.append("baseline_content_digest_tampered")
+    if change_plan.baseline_digest != baseline.content_digest:
+        blockers.append("change_plan_baseline_mismatch")
+    if change_plan.current_digest != current_content_digest:
+        blockers.append("stale_current_content_digest")
     if change_plan.status == "blocked":
         blockers.extend(change_plan.blockers or ["change_plan_blocked"])
     if change_plan.status == "awaiting_approval":
         blockers.append("change_plan_awaiting_approval")
-    if current_source_revision != baseline.source_revision:
-        blockers.append("stale_source_revision")
-    if current_content_digest != baseline.content_digest:
-        blockers.append("stale_baseline_content_digest")
+    if not current_source_revision.strip():
+        blockers.append("missing_current_source_revision")
     if current_ownership_digest != baseline.ownership_policy_digest:
         blockers.append("ownership_policy_digest_changed")
 
@@ -138,10 +152,16 @@ def plan_content_patch(
 
     payload_bytes = change_plan.merged_content.canonical_json().encode("utf-8")
     new_sha = f"sha256:{hashlib.sha256(payload_bytes).hexdigest()}"
+    # Bind expected_current_digest to the independently observed current B file digest
+    expected_file_sha = (
+        current_file_digest
+        if current_file_digest is not None
+        else baseline.file_digests.get(config.content_path)
+    )
     op = PatchFileOperation(
         relative_path=config.content_path,
         operation="write_json",
-        expected_current_digest=baseline.file_digests.get(config.content_path),
+        expected_current_digest=expected_file_sha,
         new_sha256=new_sha,
         content_bytes_len=len(payload_bytes),
     )
@@ -165,36 +185,68 @@ def apply_patch_in_isolated_dir(
     patch_plan: CandidatePatchPlan,
     change_plan: ChangePlan,
 ) -> dict[str, str]:
-    """Apply a ready content-only patch atomically inside an isolated test/candidate directory."""
+    """Preflight and apply a ready content-only patch atomically in a single-writer temp dir.
+
+    Note: Single-file os.replace does not provide multi-file Git publication atomicity;
+    cross-file/remote concurrency belongs to the later release manager (`T-702`).
+    """
     if patch_plan.status == "no_op":
         return {}
     if patch_plan.status != "ready":
         raise ValueError(f"Cannot apply non-ready patch plan (status={patch_plan.status}).")
+    if patch_plan.adapter_id != config.adapter_id:
+        raise ValueError("Patch plan adapter identity mismatch.")
+    if patch_plan.plan_digest != change_plan.plan_digest:
+        raise ValueError("Patch plan digest does not match ChangePlan.")
+    if isolated_root.is_symlink():
+        raise ValueError("Refusing to write inside symlink repository root.")
 
     root_resolved = isolated_root.resolve()
     allowlist = {config.content_path}
-    written: dict[str, str] = {}
+    seen_paths: set[str] = set()
+    staged_payloads: list[tuple[PatchFileOperation, Path, bytes, str]] = []
 
+    # Preflight ALL operations before mutating any file (F-057)
     for op in patch_plan.operations:
+        norm_key = op.relative_path.lower()
+        if norm_key in seen_paths:
+            raise ValueError("Duplicate patch target path detected.")
+        seen_paths.add(norm_key)
+
         ok, err = validate_safe_relative_content_path(op.relative_path, allowlisted_paths=allowlist)
         if not ok:
             raise ValueError(f"Rejected unsafe patch path: {err}")
 
         target = root_resolved / op.relative_path
-        if target.is_symlink():
-            raise ValueError("Refusing to write through symlink target.")
-        if target.parent.exists() and target.parent.is_symlink():
-            raise ValueError("Refusing to write inside symlink parent directory.")
+        if _has_symlink_ancestor(target, root_resolved):
+            raise ValueError("Refusing to traverse or write through symlink path.")
         try:
             target.resolve().relative_to(root_resolved)
         except ValueError as exc:
             raise ValueError("Patch target escapes isolated root directory.") from exc
 
+        # Enforce stale-write protection against actual current target bytes (F-057)
+        if op.expected_current_digest is None:
+            if target.exists():
+                raise ValueError("Unexpected file already exists at patch target.")
+        else:
+            if not target.is_file():
+                raise ValueError("Expected existing target file disappeared before patch.")
+            actual_curr_sha = f"sha256:{hashlib.sha256(target.read_bytes()).hexdigest()}"
+            if actual_curr_sha != op.expected_current_digest:
+                raise ValueError("Stale target file digest; refusing to overwrite manual edits.")
+
         payload_bytes = change_plan.merged_content.canonical_json().encode("utf-8")
+        if len(payload_bytes) != op.content_bytes_len:
+            raise ValueError("Patch payload byte length mismatch.")
         actual_sha = f"sha256:{hashlib.sha256(payload_bytes).hexdigest()}"
         if actual_sha != op.new_sha256:
             raise ValueError("Patch payload digest mismatch.")
 
+        staged_payloads.append((op, target, payload_bytes, actual_sha))
+
+    written: dict[str, str] = {}
+    for op, target, payload_bytes, actual_sha in staged_payloads:
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".careeros_port_")
         tmp_path = Path(tmp_name)
