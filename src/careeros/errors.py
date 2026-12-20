@@ -100,6 +100,12 @@ class LearningError(CareerOSError):
     default_code = "LEARNING_ERROR"
 
 
+class CVRenderingError(CareerOSError):
+    """Raised when CV PDF/DOCX rendering, pagination, or validation fails."""
+
+    default_code = "CV_RENDERING_ERROR"
+
+
 class VaultUninitializedError(StorageError):
     """Raised when a prepared vault store has no CareerOS state files yet."""
 

@@ -23,13 +23,34 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install system OCR and PDF rendering tools
+      - name: Install system OCR, PDF, font, and DOCX tools
         id: install_ocr_tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends tesseract-ocr poppler-utils
+          sudo apt-get install -y --no-install-recommends \
+            tesseract-ocr \
+            poppler-utils \
+            fonts-liberation \
+            fonts-dejavu-core \
+            libreoffice-writer
           tesseract --version
           pdftoppm -v
+          libreoffice --version
+
+      - name: Install pinned Typst v0.13.1 binary (SHA-256 verified)
+        id: install_typst
+        run: |
+          TYPST_VERSION="0.13.1"
+          TYPST_ARCHIVE="typst-x86_64-unknown-linux-musl.tar.xz"
+          TYPST_SHA256="a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c"
+          curl -fsSL \
+            "https://github.com/typst/typst/releases/download/v${TYPST_VERSION}/${TYPST_ARCHIVE}" \
+            -o "/tmp/${TYPST_ARCHIVE}"
+          echo "${TYPST_SHA256}  /tmp/${TYPST_ARCHIVE}" | sha256sum -c -
+          tar -xJf "/tmp/${TYPST_ARCHIVE}" -C /tmp
+          sudo install -m 0755 "/tmp/typst-x86_64-unknown-linux-musl/typst" /usr/local/bin/typst
+          rm -rf "/tmp/${TYPST_ARCHIVE}" "/tmp/typst-x86_64-unknown-linux-musl"
+          typst --version
 
       - name: Build isolated certificate worker container image
         id: build_cert_worker
@@ -174,6 +195,11 @@ jobs:
               "src/careeros/cv/composition.py",
               "src/careeros/cv/eligibility.py",
               "src/careeros/cv/models.py",
+              "src/careeros/cv/render_docx.py",
+              "src/careeros/cv/render_models.py",
+              "src/careeros/cv/render_pdf.py",
+              "src/careeros/cv/render_service.py",
+              "src/careeros/cv/render_validation.py",
               "src/careeros/cv/service.py",
               "src/careeros/cv/synthetic.py",
               "src/careeros/cv/tailoring.py",
@@ -263,6 +289,20 @@ jobs:
           assert cv_data["private_status"] == "ready", cv_data
           assert cv_data["idempotent_no_change"] is True, cv_data
           '
+          mkdir -p /tmp/cv_render_demo
+          careeros cv render-demo --output-dir /tmp/cv_render_demo > /tmp/cv_render_demo.json
+          python -c '
+          import json
+          from pathlib import Path
+          r = json.load(open("/tmp/cv_render_demo.json", encoding="utf-8"))
+          assert r["synthetic"] is True, r
+          assert r["status"] == "rendered", r
+          assert r["parity_ok"] is True, r
+          assert len(r["artifacts"]) == 2, r
+          for a in r["artifacts"]:
+              assert (Path("/tmp/cv_render_demo") / a["filename"]).is_file(), a
+          '
+          rm -rf /tmp/cv_render_demo /tmp/cv_render_demo.json
           careeros check-due \
             --now "2026-12-17T02:00:00Z" \
             --last-reconciled "2026-12-07T02:00:00Z" \

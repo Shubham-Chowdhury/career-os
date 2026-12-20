@@ -12,6 +12,7 @@ dependencies = [
     "Pillow>=11.0,<13.0",
     "pydantic>=2.10,<3.0",
     "pypdf>=5.1,<7.0",
+    "python-docx>=1.2.0,<2.0",
 ]
 
 [project.optional-dependencies]
@@ -30,6 +31,7 @@ careeros = "careeros.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/careeros"]
+artifacts = ["src/careeros/cv/templates/*.typ"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

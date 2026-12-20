@@ -30,6 +30,7 @@ from careeros.certificates.models import (
 )
 from careeros.certificates.sandbox import SandboxExtractionResult
 from careeros.config import ExecutionMode, load_runtime_config
+from careeros.cv.render_service import run_synthetic_cv_render_demo
 from careeros.cv.synthetic import run_synthetic_cv_demo
 from careeros.errors import CareerOSError, InputValidationError
 from careeros.intelligence.disclosure import build_disclosable_inference_request
@@ -193,6 +194,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     cv_sub = cv_cmd.add_subparsers(dest="cv_command")
     cv_sub.add_parser("demo", help="Run a synthetic dual-audience CV content generation demo.")
+    cv_render_demo = cv_sub.add_parser(
+        "render-demo",
+        help="Render synthetic public CV PDF and DOCX files to an explicit output directory.",
+    )
+    cv_render_demo.add_argument(
+        "--output-dir",
+        required=True,
+        help="Explicit directory where synthetic PDF and DOCX files will be written.",
+    )
 
     return parser
 
@@ -477,9 +487,23 @@ def _handle_learning(args: argparse.Namespace) -> str:
 
 
 def _handle_cv(args: argparse.Namespace) -> str:
-    if args.cv_command != "demo":
-        raise InputValidationError("Provide a valid cv subcommand (demo).")
-    return json.dumps(run_synthetic_cv_demo(), indent=2)
+    if args.cv_command == "demo":
+        return json.dumps(run_synthetic_cv_demo(), indent=2)
+    if args.cv_command == "render-demo":
+        result = run_synthetic_cv_render_demo(Path(args.output_dir))
+        if result["status"] != "rendered":
+            blockers = result.get("blockers")
+            code = (
+                str(blockers[0])
+                if isinstance(blockers, list) and blockers
+                else "CV_RENDER_FAILED"
+            )
+            raise CareerOSError(
+                f"Synthetic CV rendering failed ({code}).",
+                code="CV_RENDER_FAILED",
+            )
+        return json.dumps(result, indent=2)
+    raise InputValidationError("Provide a valid cv subcommand (demo, render-demo).")
 
 
 def main(

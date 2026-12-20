@@ -23,6 +23,12 @@ CareerOS generates two synchronised, evidence-grounded variants without publishi
 
 ## 2. Rendering Stack & Limitations (`T-601` Part 2 / `OQ-05`)
 
-- **PDF / DOCX Rendering (`T-601` Part 2, PENDING):** Actual Typst PDF compilation and `python-docx` rendering + page-count render-and-trim iterations belong to Prompt 012. `budget.py` performs deterministic content-budget planning only and does **not** prove physical PDF page counts.
+- **PDF / DOCX Rendering (`T-601` Part 2, `IMPLEMENTED — AWAITING HOSTED LOCK BOOTSTRAP AND CI VERIFICATION`):**
+  - `templates/default_ats_v1.typ`: Static, data-only Typst `0.13.1` ATS-friendly template (A4 / US Letter, single-column, configurable margin/font/size/spacing/heading style/bullet marker), packaged as a wheel resource via `importlib.resources`.
+  - `render_models.py`: Versioned contracts (`CV_RENDER_SCHEMA_VERSION="1.0.0"`), `RenderLimits`, `RenderArtifactReport`, `CVRenderTrimDecision`, `CVDocumentValidationResult`, and `CVRenderResult`.
+  - `render_pdf.py`: Compiles PDFs via pinned Typst `v0.13.1` (SHA-256 `a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c`), passing structured JSON only (`shell=False`, isolated temp dir, bounded size/timeout, approved offline fonts with explicit fallback warnings).
+  - `render_docx.py`: Builds editable DOCX files via `python-docx>=1.2.0,<2.0` with validated HTTPS OOXML hyperlinks, explicit Title/Heading styles, clean metadata, and optional LibreOffice headless PDF page-count verification (reported `unverified` if unavailable).
+  - `render_validation.py`: Independently reopens PDF (`pypdf`) and DOCX (bounded ZIP/XML + `python-docx`) checking page limits, paper size, forbidden tokens/macros/external relationships, secret/internal-ID leaks, and NFC cross-format parity.
+  - `render_service.py`: Re-verifies authorization from source snapshot & request before rendering (never trusts `status="ready"` alone), executes bounded render-and-trim pagination without removing locked/mandatory items, and writes artifacts atomically (`os.replace`) only after all validations pass.
 - **Owner Template (`OQ-05`):** Provisional ATS-oriented defaults (`1` page target, `2` pages max, `A4`, single-column) apply until the owner supplies their preferred CV template.
-- **Verification Status (`Prompt 011-C`):** `F-047`–`F-055` preserved; `composition.py` and `eligibility.py` coverage closure tests added after CI #51 (`50644742450`); hosted verification pending.
+- **Verification Status:** `T-601 Part 1` is **`CLOUD VERIFIED`** (`CI #54`, `d9a4ba1`, `276 passed`, `95.21%` protected coverage). `T-601 Part 2` requires hosted `lock-dependencies.yml` bootstrap (`python-docx`) followed by Foundation CI.
