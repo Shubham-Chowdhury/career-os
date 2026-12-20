@@ -290,6 +290,7 @@ class CVGenerationRequest(StrictBaseModel):
     target_role: TargetRoleProfile | None = None
     budget: ContentBudgetPolicy = Field(default_factory=ContentBudgetPolicy)
     allow_expired_certifications: StrictBool = False
+    allow_low_confidence_owner_confirmed_certs: StrictBool = True
     locked_bullet_digests: dict[StrictStr, Sha256Digest] = Field(default_factory=dict)
     generated_at: datetime
 

@@ -9,6 +9,7 @@ from careeros.cv.eligibility import is_safe_https_url, resolve_destination
 from careeros.cv.models import (
     CV_SCHEMA_VERSION,
     ContentBudgetPolicy,
+    CVAudience,
     CVBulletView,
     CVContentDocument,
     CVEntryView,
@@ -21,7 +22,8 @@ from careeros.knowledge.entities import Sha256Digest
 from careeros.ranking.models import RankingResult
 
 _SECRET_OR_PATH_RE = re.compile(
-    r"(AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|certificates/raw/|C:\\\\|/home/runner/)"
+    r"(AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}"
+    r"|sk-[0-9A-Za-z]{20,}|certificates/raw/|C:\\\\|/home/runner/|/tmp/)"
 )
 
 
@@ -60,6 +62,11 @@ def strip_to_renderer_safe(doc: CVContentDocument) -> RendererSafeCVDocument:
     )
 
 
+def _scan_visible_text(text: str | None, *, label: str, errors: list[str]) -> None:
+    if text and _SECRET_OR_PATH_RE.search(text):
+        errors.append(f"unsafe_secret_or_path_in_{label}")
+
+
 def validate_cv_document(
     doc: CVContentDocument,
     *,
@@ -68,7 +75,7 @@ def validate_cv_document(
     ranking_result: RankingResult | None = None,
     locked_bullet_digests: dict[str, Sha256Digest] | None = None,
 ) -> CVValidationReport:
-    """Validate CV schema, bindings, URLs, locks, budgets, and safety invariants."""
+    """Validate CV schema, bindings, URLs, locks, budgets & every visible string."""
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -86,7 +93,16 @@ def validate_cv_document(
         if ranking_result.conflict_blocked:
             errors.append("ranking_conflict_blocked")
 
-    for link_url in doc.contact.links.values():
+    _scan_visible_text(doc.contact.full_name, label="contact_name", errors=errors)
+    _scan_visible_text(doc.contact.headline, label="contact_headline", errors=errors)
+    _scan_visible_text(doc.contact.phone, label="contact_phone", errors=errors)
+    if doc.audience == CVAudience.PUBLIC and doc.contact.phone is not None:
+        errors.append("unauthorized_public_phone")
+    for em in doc.contact.emails:
+        _scan_visible_text(em, label="contact_email", errors=errors)
+    for link_k, link_url in doc.contact.links.items():
+        _scan_visible_text(link_k, label="contact_link_key", errors=errors)
+        _scan_visible_text(link_url, label="contact_link_url", errors=errors)
         if not is_safe_https_url(link_url):
             errors.append("unsafe_contact_link_url")
 
@@ -99,15 +115,28 @@ def validate_cv_document(
         if sec.section in seen_sections:
             errors.append(f"duplicate_section:{sec.section.value}")
         seen_sections.add(sec.section)
+        _scan_visible_text(sec.heading, label="section_heading", errors=errors)
         if not sec.entries:
             errors.append(f"empty_section:{sec.section.value}")
         for ent in sec.entries:
             if ent.entry_id in seen_entries:
                 errors.append(f"duplicate_entry_id:{ent.entry_id}")
             seen_entries.add(ent.entry_id)
-            if ent.url is not None and not is_safe_https_url(ent.url):
-                errors.append(f"unsafe_entry_url:{ent.entry_id}")
+            _scan_visible_text(ent.title, label=f"entry_title:{ent.entry_id}", errors=errors)
+            _scan_visible_text(ent.subtitle, label=f"entry_subtitle:{ent.entry_id}", errors=errors)
+            _scan_visible_text(
+                ent.description, label=f"entry_description:{ent.entry_id}", errors=errors
+            )
+            _scan_visible_text(ent.date_range, label=f"entry_dates:{ent.entry_id}", errors=errors)
+            _scan_visible_text(ent.status_badge, label=f"entry_badge:{ent.entry_id}", errors=errors)
+            for tag in ent.tags:
+                _scan_visible_text(tag, label=f"entry_tag:{ent.entry_id}", errors=errors)
+            if ent.url is not None:
+                _scan_visible_text(ent.url, label=f"entry_url:{ent.entry_id}", errors=errors)
+                if not is_safe_https_url(ent.url):
+                    errors.append(f"unsafe_entry_url:{ent.entry_id}")
             for extra in ent.extra_urls:
+                _scan_visible_text(extra, label=f"extra_url:{ent.entry_id}", errors=errors)
                 if not is_safe_https_url(extra):
                     errors.append(f"unsafe_extra_url:{ent.entry_id}")
             for bul in ent.bullets:
@@ -120,8 +149,11 @@ def validate_cv_document(
                 if sec.section == CVSectionKind.PROJECTS and not bul.evidence_ids:
                     if not bul.claim_ids:
                         errors.append(f"ungrounded_project_bullet:{bul.bullet_id}")
-                if _SECRET_OR_PATH_RE.search(bul.text):
-                    errors.append(f"unsafe_secret_or_path_in_bullet:{bul.bullet_id}")
+                _scan_visible_text(bul.text, label=f"bullet:{bul.bullet_id}", errors=errors)
+
+    for expected_bid in lock_map:
+        if expected_bid not in seen_bullets:
+            errors.append(f"missing_expected_locked_bullet:{expected_bid}")
 
     if estimate_content_lines(doc.sections) > budget.max_estimated_lines:
         errors.append("content_exceeds_estimated_line_budget")

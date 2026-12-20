@@ -130,13 +130,20 @@ def test_group_h_semantic_comparison_and_privacy_safe_summary() -> None:
     assert cmp_same.approval_invalidated is False
     assert cmp_same.public_summary == ["no_meaningful_change"]
 
-    # Template change + project removal detected without leaking private text
+    # Template change + project archival/removal detected without leaking private text (FIX-004)
     req2 = CVGenerationRequest(
         audience=CVAudience.PRIVATE,
         template=CVTemplateConfig(paper_size="LETTER"),
         generated_at=ts,
     )
-    snap_less = snap.model_copy(update={"projects": [snap.projects[0]]})
+    snap_less = snap.model_copy(
+        update={
+            "projects": [
+                snap.projects[0],
+                snap.projects[1].model_copy(update={"status": "archived", "archived": True}),
+            ]
+        }
+    )
     res2 = generate_cv_candidate(snap_less, req2)
     assert res2.document is not None
     cmp_diff = compare_cv_documents(res1.document, res2.document)

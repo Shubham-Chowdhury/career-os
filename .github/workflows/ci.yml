@@ -199,7 +199,7 @@ jobs:
         id: aggregate_coverage
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' && (steps.pytest_suite.outcome == 'success' || steps.pytest_suite.outcome == 'failure') }}
         run: |
-          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*,src/careeros/ranking/*,src/careeros/learning/*" --precision=2 --fail-under=90
+          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*,src/careeros/ranking/*,src/careeros/learning/*,src/careeros/cv/*" --precision=2 --fail-under=90
 
       - name: Run installed package & CLI smoke tests outside src/
         id: cli_smoke

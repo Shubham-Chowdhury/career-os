@@ -11,9 +11,7 @@ from careeros.cv.models import (
 )
 
 
-def _entries_by_section(
-    doc: CVContentDocument, kind: CVSectionKind
-) -> dict[str, CVEntry]:
+def _entries_by_section(doc: CVContentDocument, kind: CVSectionKind) -> dict[str, CVEntry]:
     for sec in doc.sections:
         if sec.section == kind:
             return {e.source_entity_id: e for e in sec.entries}
@@ -54,9 +52,7 @@ def compare_cv_documents(
         changes.append(
             CVChangeItem(category="project_removed", entity_id=pid, detail="Project removed.")
         )
-    prev_order = [
-        pid for pid in _ordered_ids(previous, CVSectionKind.PROJECTS) if pid in cand_proj
-    ]
+    prev_order = [pid for pid in _ordered_ids(previous, CVSectionKind.PROJECTS) if pid in cand_proj]
     cand_order = [
         pid for pid in _ordered_ids(candidate, CVSectionKind.PROJECTS) if pid in prev_proj
     ]
@@ -93,14 +89,10 @@ def compare_cv_documents(
 
     # Skills
     prev_skills = {
-        t
-        for e in _entries_by_section(previous, CVSectionKind.SKILLS).values()
-        for t in e.tags
+        t for e in _entries_by_section(previous, CVSectionKind.SKILLS).values() for t in e.tags
     }
     cand_skills = {
-        t
-        for e in _entries_by_section(candidate, CVSectionKind.SKILLS).values()
-        for t in e.tags
+        t for e in _entries_by_section(candidate, CVSectionKind.SKILLS).values() for t in e.tags
     }
     for sk in sorted(cand_skills - prev_skills):
         changes.append(
@@ -116,9 +108,7 @@ def compare_cv_documents(
     cand_certs = _entries_by_section(candidate, CVSectionKind.CERTIFICATIONS)
     for cid in sorted(set(cand_certs) - set(prev_certs)):
         changes.append(
-            CVChangeItem(
-                category="certificate_added", entity_id=cid, detail="Certification added."
-            )
+            CVChangeItem(category="certificate_added", entity_id=cid, detail="Certification added.")
         )
     for cid in sorted(set(prev_certs) - set(cand_certs)):
         changes.append(
@@ -159,9 +149,7 @@ def compare_cv_documents(
         )
 
     meaningful = previous.semantic_digest != candidate.semantic_digest or bool(changes)
-    public_summary = (
-        [f"{c.category}" for c in changes] if meaningful else ["no_meaningful_change"]
-    )
+    public_summary = [f"{c.category}" for c in changes] if meaningful else ["no_meaningful_change"]
     return CVComparisonReport(
         meaningful_change=meaningful,
         regeneration_required=meaningful,

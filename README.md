@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), and Phase 5 (`MOD-04` `T-501`/`T-502`, `MOD-05` `T-503`, `T-504`, `CP-5` in `CI #48` at `20e817c`: `258 passed`, `94.90%` protected coverage, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. `Prompt 011` (`T-601` Part 1 `src/careeros/cv/` + `careeros cv demo`) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION** (`T-601` Part 2 PDF/DOCX rendering **PENDING**, `T-602` **NOT STARTED**, `CP-6` **PENDING**). Live `career-vault`, real GitHub/Gemini credentials, live CV publishing, and production scheduling are **not** connected yet.
+> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), and Phase 5 (`MOD-04` `T-501`/`T-502`, `MOD-05` `T-503`, `T-504`, `CP-5` in `CI #48` at `20e817c`: `258 passed`, `94.90%` protected coverage, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. `Prompt 011-A` (`T-601` Part 1 `src/careeros/cv/` + `careeros cv demo`, hardened after CI #49) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION** (`T-601` Part 2 PDF/DOCX rendering **PENDING**, `T-602` **NOT STARTED**, `CP-6` **PENDING**). Live `career-vault`, real GitHub/Gemini credentials, live CV publishing, and production scheduling are **not** connected yet.
 
 ---
 

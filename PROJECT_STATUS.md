@@ -1,7 +1,7 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 011 — PHASE 6A: INTELLIGENT CV CONTENT GENERATION ENGINE (T-601 PART 1 / MOD-06A)`
+**Last Reviewed Prompt:** `PROMPT 011-A — CV CONTENT ENGINE REGRESSION, SECURITY AND PRODUCTION COVERAGE HARDENING`
 **Current Phase:** `Phase 6A — T-601 Part 1 CV Content Generation` (**`T-504` & `CP-5` CLOUD VERIFIED (`CI #48`); `T-601 Part 1` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `T-601 Part 2` PENDING; `T-602` NOT STARTED; `CP-6` PENDING; `OQ-05` PENDING OWNER CV TEMPLATE INPUT**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
@@ -107,9 +107,11 @@
 
 ## 2G. CV Content Generation Engine (`T-601` Part 1, `MOD-06A`)
 
-- **Prompt 011 (`T-601` Part 1, `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION`):**
-  - Implemented `src/careeros/cv/` (`models.py`, `eligibility.py`, `composition.py`, `tailoring.py`, `budget.py`, `comparison.py`, `validation.py`, `service.py`, `synthetic.py`) with `CVGenerationError`/`CVValidationError` in `src/careeros/errors.py` and `careeros cv demo` in `src/careeros/cli.py`.
-  - Authored `tests/test_cv_models_and_privacy.py`, `tests/test_cv_composition_tailoring_and_budget.py`, and `tests/test_cv_certs_comparison_and_service.py` (Groups A–I) and added `src/careeros/cv/*` + `careeros cv demo` to `.github/workflows/ci.yml` (`>= 90%`).
+- **Prompt 011 (`T-601` Part 1):** Implemented `src/careeros/cv/` (`models.py`, `eligibility.py`, `composition.py`, `tailoring.py`, `budget.py`, `comparison.py`, `validation.py`, `service.py`, `synthetic.py`), `careeros cv demo`, and Groups A–I tests.
+- **Hosted CI #49 (`030ac4878d62e9bc585f6c92496fe8c7b77a39f4`, FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50635269938` (Job `156242979182`) — Docker worker build, hash-verified install (`29` packages), `pip check`, and CLI smoke passed. Failed: Ruff lint (`F401` unused `CVAudience`), Ruff format (`comparison.py`, `composition.py`, `eligibility.py`, `tailoring.py`), mypy strict (`CVEntry.title` frozen mutation), pytest (`262 passed, 3 failed` in `37.03s`: frozen model mutation, `snap_less` cross-ref failure, and `tailoring` vs `budget` priority conflict), aggregate coverage (`94.90%` omitted `src/careeros/cv/*`), and `< 90%` CV module coverage (`budget.py` `45.59%`, `comparison.py` `70.53%`, `composition.py` `64.02%`, `eligibility.py` `82.38%`, `service.py` `77.97%`, `validation.py` `59.84%`).
+- **Prompt 011-A Hardening (`FIX-001`–`FIX-004`, `F-047`–`F-053`, `T-601` Part 1 `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION`):**
+  - Resolved Ruff lint/format (`FIX-001`, `FIX-002`), frozen `model_copy` test (`FIX-003`), and archived-project comparison fixture (`FIX-004`).
+  - Fixed `F-047` (effective priority reassignment after tailoring so budget preserves role-relevant projects), `F-048` (destination-aware `evaluate_claim_eligibility()`, `is_evidence_eligible_for_audience()`, `ProjectFeature` auth, grounded-inference skill/scope/evidence checks), `F-049` (added `src/careeros/cv/*` to `aggregate_coverage` in `.github/workflows/ci.yml`), `F-050` (trusted `owner_contact_policy` + profile `ApprovalRecord` default-deny contact disclosure), `F-051` (all renderer-visible string scanning & hardened `is_safe_https_url()`), `F-052` (unified `CertificateProcessingPolicy` 0.85/30d & `assess_certificate_lifecycle()`), `F-053` (hidden mandatory/locked section blocking, last-entry mandatory preservation, missing expected lock detection), and added `tests/test_cv_hardening_and_coverage.py`. Static review completed; hosted CI verification pending.
   - `T-601 Part 2` (Typst PDF & `python-docx` rendering) remains **PENDING**; `T-602` is **NOT STARTED**; `CP-6` is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**.
 
 ---
@@ -125,4 +127,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: Run `CareerOS Foundation CI` on `main` for `Prompt 011` (`T-601` Part 1 verification); await explicit owner authorisation for `Prompt 012` (`T-601` Part 2 PDF/DOCX rendering). `OQ-05` (owner CV template) and `T-801` (live `career-vault` & credentials) remain pending.**
+**Next: Run `CareerOS Foundation CI` on `main` for `Prompt 011-A` (`T-601` Part 1 verification); await explicit owner authorisation for `Prompt 012` (`T-601` Part 2 PDF/DOCX rendering). `OQ-05` (owner CV template) and `T-801` (live `career-vault` & credentials) remain pending.**

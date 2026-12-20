@@ -191,6 +191,58 @@ def build_synthetic_cv_snapshot() -> KnowledgeSnapshot:
     )
     approvals = [
         ApprovalRecord(
+            id="appr_cvpub_prof",
+            destination=PublicationDestination.PUBLIC_CV,
+            target_id=profile.id,
+            target_digest=record_content_digest(profile),
+            decision="approved",
+            approved_at=ts,
+            approver="owner",
+            privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+            provenance=ProvenanceSource.OWNER_MANUAL,
+            created_at=ts,
+            updated_at=ts,
+        ),
+        ApprovalRecord(
+            id="appr_cvpriv_prof",
+            destination=PublicationDestination.PRIVATE_CV,
+            target_id=profile.id,
+            target_digest=record_content_digest(profile),
+            decision="approved",
+            approved_at=ts,
+            approver="owner",
+            privacy_tier=PrivacyClassification.PRIVATE,
+            provenance=ProvenanceSource.OWNER_MANUAL,
+            created_at=ts,
+            updated_at=ts,
+        ),
+        ApprovalRecord(
+            id="appr_cvpub_clm",
+            destination=PublicationDestination.PUBLIC_CV,
+            target_id=claim_pub.id,
+            target_digest=record_content_digest(claim_pub),
+            decision="approved",
+            approved_at=ts,
+            approver="owner",
+            privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+            provenance=ProvenanceSource.OWNER_MANUAL,
+            created_at=ts,
+            updated_at=ts,
+        ),
+        ApprovalRecord(
+            id="appr_cvpriv_clm",
+            destination=PublicationDestination.PRIVATE_CV,
+            target_id=claim_priv.id,
+            target_digest=record_content_digest(claim_priv),
+            decision="approved",
+            approved_at=ts,
+            approver="owner",
+            privacy_tier=PrivacyClassification.PRIVATE,
+            provenance=ProvenanceSource.OWNER_MANUAL,
+            created_at=ts,
+            updated_at=ts,
+        ),
+        ApprovalRecord(
             id="appr_cvpub_p",
             destination=PublicationDestination.PUBLIC_CV,
             target_id=proj_pub.id,
@@ -299,7 +351,17 @@ def run_synthetic_cv_demo() -> dict[str, object]:
         budget=ContentBudgetPolicy(max_projects=4, max_estimated_lines=70),
         generated_at=ts,
     )
-    dual = generate_dual_cv_candidates(snap, public_request=pub_req, private_request=priv_req)
+    owner_pub_contact = ContactDisclosurePolicy(
+        include_public_emails=["public@example.dev"],
+        include_phone=False,
+        allowed_link_keys=["github"],
+    )
+    dual = generate_dual_cv_candidates(
+        snap,
+        public_request=pub_req,
+        private_request=priv_req,
+        owner_public_contact_policy=owner_pub_contact,
+    )
     pub_res = dual["public"]
     priv_res = dual["private"]
     assert pub_res.document is not None and priv_res.document is not None

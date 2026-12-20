@@ -6,14 +6,14 @@ from datetime import date
 
 from careeros.cv.eligibility import (
     evaluate_certificate_status,
+    evaluate_claim_eligibility,
     evaluate_project_eligibility,
     index_approvals_by_target,
-    is_evidence_valid,
+    is_evidence_eligible_for_audience,
     is_record_eligible_for_audience,
     is_safe_https_url,
 )
 from careeros.cv.models import (
-    CVAudience,
     CVBullet,
     CVEntry,
     CVGenerationRequest,
@@ -21,8 +21,7 @@ from careeros.cv.models import (
     CVSectionKind,
 )
 from careeros.intelligence.models import CandidateAssertion, GroundedInferenceResult
-from careeros.knowledge.entities import EvidenceRecord, VerifiedClaim
-from careeros.knowledge.enums import VerificationState
+from careeros.knowledge.enums import ContributionScope
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.ranking.models import RankingResult
 
@@ -37,25 +36,6 @@ _HEADING_MAP: dict[CVSectionKind, str] = {
     CVSectionKind.COMPETITIONS: "Competitions & Hackathons",
     CVSectionKind.PUBLICATIONS: "Research & Publications",
 }
-_DISALLOWED_CLAIM_STATES = frozenset({VerificationState.DISPUTED, VerificationState.REVOKED})
-
-
-def _valid_claim_evidence(
-    claim: VerifiedClaim,
-    evidence_by_id: dict[str, EvidenceRecord],
-) -> list[str]:
-    if claim.archived or claim.verification_state in _DISALLOWED_CLAIM_STATES:
-        return []
-    valid_ids = [
-        eid
-        for eid in claim.evidence_ids
-        if (ev := evidence_by_id.get(eid)) is not None and is_evidence_valid(ev)
-    ]
-    if valid_ids:
-        return valid_ids
-    if claim.owner_confirmed and claim.verification_state == VerificationState.OWNER_CONFIRMED:
-        return []
-    return []
 
 
 def _format_heading(kind: CVSectionKind, style: str) -> str:
@@ -90,6 +70,28 @@ def compose_cv_sections(
     blockers: list[str] = []
     sections_by_kind: dict[CVSectionKind, CVSection] = {}
     hidden = set(request.template.hidden_sections)
+
+    def _register_section(
+        kind: CVSectionKind,
+        entries: list[CVEntry],
+        *,
+        priority: int,
+        force_mandatory: bool = False,
+    ) -> None:
+        if not entries:
+            return
+        is_mand = force_mandatory or kind in request.budget.mandatory_sections
+        if kind in hidden:
+            if is_mand or any(e.mandatory or e.locked for e in entries):
+                blockers.append(f"hidden_mandatory_or_locked_section:{kind.value}")
+            return
+        sections_by_kind[kind] = CVSection(
+            section=kind,
+            heading=_format_heading(kind, request.template.heading_style),
+            mandatory=is_mand,
+            priority=priority,
+            entries=entries,
+        )
 
     def _check_lock(bullet: CVBullet) -> None:
         if not bullet.locked:
@@ -127,9 +129,7 @@ def compose_cv_sections(
             if reason:
                 excluded_reasons.append(reason)
             # If a locked claim belongs to an unauthorized project, block candidate!
-            if any(
-                c.entity_id == proj.id and c.locked and not c.archived for c in snapshot.claims
-            ):
+            if any(c.entity_id == proj.id and c.locked and not c.archived for c in snapshot.claims):
                 blockers.append(f"unauthorized_locked_project_content:{proj.id}")
             continue
 
@@ -150,19 +150,21 @@ def compose_cv_sections(
                 eligible_skill_names.append(sk.name)
 
         bullets: list[CVBullet] = []
-        # VerifiedClaims for this project
+        # VerifiedClaims for this project (strict destination + evidence eligibility)
         for claim in snapshot.claims:
             if claim.entity_id != proj.id or claim.archived:
                 continue
-            ev_ids = _valid_claim_evidence(claim, evidence_by_id)
-            is_owner_conf = (
-                claim.owner_confirmed
-                and claim.verification_state == VerificationState.OWNER_CONFIRMED
+            claim_ok, ev_ids, claim_reason = evaluate_claim_eligibility(
+                claim,
+                audience=request.audience,
+                approvals_by_target=approvals,
+                evidence_by_id=evidence_by_id,
             )
-            if not ev_ids and not is_owner_conf:
-                excluded_reasons.append(f"ungrounded_claim:{claim.id}")
+            if not claim_ok:
+                if claim_reason:
+                    excluded_reasons.append(claim_reason)
                 if claim.locked:
-                    blockers.append(f"revoked_locked_claim:{claim.id}")
+                    blockers.append(f"unauthorized_locked_claim:{claim.id}")
                 continue
             bul = CVBullet(
                 bullet_id=f"bul_{claim.id}",
@@ -189,16 +191,26 @@ def compose_cv_sections(
             _check_lock(bul)
             bullets.append(bul)
 
-        # GroundedInferenceResult assertions (verified facts only, deterministic template)
+        # GroundedInferenceResult assertions (destination-eligible evidence & approved skills only)
+        eligible_skill_set = {s.lower() for s in eligible_skill_names}
         for fact_idx, fact in enumerate(grounded_by_target.get(proj.id, [])):
             if not fact.evidence_ids or not all(
-                (ev := evidence_by_id.get(eid)) is not None and is_evidence_valid(ev)
+                (ev := evidence_by_id.get(eid)) is not None
+                and is_evidence_eligible_for_audience(ev, audience=request.audience)
                 for eid in fact.evidence_ids
             ):
+                excluded_reasons.append(f"ineligible_grounded_assertion:{fact.assertion_id}")
+                continue
+            if (
+                fact.fact_type == "personal_contribution"
+                and fact.contribution_scope == ContributionScope.UNSPECIFIED
+            ):
+                excluded_reasons.append(f"unspecified_scope_assertion:{fact.assertion_id}")
                 continue
             bullet_text = (fact.factual_value or fact.text).strip()
             if len(bullet_text) < 3 or any(bullet_text == b.text for b in bullets):
                 continue
+            filtered_techs = [t for t in fact.technologies if t.lower() in eligible_skill_set]
             bullets.append(
                 CVBullet(
                     bullet_id=f"bul_{proj.id}_g{fact_idx}",
@@ -208,22 +220,34 @@ def compose_cv_sections(
                     priority=65,
                     source_entity_id=proj.id,
                     evidence_ids=list(fact.evidence_ids),
-                    technologies=list(fact.technologies),
+                    technologies=filtered_techs,
                     selection_reason="grounded_inference_fact",
                 )
             )
 
-        # Deterministic fallback from verified ProjectFeature if no bullets yet
+        # Deterministic fallback from verified ProjectFeature (requires feature + evidence auth)
         if not bullets:
             for feat in snapshot.project_features:
                 if feat.project_id != proj.id or feat.archived or not feat.verified:
                     continue
-                ev_ids = [
-                    eid
+                feat_ok, _, feat_reason = is_record_eligible_for_audience(
+                    feat,
+                    record_id=feat.id,
+                    privacy_tier=feat.privacy_tier,
+                    archived=feat.archived,
+                    audience=request.audience,
+                    approvals_by_target=approvals,
+                )
+                if not feat_ok:
+                    if feat_reason:
+                        excluded_reasons.append(feat_reason)
+                    continue
+                if not feat.evidence_ids or not all(
+                    (ev := evidence_by_id.get(eid)) is not None
+                    and is_evidence_eligible_for_audience(ev, audience=request.audience)
                     for eid in feat.evidence_ids
-                    if (ev := evidence_by_id.get(eid)) is not None and is_evidence_valid(ev)
-                ]
-                if not ev_ids:
+                ):
+                    excluded_reasons.append(f"ineligible_feature_evidence:{feat.id}")
                     continue
                 bullets.append(
                     CVBullet(
@@ -233,7 +257,7 @@ def compose_cv_sections(
                         mandatory=False,
                         priority=60,
                         source_entity_id=proj.id,
-                        evidence_ids=ev_ids,
+                        evidence_ids=list(feat.evidence_ids),
                         technologies=eligible_skill_names,
                         selection_reason="deterministic_verified_feature",
                     )
@@ -267,14 +291,7 @@ def compose_cv_sections(
                 selection_reason="ranked_and_verified",
             )
         )
-    if proj_entries and CVSectionKind.PROJECTS not in hidden:
-        sections_by_kind[CVSectionKind.PROJECTS] = CVSection(
-            section=CVSectionKind.PROJECTS,
-            heading=_format_heading(CVSectionKind.PROJECTS, request.template.heading_style),
-            mandatory=CVSectionKind.PROJECTS in request.budget.mandatory_sections,
-            priority=90,
-            entries=proj_entries,
-        )
+    _register_section(CVSectionKind.PROJECTS, proj_entries, priority=90)
 
     # 2. Education
     edu_entries: list[CVEntry] = []
@@ -306,14 +323,7 @@ def compose_cv_sections(
                 selection_reason="verified_education",
             )
         )
-    if edu_entries and CVSectionKind.EDUCATION not in hidden:
-        sections_by_kind[CVSectionKind.EDUCATION] = CVSection(
-            section=CVSectionKind.EDUCATION,
-            heading=_format_heading(CVSectionKind.EDUCATION, request.template.heading_style),
-            mandatory=True,
-            priority=95,
-            entries=edu_entries,
-        )
+    _register_section(CVSectionKind.EDUCATION, edu_entries, priority=95, force_mandatory=True)
 
     # 3. Skills (must have current evidence or belong to eligible project)
     skill_entries: list[CVEntry] = []
@@ -335,7 +345,8 @@ def compose_cv_sections(
         valid_ev = [
             eid
             for eid in sk.evidence_ids
-            if (ev := evidence_by_id.get(eid)) is not None and is_evidence_valid(ev)
+            if (ev := evidence_by_id.get(eid)) is not None
+            and is_evidence_eligible_for_audience(ev, audience=request.audience)
         ]
         if not valid_ev:
             excluded_reasons.append(f"ungrounded_skill:{sk.id}")
@@ -358,14 +369,7 @@ def compose_cv_sections(
                 selection_reason="verified_skills",
             )
         )
-    if skill_entries and CVSectionKind.SKILLS not in hidden:
-        sections_by_kind[CVSectionKind.SKILLS] = CVSection(
-            section=CVSectionKind.SKILLS,
-            heading=_format_heading(CVSectionKind.SKILLS, request.template.heading_style),
-            mandatory=CVSectionKind.SKILLS in request.budget.mandatory_sections,
-            priority=90,
-            entries=skill_entries,
-        )
+    _register_section(CVSectionKind.SKILLS, skill_entries, priority=90)
 
     # 4. Experience
     exp_entries: list[CVEntry] = []
@@ -412,14 +416,7 @@ def compose_cv_sections(
                 selection_reason="verified_experience",
             )
         )
-    if exp_entries and CVSectionKind.EXPERIENCE not in hidden:
-        sections_by_kind[CVSectionKind.EXPERIENCE] = CVSection(
-            section=CVSectionKind.EXPERIENCE,
-            heading=_format_heading(CVSectionKind.EXPERIENCE, request.template.heading_style),
-            mandatory=CVSectionKind.EXPERIENCE in request.budget.mandatory_sections,
-            priority=85,
-            entries=exp_entries,
-        )
+    _register_section(CVSectionKind.EXPERIENCE, exp_entries, priority=85)
 
     # 5. Certifications (deduplicated by (title.lower(), issuer.lower()))
     cert_entries: list[CVEntry] = []
@@ -433,6 +430,9 @@ def compose_cv_sections(
             evidence_by_id=evidence_by_id,
             reference_date=ref_date,
             allow_expired=request.allow_expired_certifications,
+            allow_low_confidence_owner_confirmed=(
+                request.allow_low_confidence_owner_confirmed_certs
+            ),
         )
         if not ok:
             if reason:
@@ -460,14 +460,7 @@ def compose_cv_sections(
                 selection_reason="verified_certificate",
             )
         )
-    if cert_entries and CVSectionKind.CERTIFICATIONS not in hidden:
-        sections_by_kind[CVSectionKind.CERTIFICATIONS] = CVSection(
-            section=CVSectionKind.CERTIFICATIONS,
-            heading=_format_heading(CVSectionKind.CERTIFICATIONS, request.template.heading_style),
-            mandatory=CVSectionKind.CERTIFICATIONS in request.budget.mandatory_sections,
-            priority=70,
-            entries=cert_entries,
-        )
+    _register_section(CVSectionKind.CERTIFICATIONS, cert_entries, priority=70)
 
     # 6. Achievements, Competitions, Publications
     ach_entries: list[CVEntry] = []
@@ -499,14 +492,7 @@ def compose_cv_sections(
                 selection_reason="verified_achievement",
             )
         )
-    if ach_entries and CVSectionKind.ACHIEVEMENTS not in hidden:
-        sections_by_kind[CVSectionKind.ACHIEVEMENTS] = CVSection(
-            section=CVSectionKind.ACHIEVEMENTS,
-            heading=_format_heading(CVSectionKind.ACHIEVEMENTS, request.template.heading_style),
-            mandatory=CVSectionKind.ACHIEVEMENTS in request.budget.mandatory_sections,
-            priority=55,
-            entries=ach_entries,
-        )
+    _register_section(CVSectionKind.ACHIEVEMENTS, ach_entries, priority=55)
 
     comp_entries: list[CVEntry] = []
     for comp in snapshot.competitions:
@@ -536,14 +522,7 @@ def compose_cv_sections(
                 selection_reason="verified_competition",
             )
         )
-    if comp_entries and CVSectionKind.COMPETITIONS not in hidden:
-        sections_by_kind[CVSectionKind.COMPETITIONS] = CVSection(
-            section=CVSectionKind.COMPETITIONS,
-            heading=_format_heading(CVSectionKind.COMPETITIONS, request.template.heading_style),
-            mandatory=CVSectionKind.COMPETITIONS in request.budget.mandatory_sections,
-            priority=50,
-            entries=comp_entries,
-        )
+    _register_section(CVSectionKind.COMPETITIONS, comp_entries, priority=50)
 
     pub_entries: list[CVEntry] = []
     for pub in snapshot.publications:
@@ -574,14 +553,7 @@ def compose_cv_sections(
                 selection_reason="verified_publication",
             )
         )
-    if pub_entries and CVSectionKind.PUBLICATIONS not in hidden:
-        sections_by_kind[CVSectionKind.PUBLICATIONS] = CVSection(
-            section=CVSectionKind.PUBLICATIONS,
-            heading=_format_heading(CVSectionKind.PUBLICATIONS, request.template.heading_style),
-            mandatory=CVSectionKind.PUBLICATIONS in request.budget.mandatory_sections,
-            priority=60,
-            entries=pub_entries,
-        )
+    _register_section(CVSectionKind.PUBLICATIONS, pub_entries, priority=60)
 
     # Order sections deterministically according to template.section_order
     ordered_sections: list[CVSection] = []

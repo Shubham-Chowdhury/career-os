@@ -6,8 +6,13 @@ from pydantic import ValidationError
 
 from careeros.cv.budget import apply_content_budget
 from careeros.cv.composition import compose_cv_sections
-from careeros.cv.eligibility import extract_contact_header, resolve_destination
+from careeros.cv.eligibility import (
+    extract_contact_header,
+    index_approvals_by_target,
+    resolve_destination,
+)
 from careeros.cv.models import (
+    ContactDisclosurePolicy,
     ContactHeader,
     CVAudience,
     CVContentDocument,
@@ -26,6 +31,7 @@ def generate_cv_candidate(
     snapshot: KnowledgeSnapshot,
     request: CVGenerationRequest,
     *,
+    owner_contact_policy: ContactDisclosurePolicy | None = None,
     ranking_result: RankingResult | None = None,
     grounded_results: list[GroundedInferenceResult] | None = None,
 ) -> CVGenerationResult:
@@ -61,11 +67,14 @@ def generate_cv_candidate(
                 blockers=["ranking_conflict_blocked"],
             )
 
+    approvals = index_approvals_by_target(validated_snapshot.approvals)
     contact = (
         extract_contact_header(
             validated_snapshot.profiles[0],
             audience=request.audience,
             contact_policy=request.contact_policy,
+            approvals_by_target=approvals,
+            owner_contact_policy=owner_contact_policy,
         )
         if validated_snapshot.profiles
         else ContactHeader(full_name="Authorized Profile Unavailable")
@@ -149,6 +158,8 @@ def generate_dual_cv_candidates(
     *,
     public_request: CVGenerationRequest,
     private_request: CVGenerationRequest,
+    owner_public_contact_policy: ContactDisclosurePolicy | None = None,
+    owner_private_contact_policy: ContactDisclosurePolicy | None = None,
     ranking_result: RankingResult | None = None,
     grounded_results: list[GroundedInferenceResult] | None = None,
 ) -> dict[str, CVGenerationResult]:
@@ -161,12 +172,14 @@ def generate_dual_cv_candidates(
         "public": generate_cv_candidate(
             snapshot,
             public_request,
+            owner_contact_policy=owner_public_contact_policy,
             ranking_result=ranking_result,
             grounded_results=grounded_results,
         ),
         "private": generate_cv_candidate(
             snapshot,
             private_request,
+            owner_contact_policy=owner_private_contact_policy,
             ranking_result=ranking_result,
             grounded_results=grounded_results,
         ),

@@ -220,6 +220,19 @@ def test_group_e_f_tailoring_untrusted_jd_and_deterministic_budget() -> None:
             created_at=ts,
             updated_at=ts,
         ),
+        ApprovalRecord(
+            id="appr_cvgo_c2",
+            destination=PublicationDestination.PUBLIC_CV,
+            target_id=claim2.id,
+            target_digest=record_content_digest(claim2),
+            decision="approved",
+            approved_at=ts,
+            approver="owner",
+            privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+            provenance=ProvenanceSource.OWNER_MANUAL,
+            created_at=ts,
+            updated_at=ts,
+        ),
     ]
     # Unlock first claim so proj_cvpub01 isn't mandatory-first in tailoring
     unlocked_claims = [c.model_copy(update={"locked": False}) for c in snap.claims]

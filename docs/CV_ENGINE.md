@@ -13,12 +13,10 @@ CareerOS generates two synchronised, evidence-grounded variants without publishi
 
 ### Package Architecture
 - `models.py`: Versioned contracts (`CV_SCHEMA_VERSION="1.0.0"`), `CVTemplateConfig`, `ContactDisclosurePolicy`, `TargetRoleProfile`, `ContentBudgetPolicy`, `CVContentDocument` (timestamp-free `semantic_digest`), `RendererSafeCVDocument`, `CVComparisonReport`.
-- `eligibility.py`: Destination approval verification, repository availability/visibility recheck (never trusting stale `RankingResult`), certificate lifecycle (`valid`, `expiring_soon`, `expired`, `revoked`, `quarantined`, duplicate suppression), and field-level `ContactHeader` disclosure.
-- `composition.py`: Evidence-backed section composition (`Summary`, `Education`, `Skills`, `Projects`, `Experience`, `Certifications`, `Achievements`, `Competitions`, `Publications`), omitting empty sections, rejecting ungrounded skills/claims, consuming validated `GroundedInferenceResult`s, and verifying `locked_bullet_digests`.
-- `tailoring.py`: Deterministic role-keyword reordering and `missing_skill_gaps` + internal `keyword_coverage_heuristic` (job description text treated strictly as untrusted data).
-- `budget.py`: Deterministic content-budget trimming (`optional bullet -> optional entry -> optional section`) while preserving `mandatory=True` and `locked=True` items verbatim (blocking if mandatory content alone overflows).
-- `comparison.py`: Semantic diff by stable entity IDs (excluding timestamps) with privacy-safe `public_summary`.
-- `validation.py`: Schema, digest, stale-ranking, URL (`HTTPS` only), secret/path, budget, and `strip_to_renderer_safe()` validation (stripping internal IDs and audit metadata).
+- `eligibility.py`: Destination approval verification for projects, claims, features, evidence, and profiles (`is_evidence_eligible_for_audience()`, `evaluate_claim_eligibility()`, explicit `PRIVATE_CV` denial blocking `PUBLIC_CV` fallback), repository availability/visibility recheck, canonical certificate lifecycle (`CertificateProcessingPolicy` `0.85` confidence / `30`-day window + `assess_certificate_lifecycle()`), hardened `is_safe_https_url()` (rejecting credentials, private/local hosts, encoded control chars), and trusted `owner_contact_policy` `ContactHeader` disclosure (request flags only narrow scope).
+- `composition.py`: Evidence-backed section composition, omitting empty sections, rejecting ungrounded/unauthorized claims, features, and skills, consuming validated `GroundedInferenceResult`s with skill/scope/evidence checks, detecting hidden mandatory/locked section conflicts, and verifying `locked_bullet_digests`.
+- `tailoring.py` & `budget.py`: Deterministic role-keyword reordering (`required * 3 + preferred * 1`) with effective priority reassignment so `apply_content_budget()` preserves role-relevant projects, never removes the last entry of a mandatory section, and blocks if mandatory/locked content overflows.
+- `validation.py`: Schema, digest, stale-ranking, URL, lock-presence, budget, and all-visible-field secret/path validation + `strip_to_renderer_safe()`.
 - `service.py` & `synthetic.py`: `generate_cv_candidate()`, `generate_dual_cv_candidates()`, and `careeros cv demo`.
 
 ---

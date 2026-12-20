@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from datetime import date
 from urllib.parse import urlparse
 
+from careeros.certificates.lifecycle import assess_certificate_lifecycle
+from careeros.certificates.models import (
+    CertificateLifecycleStatus,
+    CertificateProcessingPolicy,
+)
 from careeros.cv.models import ContactDisclosurePolicy, ContactHeader, CVAudience
 from careeros.knowledge.entities import (
     ApprovalRecord,
@@ -13,6 +20,7 @@ from careeros.knowledge.entities import (
     PersonalProfile,
     ProjectRecord,
     RepositoryRecord,
+    VerifiedClaim,
 )
 from careeros.knowledge.enums import (
     PrivacyClassification,
@@ -26,6 +34,9 @@ from careeros.models.common import StrictBaseModel
 _DISALLOWED_EVIDENCE_STATES = frozenset(
     {VerificationState.DISPUTED, VerificationState.REVOKED, VerificationState.UNKNOWN}
 )
+_DISALLOWED_CLAIM_STATES = frozenset(
+    {VerificationState.DISPUTED, VerificationState.REVOKED, VerificationState.UNKNOWN}
+)
 _CONFIRMED_CERT_STATES = frozenset(
     {VerificationState.ISSUER_VERIFIED, VerificationState.OWNER_CONFIRMED}
 )
@@ -36,6 +47,7 @@ _UNAPPROVED_TIERS = frozenset(
         PrivacyClassification.UNKNOWN,
     }
 )
+_ENCODED_CTRL_RE = re.compile(r"%(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])")
 
 
 def resolve_destination(audience: CVAudience) -> PublicationDestination:
@@ -46,11 +58,33 @@ def resolve_destination(audience: CVAudience) -> PublicationDestination:
 
 
 def is_safe_https_url(raw_url: str | None) -> bool:
-    """Validate that a hyperlink uses HTTPS with a non-empty host and no control chars."""
-    if not raw_url or any(ch.isspace() or ord(ch) < 32 for ch in raw_url):
+    """Validate HTTPS-only URL without credentials, local/private hosts, or control chars."""
+    if not raw_url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
         return False
-    parsed = urlparse(raw_url)
-    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+    if _ENCODED_CTRL_RE.search(raw_url):
+        return False
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    host_l = host.lower()
+    if host_l in {"localhost", "localhost.localdomain"} or host_l.endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host_l)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+            return False
+    except ValueError:
+        if "." not in host_l:
+            return False
+    return True
 
 
 def is_evidence_valid(ev: EvidenceRecord) -> bool:
@@ -58,6 +92,21 @@ def is_evidence_valid(ev: EvidenceRecord) -> bool:
     if ev.archived or not ev.is_current or ev.superseded_by is not None:
         return False
     return ev.verification_state not in _DISALLOWED_EVIDENCE_STATES
+
+
+def is_evidence_eligible_for_audience(
+    ev: EvidenceRecord,
+    *,
+    audience: CVAudience,
+) -> bool:
+    """Enforce evidence validity AND destination-appropriate privacy classification."""
+    if not is_evidence_valid(ev):
+        return False
+    if ev.privacy_tier in _UNAPPROVED_TIERS:
+        return False
+    if audience == CVAudience.PUBLIC:
+        return ev.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+    return ev.privacy_tier in {PrivacyClassification.PUBLIC_APPROVED, PrivacyClassification.PRIVATE}
 
 
 def index_approvals_by_target(
@@ -80,7 +129,7 @@ def verify_destination_approval(
     *,
     allow_public_fallback_for_private_cv: bool = False,
 ) -> ApprovalRecord | None:
-    """Return valid non-archived ApprovalRecord bound to destination and content digest."""
+    """Return valid non-archived ApprovalRecord; explicit denial blocks fallback."""
     appr = approvals_by_target.get((target_id, destination))
     if appr is None and allow_public_fallback_for_private_cv:
         appr = approvals_by_target.get((target_id, PublicationDestination.PUBLIC_CV))
@@ -129,6 +178,41 @@ def is_record_eligible_for_audience(
     return True, appr, None
 
 
+def evaluate_claim_eligibility(
+    claim: VerifiedClaim,
+    *,
+    audience: CVAudience,
+    approvals_by_target: dict[tuple[str, PublicationDestination], ApprovalRecord],
+    evidence_by_id: dict[str, EvidenceRecord],
+) -> tuple[bool, list[str], str | None]:
+    """Verify claim privacy, destination approval, state, and evidence eligibility."""
+    if claim.archived or claim.verification_state in _DISALLOWED_CLAIM_STATES:
+        return False, [], f"invalid_claim_state:{claim.id}"
+    ok, _, reason = is_record_eligible_for_audience(
+        claim,
+        record_id=claim.id,
+        privacy_tier=claim.privacy_tier,
+        archived=claim.archived,
+        audience=audience,
+        approvals_by_target=approvals_by_target,
+    )
+    if not ok:
+        return False, [], reason
+
+    eligible_ev: list[str] = []
+    for eid in claim.evidence_ids:
+        ev = evidence_by_id.get(eid)
+        if ev is None or not is_evidence_eligible_for_audience(ev, audience=audience):
+            return False, [], f"ineligible_claim_evidence:{claim.id}"
+        eligible_ev.append(eid)
+
+    if eligible_ev:
+        return True, eligible_ev, None
+    if claim.owner_confirmed and claim.verification_state == VerificationState.OWNER_CONFIRMED:
+        return True, [], None
+    return False, [], f"ungrounded_claim:{claim.id}"
+
+
 def evaluate_project_eligibility(
     project: ProjectRecord,
     *,
@@ -172,17 +256,31 @@ def evaluate_project_eligibility(
             if repo.visibility == "public" and repo.url and is_safe_https_url(repo.url):
                 repo_urls.append(repo.url)
 
-    # Confirm at least one current non-revoked evidence record exists for claims/features
     has_valid_ev = any(
-        (ev := evidence_by_id.get(eid)) is not None and is_evidence_valid(ev)
+        evaluate_claim_eligibility(
+            c,
+            audience=audience,
+            approvals_by_target=approvals_by_target,
+            evidence_by_id=evidence_by_id,
+        )[0]
         for c in snapshot.claims
-        if c.entity_id == project.id and not c.archived
-        for eid in c.evidence_ids
+        if c.entity_id == project.id
     ) or any(
-        (ev := evidence_by_id.get(eid)) is not None and is_evidence_valid(ev)
+        is_record_eligible_for_audience(
+            f,
+            record_id=f.id,
+            privacy_tier=f.privacy_tier,
+            archived=f.archived,
+            audience=audience,
+            approvals_by_target=approvals_by_target,
+        )[0]
+        and all(
+            (ev := evidence_by_id.get(eid)) is not None
+            and is_evidence_eligible_for_audience(ev, audience=audience)
+            for eid in f.evidence_ids
+        )
         for f in snapshot.project_features
         if f.project_id == project.id and not f.archived and f.verified
-        for eid in f.evidence_ids
     )
     if not has_valid_ev:
         return False, None, [], f"no_current_evidence:{project.id}"
@@ -198,16 +296,24 @@ def evaluate_certificate_status(
     evidence_by_id: dict[str, EvidenceRecord],
     reference_date: date,
     allow_expired: bool,
+    cert_policy: CertificateProcessingPolicy | None = None,
+    allow_low_confidence_owner_confirmed: bool = True,
 ) -> tuple[bool, ApprovalRecord | None, str | None, str | None]:
-    """Evaluate certificate lifecycle: valid, expiring_soon, expired, revoked, quarantined."""
+    """Evaluate certificate lifecycle using canonical CertificateProcessingPolicy."""
+    pol = cert_policy or CertificateProcessingPolicy()
     if cert.superseded_by is not None:
         return False, None, None, f"superseded_certificate:{cert.id}"
     if cert.verification_state in {VerificationState.REVOKED, VerificationState.DISPUTED}:
         return False, None, None, f"revoked_or_disputed_certificate:{cert.id}"
     if cert.verification_state not in _CONFIRMED_CERT_STATES:
         return False, None, None, f"quarantined_unconfirmed_certificate:{cert.id}"
-    if cert.confidence is not None and cert.confidence < 0.7:
-        return False, None, None, f"quarantined_low_confidence_certificate:{cert.id}"
+    if cert.confidence is not None and cert.confidence < pol.min_confidence_threshold:
+        is_owner_override = (
+            allow_low_confidence_owner_confirmed
+            and cert.verification_state == VerificationState.OWNER_CONFIRMED
+        )
+        if not is_owner_override:
+            return False, None, None, f"quarantined_low_confidence_certificate:{cert.id}"
 
     ok, appr, reason = is_record_eligible_for_audience(
         cert,
@@ -220,19 +326,25 @@ def evaluate_certificate_status(
     if not ok:
         return False, None, None, reason
 
-    if cert.evidence_ids and not any(
-        (ev := evidence_by_id.get(eid)) is not None and is_evidence_valid(ev)
+    if cert.evidence_ids and not all(
+        (ev := evidence_by_id.get(eid)) is not None
+        and is_evidence_eligible_for_audience(ev, audience=audience)
         for eid in cert.evidence_ids
     ):
         return False, None, None, f"invalid_certificate_evidence:{cert.id}"
 
-    if cert.expiry_date is not None:
-        if cert.expiry_date < reference_date:
-            if not allow_expired:
-                return False, None, None, f"expired_certificate:{cert.id}"
-            return True, appr, "expired", None
-        if (cert.expiry_date - reference_date).days <= 60:
-            return True, appr, "expiring_soon", None
+    assessment = assess_certificate_lifecycle(
+        cert.expiry_date,
+        evaluation_date=reference_date,
+        expiring_soon_days=pol.expiring_soon_days,
+        explicit_no_expiry=(cert.expiry_date is None),
+    )
+    if assessment.status == CertificateLifecycleStatus.EXPIRED:
+        if not allow_expired:
+            return False, None, None, f"expired_certificate:{cert.id}"
+        return True, appr, "expired", None
+    if assessment.status == CertificateLifecycleStatus.EXPIRING_SOON:
+        return True, appr, "expiring_soon", None
     return True, appr, "valid", None
 
 
@@ -241,36 +353,64 @@ def extract_contact_header(
     *,
     audience: CVAudience,
     contact_policy: ContactDisclosurePolicy,
+    approvals_by_target: dict[tuple[str, PublicationDestination], ApprovalRecord],
+    owner_contact_policy: ContactDisclosurePolicy | None = None,
 ) -> ContactHeader:
-    """Build contact header using explicit field-level disclosure authorization."""
-    if profile.archived or profile.privacy_tier in _UNAPPROVED_TIERS:
-        return ContactHeader(full_name="Authorized Profile Unavailable")
-    if (
-        audience == CVAudience.PUBLIC
-        and profile.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
-    ):
+    """Build contact header from trusted owner approval; request flags only narrow scope."""
+    ok, _, _ = is_record_eligible_for_audience(
+        profile,
+        record_id=profile.id,
+        privacy_tier=profile.privacy_tier,
+        archived=profile.archived,
+        audience=audience,
+        approvals_by_target=approvals_by_target,
+    )
+    if not ok:
         return ContactHeader(full_name="Authorized Profile Unavailable")
 
-    full_name = profile.full_name if contact_policy.include_full_name else "Candidate"
-    headline = profile.headline if contact_policy.include_headline else None
-
-    if audience == CVAudience.PUBLIC:
-        allowed_set = set(contact_policy.include_public_emails)
-        emails = [e for e in profile.emails if e in allowed_set]
-    else:
-        emails = (
-            [e for e in profile.emails if e in set(contact_policy.include_public_emails)]
-            if contact_policy.include_public_emails
-            else list(profile.emails)
+    # Trusted owner policy bounds request-level flags (default-deny for PUBLIC if absent)
+    trusted = owner_contact_policy or (
+        ContactDisclosurePolicy(
+            include_full_name=True,
+            include_headline=True,
+            include_public_emails=[],
+            include_phone=False,
+            allowed_link_keys=[],
         )
+        if audience == CVAudience.PUBLIC
+        else ContactDisclosurePolicy(
+            include_full_name=True,
+            include_headline=True,
+            include_public_emails=list(profile.emails),
+            include_phone=True,
+            allowed_link_keys=list(profile.links.keys()),
+        )
+    )
 
-    phone = profile.phone if (contact_policy.include_phone and profile.phone) else None
-    allowed_links = set(contact_policy.allowed_link_keys)
-    links = {
-        k: v
-        for k, v in profile.links.items()
-        if k in allowed_links and is_safe_https_url(v)
-    }
+    full_name = (
+        profile.full_name
+        if (trusted.include_full_name and contact_policy.include_full_name)
+        else "Candidate"
+    )
+    headline = (
+        profile.headline if (trusted.include_headline and contact_policy.include_headline) else None
+    )
+
+    trusted_emails = set(trusted.include_public_emails)
+    req_emails = set(contact_policy.include_public_emails)
+    if audience == CVAudience.PUBLIC:
+        emails = [e for e in profile.emails if e in trusted_emails and e in req_emails]
+    else:
+        allowed_priv = trusted_emails if not req_emails else (trusted_emails & req_emails)
+        emails = [e for e in profile.emails if e in allowed_priv]
+
+    phone = (
+        profile.phone
+        if (trusted.include_phone and contact_policy.include_phone and profile.phone)
+        else None
+    )
+    allowed_links = set(trusted.allowed_link_keys) & set(contact_policy.allowed_link_keys)
+    links = {k: v for k, v in profile.links.items() if k in allowed_links and is_safe_https_url(v)}
     return ContactHeader(
         full_name=full_name,
         headline=headline,

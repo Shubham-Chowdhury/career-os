@@ -111,7 +111,7 @@ def apply_content_budget(
         if not over_budget:
             break
 
-        # Step A: lowest-priority optional bullet across entries with > 1 bullet
+        # Step A: lowest-priority optional bullet
         cand_bullets: list[tuple[int, str, CVSection, CVEntry, CVBullet]] = []
         for sec in working:
             for ent in sec.entries:
@@ -134,9 +134,12 @@ def apply_content_budget(
             )
             continue
 
-        # Step B: lowest-priority optional entry
+        # Step B: lowest-priority optional entry (never remove last entry of a mandatory section)
         cand_entries: list[tuple[int, str, CVSection, CVEntry]] = []
         for sec in working:
+            sec_mand = _is_section_mandatory(sec, policy)
+            if sec_mand and len(sec.entries) <= 1:
+                continue
             for ent in sec.entries:
                 if not _is_entry_mandatory(ent):
                     cand_entries.append((ent.priority, ent.entry_id, sec, ent))
@@ -150,21 +153,6 @@ def apply_content_budget(
                     item_kind="entry",
                     section=sec.section,
                     reason="budget_entry_or_line_limit",
-                )
-            )
-            continue
-
-        # Step C: lowest-priority optional section
-        cand_secs = [s for s in working if not _is_section_mandatory(s, policy)]
-        if cand_secs:
-            victim_s = min(cand_secs, key=lambda s: (s.priority, s.section.value))
-            working.remove(victim_s)
-            trimmed.append(
-                TrimmedItemRecord(
-                    item_id=victim_s.section.value,
-                    item_kind="section",
-                    section=victim_s.section,
-                    reason="budget_section_limit",
                 )
             )
             continue

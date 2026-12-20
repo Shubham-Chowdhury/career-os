@@ -62,10 +62,19 @@ def test_group_a_models_validation_and_timestamp_independent_digest() -> None:
     assert res1.semantic_digest == res2.semantic_digest
     assert res1.document is not None and res1.document.verify_semantic_digest()
 
-    # Nested mutation breaks semantic digest verification
-    mutated = res1.document.model_copy(deep=True)
-    mutated.sections[0].entries[0].title = "Tampered Title"
+    # Frozen model protections & tampering detection via model_copy (FIX-003)
+    bad_entry = res1.document.sections[0].entries[0].model_copy(update={"title": "Tampered Title"})
+    bad_sec = res1.document.sections[0].model_copy(
+        update={"entries": [bad_entry, *res1.document.sections[0].entries[1:]]}
+    )
+    mutated = res1.document.model_copy(
+        update={"sections": [bad_sec, *res1.document.sections[1:]]}
+    )
+    assert res1.document.verify_semantic_digest() is True
     assert mutated.verify_semantic_digest() is False
+    assert res1.document.sections[0].entries[0].title != "Tampered Title"
+    with pytest.raises(ValidationError):
+        setattr(res1.document.sections[0].entries[0], "title", "Cannot Mutate")
 
     # Renderer-safe projection strips internal IDs and audit fields
     assert res1.renderer_safe_document is not None
@@ -92,7 +101,12 @@ def test_group_b_public_privacy_canary_exclusion_and_destination_isolation() -> 
         ),
         generated_at=ts,
     )
-    res = generate_cv_candidate(snap, pub_req)
+    owner_pub = ContactDisclosurePolicy(
+        include_public_emails=["public@example.dev"],
+        include_phone=False,
+        allowed_link_keys=["github"],
+    )
+    res = generate_cv_candidate(snap, pub_req, owner_contact_policy=owner_pub)
     assert res.status == "ready" and res.renderer_safe_document is not None
     dumped = json.dumps(res.renderer_safe_document.model_dump(mode="json"))
     assert "Deterministic Career Pipeline" in dumped

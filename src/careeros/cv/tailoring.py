@@ -20,33 +20,36 @@ def _extract_safe_keywords(target_role: TargetRoleProfile) -> tuple[set[str], se
     return req, pref
 
 
-def _bullet_match_score(bullet: CVBullet, keywords: set[str]) -> int:
-    text_lower = bullet.text.lower()
-    tag_tokens = {t.lower() for t in bullet.technologies}
-    hits = sum(1 for kw in keywords if kw in tag_tokens or kw in text_lower)
-    return hits
+def _bullet_tokens(bullet: CVBullet) -> set[str]:
+    tokens = {t.strip().lower() for t in bullet.technologies if t.strip()}
+    tokens.update(_TOKEN_RE.findall(bullet.text.lower()))
+    return tokens
 
 
-def _entry_match_score(entry: CVEntry, keywords: set[str]) -> int:
-    tag_tokens = {t.lower() for t in entry.tags}
-    title_desc = f"{entry.title} {entry.description or ''}".lower()
-    hits = sum(1 for kw in keywords if kw in tag_tokens or kw in title_desc)
-    hits += sum(_bullet_match_score(b, keywords) for b in entry.bullets)
-    return hits
+def _bullet_match_score(bullet: CVBullet, req: set[str], pref: set[str]) -> int:
+    toks = _bullet_tokens(bullet)
+    return sum(3 for kw in req if kw in toks) + sum(1 for kw in pref if kw in toks)
+
+
+def _entry_match_score(entry: CVEntry, req: set[str], pref: set[str]) -> int:
+    toks = {t.strip().lower() for t in entry.tags if t.strip()}
+    toks.update(_TOKEN_RE.findall(f"{entry.title} {entry.description or ''}".lower()))
+    score = sum(3 for kw in req if kw in toks) + sum(1 for kw in pref if kw in toks)
+    score += sum(_bullet_match_score(b, req, pref) for b in entry.bullets)
+    return score
 
 
 def apply_role_tailoring(
     sections: list[CVSection],
     target_role: TargetRoleProfile | None,
 ) -> tuple[list[CVSection], list[str], float | None]:
-    """Reorder verified projects, skills & bullets for role fit; report missing skill gaps."""
+    """Reorder verified projects, skills & bullets and assign effective budget priorities."""
     if target_role is None:
         return sections, [], None
 
     req_keywords, pref_keywords = _extract_safe_keywords(target_role)
     all_keywords = req_keywords | pref_keywords
 
-    # Collect all verified skills/tags present across composed sections (never fabricate gaps!)
     present_skills: set[str] = set()
     for sec in sections:
         for ent in sec.entries:
@@ -60,25 +63,27 @@ def apply_role_tailoring(
         round(max(0.0, min(1.0, matched_req / len(req_keywords))), 4) if req_keywords else 1.0
     )
 
-    # Reorder sections if target_role specifies section_priority
     sec_order = list(target_role.section_priority)
     sec_rank = {kind: idx for idx, kind in enumerate(sec_order)}
     ordered_sections = sorted(
         sections,
-        key=lambda s: (sec_rank.get(s.section, 100 + sections.index(s))),
+        key=lambda s: sec_rank.get(s.section, 100 + sections.index(s)),
     )
 
     tailored_sections: list[CVSection] = []
     for sec in ordered_sections:
         if sec.section == CVSectionKind.PROJECTS:
-            # Keep mandatory/locked entries first, then sort by role relevance + priority
             new_entries: list[CVEntry] = []
             for ent in sec.entries:
-                # Reorder non-locked bullets by role keyword match + priority
                 locked_pos = [(i, b) for i, b in enumerate(ent.bullets) if b.locked]
                 unlocked = sorted(
                     [b for b in ent.bullets if not b.locked],
-                    key=lambda b: (-_bullet_match_score(b, all_keywords), -b.priority, b.bullet_id),
+                    key=lambda b: (
+                        -int(b.mandatory),
+                        -_bullet_match_score(b, req_keywords, pref_keywords),
+                        -b.priority,
+                        b.bullet_id,
+                    ),
                 )
                 rebuilt_bullets: list[CVBullet] = []
                 u_iter = iter(unlocked)
@@ -88,19 +93,33 @@ def apply_role_tailoring(
                         rebuilt_bullets.append(locked_map[idx])
                     else:
                         rebuilt_bullets.append(next(u_iter))
-                new_entries.append(ent.model_copy(update={"bullets": rebuilt_bullets}))
+                # Assign effective priority matching tailored bullet order so budget agrees
+                pri_bullets = [
+                    b
+                    if (b.locked or b.mandatory)
+                    else b.model_copy(update={"priority": max(10, 85 - b_idx * 5)})
+                    for b_idx, b in enumerate(rebuilt_bullets)
+                ]
+                new_entries.append(ent.model_copy(update={"bullets": pri_bullets}))
 
             sorted_entries = sorted(
                 new_entries,
                 key=lambda e: (
                     not e.mandatory,
                     not e.locked,
-                    -_entry_match_score(e, all_keywords),
+                    -_entry_match_score(e, req_keywords, pref_keywords),
                     -e.priority,
                     e.entry_id,
                 ),
             )
-            tailored_sections.append(sec.model_copy(update={"entries": sorted_entries}))
+            # Assign effective priority matching tailored order so budget preserves top-relevant
+            effective_entries = [
+                e
+                if (e.mandatory or e.locked)
+                else e.model_copy(update={"priority": max(10, 95 - e_idx * 5)})
+                for e_idx, e in enumerate(sorted_entries)
+            ]
+            tailored_sections.append(sec.model_copy(update={"entries": effective_entries}))
         elif sec.section == CVSectionKind.SKILLS:
             new_skill_entries: list[CVEntry] = []
             for ent in sec.entries:

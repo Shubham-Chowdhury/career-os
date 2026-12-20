@@ -5,8 +5,10 @@ from careeros.cv.comparison import compare_cv_documents
 from careeros.cv.composition import compose_cv_sections
 from careeros.cv.eligibility import (
     evaluate_certificate_status,
+    evaluate_claim_eligibility,
     evaluate_project_eligibility,
     extract_contact_header,
+    is_evidence_eligible_for_audience,
     is_evidence_valid,
     is_safe_https_url,
     resolve_destination,
@@ -70,10 +72,12 @@ __all__ = [
     "compose_cv_sections",
     "estimate_content_lines",
     "evaluate_certificate_status",
+    "evaluate_claim_eligibility",
     "evaluate_project_eligibility",
     "extract_contact_header",
     "generate_cv_candidate",
     "generate_dual_cv_candidates",
+    "is_evidence_eligible_for_audience",
     "is_evidence_valid",
     "is_safe_https_url",
     "resolve_destination",
