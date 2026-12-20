@@ -238,9 +238,10 @@ def test_fix006_cleanup_container_fail_closed_paths() -> None:
         assert exc_run.value.code == "CONTAINER_CLEANUP_FAILED"
     assert mock_running_run.call_count == _CLEANUP_MAX_ATTEMPTS * 2
     running_rm_calls = [c.args[0] for c in mock_running_run.call_args_list if c.args[0][1] == "rm"]
-    assert running_rm_calls == [
-        ["/usr/bin/docker", "rm", "-f", "careeros-cert-test3"]
-    ] * _CLEANUP_MAX_ATTEMPTS
+    assert (
+        running_rm_calls
+        == [["/usr/bin/docker", "rm", "-f", "careeros-cert-test3"]] * _CLEANUP_MAX_ATTEMPTS
+    )
     assert mock_running_sleep.call_args_list == expected_backoffs
 
     # 4. Daemon unavailable / permission error on inspect -> fails closed without raw stderr
@@ -291,9 +292,10 @@ def test_fix006_cleanup_container_fail_closed_paths() -> None:
         assert exc_exited.value.code == "CONTAINER_CLEANUP_FAILED"
     assert mock_exited_run.call_count == _CLEANUP_MAX_ATTEMPTS * 2
     exited_rm_calls = [c.args[0] for c in mock_exited_run.call_args_list if c.args[0][1] == "rm"]
-    assert exited_rm_calls == [
-        ["/usr/bin/docker", "rm", "-f", "careeros-cert-test6"]
-    ] * _CLEANUP_MAX_ATTEMPTS
+    assert (
+        exited_rm_calls
+        == [["/usr/bin/docker", "rm", "-f", "careeros-cert-test6"]] * _CLEANUP_MAX_ATTEMPTS
+    )
     assert mock_exited_sleep.call_args_list == expected_backoffs
 
 
