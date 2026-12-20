@@ -21,6 +21,7 @@ from careeros.intelligence.gemini import (
     GeminiFreeTierConfig,
     GeminiFreeTierProvider,
     UrllibGeminiTransport,
+    _NoRedirectHandler,
 )
 from careeros.intelligence.grounding import validate_grounded_response
 from careeros.intelligence.models import (
@@ -369,9 +370,7 @@ def test_group_f_auth_rate_limit_and_fallback_cache_isolation() -> None:
 
     # 429 retries bounded then falls back
     sleeps: list[float] = []
-    t_429 = _StubGeminiTransport(
-        [(429, {"retry-after": "1"}, b""), (429, {}, b""), (429, {}, b"")]
-    )
+    t_429 = _StubGeminiTransport([(429, {"retry-after": "1"}, b""), (429, {}, b""), (429, {}, b"")])
     p_429 = GeminiFreeTierProvider(
         config=_enabled_config(),
         credential=GeminiCredential("k"),
@@ -463,16 +462,18 @@ def test_group_g_adversarial_grounding_and_certification() -> None:
             technologies=["Python"],
             target_project_id="proj_telemetry",
         ),
+        # Test B — Semantic grounding rejection: valid schema fact_type inappropriate for task
         CandidateAssertion(
             assertion_id="bad_fact_type",
             kind="project_summary",
             subject_id="proj_telemetry",
-            fact_type="wrong_type",
+            fact_type="technology_usage",
             text="Deterministic log aggregation pipeline in Python.",
             evidence_ids=["ev_synth_01"],
             technologies=["Python"],
             target_project_id="proj_telemetry",
         ),
+        # Test C — Factual value manipulation
         CandidateAssertion(
             assertion_id="bad_fact_val",
             kind="project_summary",
@@ -485,6 +486,20 @@ def test_group_g_adversarial_grounding_and_certification() -> None:
             target_project_id="proj_telemetry",
         ),
     ]
+    # Test A — Schema rejection via model_validate()
+    with pytest.raises(ValidationError):
+        CandidateAssertion.model_validate(
+            {
+                "assertion_id": "bad_schema",
+                "kind": "project_summary",
+                "subject_id": "proj_telemetry",
+                "fact_type": "wrong_type",
+                "text": "Deterministic log aggregation pipeline in Python.",
+                "evidence_ids": ["ev_synth_01"],
+                "technologies": ["Python"],
+                "target_project_id": "proj_telemetry",
+            }
+        )
     res_bad = validate_grounded_response(
         InferenceResponse(
             candidates=bad_cands,
@@ -527,7 +542,9 @@ def test_group_g_adversarial_grounding_and_certification() -> None:
     team_snap = snap.model_copy(
         update={
             "evidence": [
-                e.model_copy(update={"contribution_scope": ContributionScope.TEAM_CONTRIBUTION})
+                e.model_copy(
+                    update={"contribution_scope": ContributionScope.PROJECT_IMPLEMENTATION}
+                )
                 if e.id == "ev_synth_01"
                 else e
                 for e in snap.evidence
@@ -537,24 +554,69 @@ def test_group_g_adversarial_grounding_and_certification() -> None:
     req_team = build_disclosable_inference_request(
         team_snap, task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION
     )
+    fp_team = compute_inference_fingerprint(
+        req_team, provider=ProviderKind.GEMINI_FREE, model="gemini-2.5-flash", policy_version="1"
+    )
     valid_team = CandidateAssertion(
         assertion_id="ok_team",
         kind="career_bullet",
         subject_id="proj_telemetry",
         fact_type="technology_usage",
-        contribution_scope=ContributionScope.TEAM_CONTRIBUTION,
+        contribution_scope=ContributionScope.PROJECT_IMPLEMENTATION,
         text="Project 'Synthetic Telemetry Pipeline' uses Python.",
         evidence_ids=["ev_synth_01"],
         technologies=["Python"],
         target_project_id="proj_telemetry",
     )
+    # Test E — PROJECT_IMPLEMENTATION cannot be turned into personal_contribution
+    forbad_scope_cand = CandidateAssertion(
+        assertion_id="bad_scope_personal",
+        kind="career_bullet",
+        subject_id="proj_telemetry",
+        fact_type="personal_contribution",
+        contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+        text="Implemented Synthetic Telemetry Pipeline using Python.",
+        evidence_ids=["ev_synth_01"],
+        technologies=["Python"],
+        target_project_id="proj_telemetry",
+    )
     res_team = validate_grounded_response(
-        InferenceResponse(candidates=[valid_team], metadata=meta),
+        InferenceResponse(candidates=[valid_team, forbad_scope_cand], metadata=meta),
         request=req_team,
         snapshot=team_snap,
-        fingerprint=fp_bullet,
+        fingerprint=fp_team,
     )
     assert len(res_team.validated_claims) == 1
+    assert len(res_team.rejected_claims) == 1
+
+    # UNSPECIFIED scope also cannot be converted into personal_contribution
+    unspec_snap = snap.model_copy(
+        update={
+            "evidence": [
+                e.model_copy(update={"contribution_scope": ContributionScope.UNSPECIFIED})
+                if e.id == "ev_synth_01"
+                else e
+                for e in snap.evidence
+            ]
+        }
+    )
+    req_unspec = build_disclosable_inference_request(
+        unspec_snap, task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION
+    )
+    fp_unspec = compute_inference_fingerprint(
+        req_unspec,
+        provider=ProviderKind.GEMINI_FREE,
+        model="gemini-2.5-flash",
+        policy_version="1",
+    )
+    res_unspec = validate_grounded_response(
+        InferenceResponse(candidates=[forbad_scope_cand], metadata=meta),
+        request=req_unspec,
+        snapshot=unspec_snap,
+        fingerprint=fp_unspec,
+    )
+    assert res_unspec.validated_claims == []
+    assert len(res_unspec.rejected_claims) == 1
 
     # 3. Valid CERTIFICATION_SUMMARY + wrong cert rejection
     cert_ok = CandidateAssertion(
@@ -564,8 +626,8 @@ def test_group_g_adversarial_grounding_and_certification() -> None:
         fact_type="certification_summary",
         contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
         text=(
-            "Certification 'Synthetic Cloud Practitioner' issued by "
-            "Example Cloud Institute on 2026-06-15."
+            "Certification 'Synthetic Cloud Systems Credential' issued by "
+            "Synthetic Engineering Guild on 2026-06-01, expires 2028-06-01."
         ),
         evidence_ids=["ev_synth_cert_issuer"],
     )
@@ -606,12 +668,13 @@ def test_group_h_gemini_error_branches_and_transport() -> None:
     for _ in range(35):
         deep_json = {"nested": deep_json}
 
-    for status, headers, body, expected_code in [
+    error_cases: list[tuple[int, dict[str, str], bytes, str]] = [
         (404, {}, b"", "MODEL_UNAVAILABLE"),
         (500, {}, b"", "PROVIDER_SERVER_ERROR"),
         (200, {}, b"[]", "INVALID_PROVIDER_JSON"),
         (200, {}, json.dumps(deep_json).encode("utf-8"), "INVALID_PROVIDER_JSON"),
-    ]:
+    ]
+    for status, headers, body, expected_code in error_cases:
         p_err = GeminiFreeTierProvider(
             config=_enabled_config(),
             credential=GeminiCredential("k"),
@@ -734,3 +797,116 @@ def test_group_h_gemini_error_branches_and_transport() -> None:
                 max_response_bytes=100,
             )
         assert exc_net.value.code == "PROVIDER_TRANSPORT_ERROR"
+
+    # Additional Gemini coverage branches (cred repr/str, model_id, _NoRedirectHandler, envelope)
+    cred = GeminiCredential("secret-val")
+    assert repr(cred) == "GeminiCredential(***)"
+    assert str(cred) == "GeminiCredential(***)"
+    assert "secret-val" not in repr(cred)
+
+    p_disabled = GeminiFreeTierProvider(config=GeminiFreeTierConfig(), credential=cred)
+    assert p_disabled.model_id == "gemini-2.5-flash"
+    with pytest.raises(InferenceError) as exc_dis:
+        p_disabled.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
+    assert exc_dis.value.code == "PROVIDER_DISABLED"
+
+    with pytest.raises(InferenceError) as exc_nr:
+        _NoRedirectHandler().redirect_request(
+            MagicMock(), MagicMock(), 302, "Found", {}, "https://evil.example.com"
+        )
+    assert exc_nr.value.code == "REDIRECT_REJECTED"
+
+    # Expired deadline before first request
+    p_expired = GeminiFreeTierProvider(
+        config=_enabled_config(),
+        credential=cred,
+        transport=_StubGeminiTransport([]),
+        clock=lambda: 200.0,
+    )
+    with pytest.raises(InferenceError) as exc_exp:
+        p_expired.generate(req, rendered_prompt=prompt, deadline_monotonic=100.0)
+    assert exc_exp.value.code == "PROVIDER_TIMEOUT"
+
+    # Malformed outer/inner envelope & non-200 HTTP & non-finite JSON & oversized inner_text
+    bad_envelopes: list[tuple[int, dict[str, str], bytes, str]] = [
+        (418, {}, b"", "PROVIDER_HTTP_ERROR"),
+        (200, {}, b'{"a": NaN}', "INVALID_PROVIDER_JSON"),
+        (
+            200,
+            {},
+            json.dumps({"candidates": [{"finishReason": "STOP", "content": "bad"}]}).encode(
+                "utf-8"
+            ),
+            "INVALID_PROVIDER_JSON",
+        ),
+        (
+            200,
+            {},
+            json.dumps(
+                {"candidates": [{"finishReason": "STOP", "content": {"parts": []}}]}
+            ).encode("utf-8"),
+            "INVALID_PROVIDER_JSON",
+        ),
+        (
+            200,
+            {},
+            json.dumps(
+                {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": 123}]}}]}
+            ).encode("utf-8"),
+            "INVALID_PROVIDER_JSON",
+        ),
+        (
+            200,
+            {},
+            json.dumps(
+                {
+                    "candidates": [
+                        {"finishReason": "STOP", "content": {"parts": [{"text": "x" * 300}]}}
+                    ]
+                }
+            ).encode("utf-8"),
+            "RESPONSE_TOO_LARGE",
+        ),
+        (
+            200,
+            {},
+            json.dumps(
+                {
+                    "candidates": [
+                        {"finishReason": "STOP", "content": {"parts": [{"text": "not-json"}]}}
+                    ]
+                }
+            ).encode("utf-8"),
+            "INVALID_PROVIDER_JSON",
+        ),
+        (
+            200,
+            {},
+            _gemini_ok_bytes(
+                {"output_schema_version": OUTPUT_SCHEMA_VERSION, "candidates": "not-a-list"}
+            ),
+            "INVALID_PROVIDER_JSON",
+        ),
+        (
+            200,
+            {},
+            _gemini_ok_bytes(
+                {"output_schema_version": OUTPUT_SCHEMA_VERSION, "candidates": [{"bad": 1}]}
+            ),
+            "INVALID_PROVIDER_JSON",
+        ),
+    ]
+    tight_req = req.model_copy(
+        update={"budget": InferenceBudget(max_requests=1, max_retries=0, max_output_chars=256)}
+    )
+    for st, hdrs, raw_b, exp_code in bad_envelopes:
+        p_bad_env = GeminiFreeTierProvider(
+            config=_enabled_config(),
+            credential=cred,
+            transport=_StubGeminiTransport([(st, hdrs, raw_b)]),
+            clock=lambda: 100.0,
+        )
+        with pytest.raises(InferenceError) as exc_env:
+            p_bad_env.generate(tight_req, rendered_prompt=prompt, deadline_monotonic=200.0)
+        assert exc_env.value.code == exp_code
+        assert exc_env.value.requests_used == 1

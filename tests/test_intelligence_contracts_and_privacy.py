@@ -41,6 +41,7 @@ from careeros.knowledge.entities import ApprovalRecord
 from careeros.knowledge.enums import (
     ContributionScope,
     PublicationDestination,
+    VerificationState,
 )
 from careeros.knowledge.privacy import record_content_digest
 
@@ -335,7 +336,7 @@ def test_group_i_cli_intelligence_demo_and_error() -> None:
     assert json.loads(out_bad.getvalue())["error_code"] == "INPUT_VALIDATION_ERROR"
 
 
-def test_group_j_cache_bounds_eviction_budget_and_fallback_branches() -> None:
+def test_group_j_cache_positive_hit_eviction_and_invalidation() -> None:
     with pytest.raises(ValueError):
         InMemoryInferenceCache(max_entries=0)
     with pytest.raises(ValueError):
@@ -348,107 +349,221 @@ def test_group_j_cache_bounds_eviction_budget_and_fallback_branches() -> None:
     req_bullet = build_disclosable_inference_request(
         snap, task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION
     )
-    req_cert = build_disclosable_inference_request(
-        snap, task_type=IntelligenceTaskType.CERTIFICATION_SUMMARY
-    )
-
-    prompt_proj = render_inference_prompt(req_proj)
-    prompt_bullet = render_inference_prompt(req_bullet)
-    prompt_cert = render_inference_prompt(req_cert)
-
     fb = DeterministicFallbackProvider()
-    res_proj = fb.generate(req_proj, rendered_prompt=prompt_proj, deadline_monotonic=9999999999.0)
+    res_proj = fb.generate(
+        req_proj, rendered_prompt=render_inference_prompt(req_proj), deadline_monotonic=9999999999.0
+    )
     res_bullet = fb.generate(
-        req_bullet, rendered_prompt=prompt_bullet, deadline_monotonic=9999999999.0
+        req_bullet,
+        rendered_prompt=render_inference_prompt(req_bullet),
+        deadline_monotonic=9999999999.0,
     )
 
     fp_proj = compute_inference_fingerprint(
-        req_proj, provider=ProviderKind.DETERMINISTIC, model="det", policy_version="2026.12.20"
+        req_proj,
+        provider=ProviderKind.DETERMINISTIC,
+        model=DeterministicFallbackProvider.MODEL_ID,
+        policy_version="2026.12.20",
     )
     fp_bullet = compute_inference_fingerprint(
-        req_bullet, provider=ProviderKind.DETERMINISTIC, model="det", policy_version="2026.12.20"
+        req_bullet,
+        provider=ProviderKind.DETERMINISTIC,
+        model=DeterministicFallbackProvider.MODEL_ID,
+        policy_version="2026.12.20",
     )
     assert fp_proj != fp_bullet
 
-    # Budget changes fingerprint
-    req_small_budget = req_proj.model_copy(update={"budget": InferenceBudget(max_output_chars=256)})
-    fp_small = compute_inference_fingerprint(
-        req_small_budget,
-        provider=ProviderKind.DETERMINISTIC,
-        model="det",
-        policy_version="2026.12.20",
-    )
-    assert fp_small != fp_proj
-
+    # A, B, C: Positive cache hit, cache_hit=True, zero provider requests
     cache = InMemoryInferenceCache(max_entries=1)
     cache.put(fp_proj, res_proj)
-    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is not None
+    hit = cache.get_validated(fp_proj, request=req_proj, snapshot=snap)
+    assert hit is not None
+    assert hit.metadata.cache_hit is True
+    assert hit.metadata.requests_used == 0
+    assert len(hit.validated_claims) == 1
 
-    # Evicts oldest when max_entries=1
+    # D: Replacing existing key at capacity preserves entry; new key evicts oldest
+    cache.put(fp_proj, res_proj)
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is not None
     cache.put(fp_bullet, res_bullet)
     assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is None
     assert cache.get_validated(fp_bullet, request=req_bullet, snapshot=snap) is not None
 
-    # Oversized cached output is evicted when validated against tighter budget
-    big_claim = res_proj.candidates[0].model_copy(update={"text": "x" * 300})
-    res_big = res_proj.model_copy(update={"candidates": [big_claim]})
-    cache.put(fp_small, res_big)
-    assert cache.get_validated(fp_small, request=req_small_budget, snapshot=snap) is None
-
-    # Sensitive/rejected cached entry is rejected and evicted (returns None)
-    secret_claim = res_proj.candidates[0].model_copy(update={"text": "leak@example.com"})
-    res_secret = res_proj.model_copy(update={"candidates": [secret_claim]})
-    cache.put(fp_proj, res_secret)
-    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is None
-    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is None
-
-    # Fallback branches: missing project summary, missing project evidence, missing cert evidence
-    empty_proj_req = InferenceRequest(
-        task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
-        approved_projects=[
-            ApprovedProjectContext(
-                project_id="p_no_sum",
-                title="No Summary",
-                summary=None,
-                technologies=["Python"],
-                evidence_ids=["ev_1"],
-            ),
-            ApprovedProjectContext(
-                project_id="p_no_ev",
-                title="No Evidence",
-                summary="Has summary",
-                technologies=["Python"],
-                evidence_ids=[],
-            ),
-        ],
+    # E: Oversized cached response rejected and evicted
+    req_small = req_proj.model_copy(update={"budget": InferenceBudget(max_output_chars=256)})
+    fp_small = compute_inference_fingerprint(
+        req_small,
+        provider=ProviderKind.DETERMINISTIC,
+        model=DeterministicFallbackProvider.MODEL_ID,
+        policy_version="2026.12.20",
     )
-    fb_proj = fb.generate(
+    assert fp_small != fp_proj
+    big_claim = res_proj.candidates[0].model_copy(update={"text": "x" * 300})
+    cache.put(fp_small, res_proj.model_copy(update={"candidates": [big_claim]}))
+    assert cache.get_validated(fp_small, request=req_small, snapshot=snap) is None
+
+    # F & J: Sensitive cached content is rejected, evicted, and never exposed
+    secret_claim = res_proj.candidates[0].model_copy(update={"text": "leak@example.com"})
+    cache.put(fp_proj, res_proj.model_copy(update={"candidates": [secret_claim]}))
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is None
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is None
+
+    # G: Revoked evidence invalidates cached inference
+    cache.put(fp_proj, res_proj)
+    revoked_snap = snap.model_copy(
+        update={
+            "evidence": [
+                e.model_copy(update={"verification_state": VerificationState.REVOKED})
+                if e.id == "ev_synth_01"
+                else e
+                for e in snap.evidence
+            ]
+        }
+    )
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=revoked_snap) is None
+
+    # H & I: Changed model/policy invalidates cached inference
+    cache.put(fp_proj, res_proj)
+    assert (
+        cache.get_validated(fp_proj, request=req_proj, snapshot=snap, policy_version="2027.01.01")
+        is None
+    )
+    wrong_model_res = res_proj.model_copy(
+        update={"metadata": res_proj.metadata.model_copy(update={"model": "other-model"})}
+    )
+    cache.put(fp_proj, wrong_model_res)
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is None
+
+    # PrivacyViolationError during current disclosure rebuilding evicts cached entry
+    cache.put(fp_proj, res_proj)
+    poisoned_snap = snap.model_copy(
+        update={
+            "evidence": [
+                e.model_copy(update={"manifest_facts": {"language": "secret.owner@example.com"}})
+                if e.id == "ev_synth_01"
+                else e
+                for e in snap.evidence
+            ]
+        }
+    )
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=poisoned_snap) is None
+    assert cache.get_validated(fp_proj, request=req_proj, snapshot=snap) is None
+
+
+def test_group_k_deterministic_fallback_branches() -> None:
+    fb = DeterministicFallbackProvider()
+
+    # Empty project collection
+    empty_proj_req = InferenceRequest(task_type=IntelligenceTaskType.PROJECT_ANALYSIS)
+    res_empty_proj = fb.generate(
         empty_proj_req,
         rendered_prompt=render_inference_prompt(empty_proj_req),
         deadline_monotonic=9999999999.0,
     )
-    assert len(fb_proj.candidates) == 1
-    assert "p_no_ev" in fb_proj.missing_information[0]
+    assert res_empty_proj.candidates == []
+    assert "No publicly approved" in res_empty_proj.missing_information[0]
 
-    fb_cert = fb.generate(req_cert, rendered_prompt=prompt_cert, deadline_monotonic=9999999999.0)
-    assert len(fb_cert.candidates) == 1
+    # Empty certification collection
+    empty_cert_req = InferenceRequest(task_type=IntelligenceTaskType.CERTIFICATION_SUMMARY)
+    res_empty_cert = fb.generate(
+        empty_cert_req,
+        rendered_prompt=render_inference_prompt(empty_cert_req),
+        deadline_monotonic=9999999999.0,
+    )
+    assert res_empty_cert.candidates == []
+    assert "No publicly approved" in res_empty_cert.missing_information[0]
 
-    no_ev_cert_req = InferenceRequest(
+    # Certifications: with expiry date and without eligible evidence
+    cert_req = InferenceRequest(
         task_type=IntelligenceTaskType.CERTIFICATION_SUMMARY,
         approved_certifications=[
             ApprovedCertificationContext(
-                cert_id="c_no_ev",
-                title="Cert",
+                cert_id="cert_no_ev",
+                title="Missing Evidence Cert",
                 issuer="Issuer",
                 issue_date=date(2026, 1, 1),
                 evidence_ids=[],
-            )
+            ),
+            ApprovedCertificationContext(
+                cert_id="cert_exp",
+                title="Expiring Cert",
+                issuer="Cloud Org",
+                issue_date=date(2026, 1, 1),
+                expiry_date=date(2028, 1, 1),
+                evidence_ids=["ev_c1"],
+            ),
         ],
     )
-    fb_no_cert_ev = fb.generate(
-        no_ev_cert_req,
-        rendered_prompt=render_inference_prompt(no_ev_cert_req),
+    res_cert = fb.generate(
+        cert_req,
+        rendered_prompt=render_inference_prompt(cert_req),
         deadline_monotonic=9999999999.0,
     )
-    assert fb_no_cert_ev.candidates == []
-    assert len(fb_no_cert_ev.missing_information) == 1
+    assert len(res_cert.candidates) == 1
+    assert "expires 2028-01-01" in res_cert.candidates[0].text
+    assert "cert_no_ev" in res_cert.missing_information[0]
+
+    # Projects: missing summary, missing evidence, deterministic ordering, individual vs project
+    proj_req = InferenceRequest(
+        task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
+        approved_projects=[
+            ApprovedProjectContext(
+                project_id="p_b",
+                title="Project B",
+                summary=None,
+                technologies=["Python"],
+                evidence_ids=["ev_b"],
+            ),
+            ApprovedProjectContext(
+                project_id="p_a",
+                title="Project A",
+                summary="Explicit summary A.",
+                technologies=["Go"],
+                evidence_ids=[],
+            ),
+        ],
+    )
+    res_proj = fb.generate(
+        proj_req,
+        rendered_prompt=render_inference_prompt(proj_req),
+        deadline_monotonic=9999999999.0,
+    )
+    assert len(res_proj.candidates) == 1
+    assert res_proj.candidates[0].subject_id == "p_b"
+    assert "Project 'Project B' documented with Python." == res_proj.candidates[0].text
+    assert "p_a" in res_proj.missing_information[0]
+
+    bullet_req = InferenceRequest(
+        task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION,
+        approved_projects=[
+            ApprovedProjectContext(
+                project_id="p_shared",
+                title="Shared Service",
+                contribution_scope=ContributionScope.PROJECT_IMPLEMENTATION,
+                technologies=["Python"],
+                evidence_ids=["ev_1"],
+            ),
+            ApprovedProjectContext(
+                project_id="p_indiv",
+                title="Solo Tool",
+                contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+                technologies=["Rust"],
+                evidence_ids=["ev_2"],
+            ),
+        ],
+    )
+    res_b1 = fb.generate(
+        bullet_req,
+        rendered_prompt=render_inference_prompt(bullet_req),
+        deadline_monotonic=9999999999.0,
+    )
+    res_b2 = fb.generate(
+        bullet_req,
+        rendered_prompt=render_inference_prompt(bullet_req),
+        deadline_monotonic=9999999999.0,
+    )
+    assert res_b1 == res_b2
+    assert [c.subject_id for c in res_b1.candidates] == ["p_indiv", "p_shared"]
+    assert res_b1.candidates[0].fact_type == "personal_contribution"
+    assert res_b1.candidates[1].fact_type == "technology_usage"
+    assert len(res_b1.missing_information) == 2

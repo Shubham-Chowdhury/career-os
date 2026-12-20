@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 008-A2 — INTELLIGENCE QUALITY-GATE CLOSURE AND FACTUAL GROUNDING`
-**Current Phase:** `Phase 5 — AI Intelligence Foundation (MOD-04: T-501, T-502)` (**`CI #36` Verified `230` Passing Tests; `008-A2` `FIX-001`–`FIX-006` IMPLEMENTED — AWAITING CLOUD VERIFICATION IN `CI #37`; `CP-5` NOT YET COMPLETE**)
+**Last Reviewed Prompt:** `PROMPT 008-A3 — AI INTELLIGENCE ENGINE QUALITY GATE CLOSURE`
+**Current Phase:** `Phase 5 — AI Intelligence Foundation (MOD-04: T-501, T-502)` (**`CI #37` FAILED on Ruff Format, 3 Mypy Errors, 2 Pytest Failures & Per-Module Coverage; `008-A3` `FIX-001`–`FIX-007` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `CP-5` NOT YET COMPLETE**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -78,12 +78,13 @@
 
 - **Hosted CI #35 (`ec053ee4b60f237de01ed61dbafef1f9fbd73a52`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50530814832 (`23` locked packages & Docker build passed; failed on `InferenceProvider` vs `IntelligenceProvider` import error, mypy duplicate test module import, Ruff `F401`/`I001`/format, and CLI smoke `ImportError`).
 - **Hosted CI #36 (`8a8948d6599367722e023177de818f8dcf90b780`, FAILED on mypy/format/coverage gates):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50532578262 — `230` pytest tests passed in `24.44s` (`0` failed, all `8` Docker certificate tests passed), Ruff lint passed, `93.59%` aggregate protected coverage (`94%` overall), CLI smoke passed. Failed on: `1` mypy `HTTPError` header type error in `tests/test_intelligence_gemini_and_grounding.py`, `4` files Ruff formatting, and `4` intelligence modules `< 90%` (`cache.py` `83.33%`, `fallback.py` `86.67%`, `gemini.py` `80.85%`, `grounding.py` `89.87%`).
-- **Prompt 008-A2 (`FIX-001`–`FIX-006`, IMPLEMENTED / AWAITING CLOUD VERIFICATION IN `CI #37`):**
-  - `FIX-001`: Fixed `urllib.error.HTTPError` headers type (`email.message.Message()`).
-  - `FIX-002`: Applied Ruff formatting across `disclosure.py`, `fallback.py`, `test_intelligence_contracts_and_privacy.py`, and `test_intelligence_gemini_and_grounding.py`.
-  - `FIX-003` & `FIX-004`: Replaced keyword-only grounding with strict `AuthoritativeFact` + controlled rendering validation in `grounding.py` (separating provider proposal -> validated structured fact -> controlled rendering -> owner-approved claim; scrubbing `warnings` and `metadata.sanitised_warnings`), separated `CERTIFICATION_SUMMARY` vs project least-disclosure + aligned `_DISALLOWED_STATES`/`archived`/no dangling `evidence_ids` in `disclosure.py`, and updated `synthetic.py` `cert_synth_pub_01` to use `EvidenceSourceType.CREDENTIAL_ISSUER` (`VerificationState.ISSUER_VERIFIED`).
-  - `FIX-005`: Added `max_entries` bounds (`1..10_000`), safe eviction, budget binding in `compute_inference_fingerprint`, and output-char budget enforcement on `InMemoryInferenceCache.get_validated`; preserved failed primary `requests_used` on `InferenceError` across fallback in `gemini.py`/`service.py`.
-  - `FIX-006`: Added unit & adversarial tests targeting `>= 90%` coverage on `cache.py`, `fallback.py`, `gemini.py`, and `grounding.py`. `CP-5` remains pending until `CI #37` passes and `T-503`/`T-504` are completed.
+- **Hosted CI #37 (`d10b4d4bd8df853797c14c6a558a057734fe8387`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50535807850 — Dependency install, lock parity, Docker worker build, Ruff lint, all `8` real Docker integration tests, CLI smoke tests, `94%` overall coverage, and `93.92%` aggregate protected coverage passed. Failed on: Ruff formatting (`grounding.py`, `test_intelligence_gemini_and_grounding.py`), `mypy --strict` (`3` errors across `71` checked source files: `TEAM_CONTRIBUTION` x2 and `headers` typing), `pytest` (`231 passed, 2 failed, 233 collected`: `test_group_j` model fingerprint mismatch and `test_group_g` `wrong_type` schema rejection), and per-module coverage `< 90%` (`cache.py` `77.61%`, `fallback.py` `86.67%`, `gemini.py` `87.97%`).
+- **Prompt 008-A3 (`FIX-001`–`FIX-007`, IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION):**
+  - `FIX-001`: Fixed Ruff formatting in `grounding.py` (`had_sensitive`) and `tests/test_intelligence_gemini_and_grounding.py` (`t_429`).
+  - `FIX-002`: Replaced non-existent `ContributionScope.TEAM_CONTRIBUTION` with `ContributionScope.PROJECT_IMPLEMENTATION` and added explicit `error_cases: list[tuple[int, dict[str, str], bytes, str]]` typing in `tests/test_intelligence_gemini_and_grounding.py`.
+  - `FIX-003` & `FIX-005`: Fixed `test_group_j_cache_positive_hit_eviction_and_invalidation` to use `DeterministicFallbackProvider.MODEL_ID` (`deterministic-template-v1`) and added independent tests for positive cache hit, `cache_hit=True`, `requests_used=0`, `max_entries` replacement/eviction, oversized response eviction, sensitive claim eviction, revoked evidence invalidation, model/policy invalidation, and `PrivacyViolationError` eviction (`cache.py`).
+  - `FIX-004`: Separated `test_group_g_adversarial_grounding_and_certification` into independent schema rejection (`model_validate()` + `ValidationError`), semantic grounding rejection (`technology_usage` on `PROJECT_ANALYSIS`), factual value manipulation, `PROJECT_IMPLEMENTATION`/`UNSPECIFIED` non-escalation, and certification grounding checks.
+  - `FIX-006` & `FIX-007`: Added `test_group_k_deterministic_fallback_branches` (`fallback.py`) and expanded `test_group_h_gemini_error_branches_and_transport` (`gemini.py` credential `repr`/`str`, `model_id`, `_NoRedirectHandler`, `PROVIDER_DISABLED`, expired deadline, `418`, `NaN` JSON, malformed envelopes, oversized `inner_text`, invalid candidate schema). Live Gemini integration remains **unverified**; `CP-5` remains pending.
 
 ---
 

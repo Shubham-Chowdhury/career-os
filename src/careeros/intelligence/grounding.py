@@ -175,12 +175,9 @@ def validate_grounded_response(
 
     for candidate in response.candidates:
         reasons: list[str] = []
-        had_sensitive = (
-            has_sensitive_content(candidate.text) is not None
-            or (
-                candidate.factual_value is not None
-                and has_sensitive_content(candidate.factual_value) is not None
-            )
+        had_sensitive = has_sensitive_content(candidate.text) is not None or (
+            candidate.factual_value is not None
+            and has_sensitive_content(candidate.factual_value) is not None
         )
         if had_sensitive:
             reasons.append("Candidate contains disallowed sensitive content.")
