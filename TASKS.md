@@ -46,7 +46,7 @@
 *Dependencies: `CP-5`, owner portfolio & CV inputs (`OPEN_QUESTIONS.md` `OQ-03`, `OQ-04`, `OQ-05`).*
 - [-] `T-601`: Implement CV Generator (`MOD-06A`):
   - **Part 1 (Content Generation, Privacy, Tailoring, Budget, Semantic Diff):** [x] `CLOUD VERIFIED` (`CI #54`, `d9a4ba1`, `runs/50650169874`, `276 passed`, `95.21%` protected coverage, CV modules `95.10%`–`100.00%`).
-  - **Part 2 (Typst PDF & `python-docx` Rendering & Validation):** `AWAITING HOSTED CLOUD VERIFICATION` (Typst `v0.14.2` install **CLOUD-VERIFIED** in `CI #56` `runs/50667299908`; `Prompt 012-C` fixed `cli.py` Ruff format, `render_validation.py` unused ignore, `default_ats_v1.typ` unsupported `creator` arg + header loop scope, and added synthetic compile diagnostics & edge tests; `OQ-05`: `PENDING OWNER CV TEMPLATE INPUT`).
+  - **Part 2 (Typst PDF & `python-docx` Rendering & Validation):** `AWAITING FINAL CLOUD VERIFICATION` (real PDF/DOCX rendering, Typst `v0.14.2`, Ruff, mypy, CLI smoke, and `94.38%` aggregate coverage **PASSED** in `CI #57` `runs/50668684132`; `Prompt 012-D` fixed global `Path` mock, added coverage tests for `render_docx`/`render_service`/`render_validation`, and added early resource-limit rejection; `OQ-05`: `PENDING OWNER CV TEMPLATE INPUT`).
 - [ ] `T-602`: Inspect existing portfolio repository and implement content-only Portfolio Adapter (`NOT STARTED`).
 - **Checkpoint `CP-6`:** **PENDING** — Content engine awaiting hosted CI; PDF/DOCX rendering and portfolio adapter pending.
 

@@ -124,20 +124,37 @@ def test_render_pdf_edge_branches() -> None:
     ):
         assert _system_font_installed("Inter") is True
 
-    # Oversized PDF rejected cleanly
+    # Oversized PDF rejected cleanly using real temp-file size check (no global Path mocks)
     tiny = RenderLimits(max_pdf_bytes=16_384)
+
+    def _write_oversized_pdf(cmd: list[str], **kwargs: object) -> MagicMock:
+        del kwargs
+        Path(cmd[-1]).write_bytes(b"%PDF-1.4\n" + (b"0" * 20_000))
+        return MagicMock(returncode=0, stderr="")
+
     with (
         patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.14.2"),
         patch("careeros.cv.render_pdf.shutil.which", return_value="/usr/local/bin/typst"),
-        patch("careeros.cv.render_pdf.subprocess.run") as mock_run,
-        patch("careeros.cv.render_pdf.Path.is_file", return_value=True),
-        patch("careeros.cv.render_pdf.Path.stat") as mock_stat,
+        patch("careeros.cv.render_pdf.subprocess.run", side_effect=_write_oversized_pdf),
     ):
-        mock_run.return_value = MagicMock(returncode=0, stderr="")
-        mock_stat.return_value = MagicMock(st_size=20_000)
         with pytest.raises(CVRenderingError) as exc_big:
             render_pdf_bytes(view, req.template, limits=tiny)
         assert exc_big.value.code == "PDF_OUTPUT_LIMIT"
+
+    # Zero-byte PDF output rejected cleanly
+    def _write_empty_pdf(cmd: list[str], **kwargs: object) -> MagicMock:
+        del kwargs
+        Path(cmd[-1]).write_bytes(b"")
+        return MagicMock(returncode=0, stderr="")
+
+    with (
+        patch("careeros.cv.render_pdf.detect_typst_version", return_value="0.14.2"),
+        patch("careeros.cv.render_pdf.shutil.which", return_value="/usr/local/bin/typst"),
+        patch("careeros.cv.render_pdf.subprocess.run", side_effect=_write_empty_pdf),
+    ):
+        with pytest.raises(CVRenderingError) as exc_zero:
+            render_pdf_bytes(view, req.template)
+        assert exc_zero.value.code == "PDF_EMPTY_OUTPUT"
 
 
 def test_render_docx_edge_branches() -> None:
@@ -280,11 +297,13 @@ def test_render_validation_and_service_error_boundaries(tmp_path: Path) -> None:
         assert r_wc.status == "blocked"
         assert r_wc.blockers == ["render_wall_clock_budget_exceeded"]
 
-    # PDF size exceeded validation branch
-    tiny_val, _ = validate_pdf_artifact(
-        b"%PDF-1.4\n" + (b"0" * 20_000),
-        view,
-        req.template,
-        limits=RenderLimits(max_pdf_bytes=16_384),
-    )
-    assert not tiny_val.valid and "pdf_parse_failed" in tiny_val.errors
+    # PDF size exceeded rejected early before PdfReader parsing
+    with patch("careeros.cv.render_validation.PdfReader") as mock_pdf_reader:
+        tiny_val, _ = validate_pdf_artifact(
+            b"%PDF-1.4\n" + (b"0" * 20_000),
+            view,
+            req.template,
+            limits=RenderLimits(max_pdf_bytes=16_384),
+        )
+    assert not tiny_val.valid and tiny_val.errors == ["pdf_exceeds_size_limit"]
+    mock_pdf_reader.assert_not_called()

@@ -82,7 +82,14 @@ def validate_pdf_artifact(
             "",
         )
     if len(pdf_bytes) > eff_limits.max_pdf_bytes:
-        errors.append("pdf_exceeds_size_limit")
+        return (
+            CVDocumentValidationResult(
+                valid=False,
+                format=RenderFormat.PDF,
+                errors=["pdf_exceeds_size_limit"],
+            ),
+            "",
+        )
 
     try:
         reader = PdfReader(BytesIO(pdf_bytes))
@@ -208,7 +215,14 @@ def validate_docx_artifact(
             "",
         )
     if len(docx_bytes) > eff_limits.max_docx_bytes:
-        errors.append("docx_exceeds_size_limit")
+        return (
+            CVDocumentValidationResult(
+                valid=False,
+                format=RenderFormat.DOCX,
+                errors=["docx_exceeds_size_limit"],
+            ),
+            "",
+        )
 
     try:
         zf = zipfile.ZipFile(BytesIO(docx_bytes), "r")
@@ -226,14 +240,35 @@ def validate_docx_artifact(
     with zf:
         infos = zf.infolist()
         if len(infos) > eff_limits.max_docx_zip_entries:
-            errors.append("docx_zip_entry_limit_exceeded")
+            return (
+                CVDocumentValidationResult(
+                    valid=False,
+                    format=RenderFormat.DOCX,
+                    errors=["docx_zip_entry_limit_exceeded"],
+                ),
+                "",
+            )
         total_uncompressed = sum(i.file_size for i in infos)
         if total_uncompressed > eff_limits.max_docx_uncompressed_bytes:
-            errors.append("docx_uncompressed_size_limit_exceeded")
+            return (
+                CVDocumentValidationResult(
+                    valid=False,
+                    format=RenderFormat.DOCX,
+                    errors=["docx_uncompressed_size_limit_exceeded"],
+                ),
+                "",
+            )
 
         names = {i.filename for i in infos}
         if "word/document.xml" not in names:
-            errors.append("docx_missing_document_xml")
+            return (
+                CVDocumentValidationResult(
+                    valid=False,
+                    format=RenderFormat.DOCX,
+                    errors=["docx_missing_document_xml"],
+                ),
+                "",
+            )
         for name in names:
             low = name.lower()
             if "vbaproject" in low or low.endswith(".bin") or low.endswith(".exe"):
@@ -262,23 +297,6 @@ def validate_docx_artifact(
                                 errors.append("docx_unexpected_external_relationship")
                             else:
                                 approved_links.append(target)
-
-    if any(
-        e in errors
-        for e in (
-            "docx_zip_entry_limit_exceeded",
-            "docx_uncompressed_size_limit_exceeded",
-            "docx_missing_document_xml",
-        )
-    ):
-        return (
-            CVDocumentValidationResult(
-                valid=False,
-                format=RenderFormat.DOCX,
-                errors=sorted(set(errors)),
-            ),
-            "",
-        )
 
     try:
         doc = Document(BytesIO(docx_bytes))
