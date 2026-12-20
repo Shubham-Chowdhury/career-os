@@ -55,6 +55,9 @@ from careeros.learning.service import run_synthetic_learning_demo
 from careeros.models.checkpoint import SynchronisationCheckpoint
 from careeros.models.common import DEFAULT_RECONCILIATION_INTERVAL_HOURS
 from careeros.models.run import TriggerType
+from careeros.portfolio.discovery import discover_portfolio_adapter, extract_portfolio_content
+from careeros.portfolio.service import validate_portfolio_content
+from careeros.portfolio.synthetic import run_synthetic_portfolio_demo
 from careeros.ranking.service import run_synthetic_ranking_demo
 from careeros.scheduling import evaluate_reconciliation_due
 
@@ -203,6 +206,17 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Explicit directory where synthetic PDF and DOCX files will be written.",
     )
+
+    port_cmd = subparsers.add_parser(
+        "portfolio",
+        help="Evidence-backed portfolio content adapter, validation, and reconciliation demo.",
+    )
+    port_sub = port_cmd.add_subparsers(dest="portfolio_command")
+    port_sub.add_parser("demo", help="Run a synthetic zero-network portfolio merge demo.")
+    port_val = port_sub.add_parser("validate", help="Validate a portfolio content JSON file.")
+    port_val.add_argument("--repo-root", required=True, help="Path to portfolio directory.")
+    port_insp = port_sub.add_parser("inspect", help="Inspect portfolio adapter readiness.")
+    port_insp.add_argument("--repo-root", required=True, help="Path to portfolio directory.")
 
     return parser
 
@@ -504,6 +518,23 @@ def _handle_cv(args: argparse.Namespace) -> str:
     raise InputValidationError("Provide a valid cv subcommand (demo, render-demo).")
 
 
+def _handle_portfolio(args: argparse.Namespace) -> str:
+    sub = args.portfolio_command
+    if sub == "demo":
+        return json.dumps(run_synthetic_portfolio_demo(), indent=2)
+    if sub == "inspect":
+        manifest = discover_portfolio_adapter(Path(args.repo_root))
+        return json.dumps(manifest.model_dump(mode="json"), indent=2)
+    if sub == "validate":
+        content, digest = extract_portfolio_content(Path(args.repo_root))
+        valid, errs = validate_portfolio_content(content)
+        return json.dumps(
+            {"status": "valid" if valid else "invalid", "digest": digest, "errors": errs},
+            indent=2,
+        )
+    raise InputValidationError("Provide a valid portfolio subcommand (demo, inspect, validate).")
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -553,6 +584,10 @@ def main(
             return 0
         if args.command == "cv":
             payload = _handle_cv(args)
+            out.write(f"{payload}\n")
+            return 0
+        if args.command == "portfolio":
+            payload = _handle_portfolio(args)
             out.write(f"{payload}\n")
             return 0
     except CareerOSError as exc:

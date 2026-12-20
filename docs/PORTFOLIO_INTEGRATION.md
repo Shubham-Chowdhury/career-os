@@ -61,3 +61,11 @@ Before applying any update, `MOD-06B` compares:
 9. `deploy(candidate_build, manifest) -> DeployResult`: Commit/push content-only diff via `Job 9`.
 10. `verify_live(live_url, manifest) -> LiveVerification`: Confirm HTTP `200`, content markers, and downloadable CV SHA-256.
 11. `rollback(previous_manifest) -> RollbackResult`: Restore `last_verified_working_release` via clean revert commit.
+
+---
+
+## 5. Implementation Status (`MOD-06B`, `T-602`)
+
+- **Implemented package (`src/careeros/portfolio/`):** `models.py` (versioned `1.0.0` public-safe contracts), `ownership.py` (5-policy registry defaulting unknown fields to `OWNER_MANAGED`), `discovery.py` (strict JSON extraction + fail-closed `UNSUPPORTED_HARDCODED_TSX` detection), `composition.py` (reuse of `PUBLIC_PORTFOLIO` approvals, `is_safe_https_url`, certificate lifecycle, and leak scanning), `merge.py` (authoritative A/B/C three-way merge using stable entity IDs and `_ABSENT` sentinel), `patching.py` (allowlisted content-only planning & isolated atomic `os.replace` writes), `service.py`, and `synthetic.py`.
+- **Portfolio-v2 Reconnaissance:** Public search did not index `Shubham-Chowdhury/Portfolio-v2`; exact commit SHA, default branch, and live Vercel deployment linkage remain unverified. Per prior inspection (`React 19`, `TypeScript`, `Vite`, `Tailwind CSS`, `Framer Motion`, `src/components/Projects.tsx` hardcoded `realProjects`), a one-time owner-approved decoupling migration is required to introduce `src/data/portfolio-content.json` while preserving all components, styles, animations, icons, and assets. Zero modifications were made to `Portfolio-v2`.
+- **Verification State:** `T-602` is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION** (CI #60). `TEST-015` (Playwright visual QA) and live deployment/rollback (`T-701`–`T-702`) remain **PENDING**.

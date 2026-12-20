@@ -182,3 +182,9 @@ class CVValidationError(CVGenerationError):
     """Raised when a CV request or candidate document fails structural/safety validation."""
 
     default_code = "CV_VALIDATION_ERROR"
+
+
+class PortfolioError(CareerOSError):
+    """Raised when portfolio discovery, merge, validation, or patch planning fails."""
+
+    default_code = "PORTFOLIO_ERROR"

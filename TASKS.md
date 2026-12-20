@@ -44,11 +44,11 @@
 
 ## Phase 6 — Content Generation (`MOD-06`: CV & Portfolio)
 *Dependencies: `CP-5`, owner portfolio & CV inputs (`OPEN_QUESTIONS.md` `OQ-03`, `OQ-04`, `OQ-05`).*
-- [-] `T-601`: Implement CV Generator (`MOD-06A`):
+- [x] `T-601`: Implement CV Generator (`MOD-06A`):
   - **Part 1 (Content Generation, Privacy, Tailoring, Budget, Semantic Diff):** [x] `CLOUD VERIFIED` (`CI #54`, `d9a4ba1`, `runs/50650169874`, `276 passed`, `95.21%` protected coverage, CV modules `95.10%`–`100.00%`).
-  - **Part 2 (Typst PDF & `python-docx` Rendering & Validation):** `AWAITING FINAL CLOUD VERIFICATION` (all rendering coverage gates `95.25%`–`100.00%`, `95.38%` aggregate, strict mypy `124` files, real PDF/DOCX & CLI smoke **PASSED** in `CI #58` `runs/50673931026`, `289/290` tests; `Prompt 012-E` fixed 1 Ruff format line and narrow `DocxDocument.save` mock; `OQ-05`: `PENDING OWNER CV TEMPLATE INPUT`).
-- [ ] `T-602`: Inspect existing portfolio repository and implement content-only Portfolio Adapter (`NOT STARTED`).
-- **Checkpoint `CP-6`:** **PENDING** — Content engine awaiting hosted CI; PDF/DOCX rendering and portfolio adapter pending.
+  - **Part 2 (Typst PDF & `python-docx` Rendering & Validation):** [x] `CLOUD VERIFIED` (`CI #59`, `c398abe`, `runs/50675135050`, `290 passed`, `95.40%` protected aggregate, rendering modules `95.25%`–`100.00%`; `OQ-05`: `PENDING OWNER CV TEMPLATE INPUT`).
+- [-] `T-602`: Implement content-only Portfolio Adapter (`MOD-06B`): `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`src/careeros/portfolio/`, `careeros portfolio demo|inspect|validate`, Groups A–J tests, `0` new dependencies; zero modifications to `Portfolio-v2`).
+- [ ] **Checkpoint `CP-6`:** **PENDING** — Awaiting hosted CI verification for `T-602` (`MOD-06B`), owner-approved portfolio decoupling migration, and Playwright visual verification (`TEST-015`).
 
 ## Phase 7 — Quality Assurance, Automation & Release Recovery (`MOD-07`, `MOD-08`)
 *Dependencies: `CP-4`, `CP-6`.*

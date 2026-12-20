@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), Phase 5 (`CI #48`, `20e817c`), and Phase 6A **`T-601 Part 1`** (`CI #54`, `d9a4ba1`: `276 passed`, `95.21%` protected coverage, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. **`T-601 Part 2`** (all coverage gates `95.25%`–`100.00%`, `95.38%` aggregate, strict mypy, real PDF/DOCX rendering, and CLI smoke **PASSED** in `CI #58`, `289 passed, 1 failed`) is **AWAITING FINAL CLOUD VERIFICATION** after `Prompt 012-E` fixed 1 Ruff line and the empty-DOCX test mock. `T-602` is **NOT STARTED**; `CP-6` is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Live `career-vault`, real GitHub/Gemini credentials, live CV publishing, and production scheduling are **not** connected yet.
+> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), Phase 5 (`CI #48`, `20e817c`), and **`T-601` Parts 1 & 2** (`CI #59`, `c398abe`: `290 passed`, `95.40%` protected aggregate, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. **`T-602`** (`MOD-06B` Portfolio Content Automation Engine: `src/careeros/portfolio/`, `careeros portfolio demo|inspect|validate`, Groups A–J tests, `0` new dependencies) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION**. `CP-6` is **PENDING**; `TEST-015` (Playwright visual QA) is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Zero modifications have been made to `Portfolio-v2`; live `career-vault`, real GitHub/Gemini credentials, live publishing, and production scheduling are **not** connected yet.
 
 ---
 

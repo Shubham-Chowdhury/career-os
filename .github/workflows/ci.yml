@@ -163,6 +163,7 @@ jobs:
               "src/careeros/learning/",
               "src/careeros/ranking/",
               "src/careeros/cv/",
+              "src/careeros/portfolio/",
           )
           exempt = {
               "src/careeros/certificates/__init__.py",
@@ -171,6 +172,7 @@ jobs:
               "src/careeros/intelligence/__init__.py",
               "src/careeros/knowledge/__init__.py",
               "src/careeros/learning/__init__.py",
+              "src/careeros/portfolio/__init__.py",
               "src/careeros/ranking/__init__.py",
               "src/careeros/vault/__init__.py",
           }
@@ -215,6 +217,14 @@ jobs:
               "src/careeros/cv/synthetic.py",
               "src/careeros/cv/tailoring.py",
               "src/careeros/cv/validation.py",
+              "src/careeros/portfolio/composition.py",
+              "src/careeros/portfolio/discovery.py",
+              "src/careeros/portfolio/merge.py",
+              "src/careeros/portfolio/models.py",
+              "src/careeros/portfolio/ownership.py",
+              "src/careeros/portfolio/patching.py",
+              "src/careeros/portfolio/service.py",
+              "src/careeros/portfolio/synthetic.py",
           }
           norm_files = {k.replace("\\", "/"): v for k, v in files.items()}
           missing = sorted(m for m in required_cert_modules if m not in norm_files)
@@ -236,7 +246,7 @@ jobs:
         id: aggregate_coverage
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' && (steps.pytest_suite.outcome == 'success' || steps.pytest_suite.outcome == 'failure') }}
         run: |
-          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*,src/careeros/ranking/*,src/careeros/learning/*,src/careeros/cv/*" --precision=2 --fail-under=90
+          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*,src/careeros/ranking/*,src/careeros/learning/*,src/careeros/cv/*,src/careeros/portfolio/*" --precision=2 --fail-under=90
 
       - name: Run installed package & CLI smoke tests outside src/
         id: cli_smoke
@@ -314,6 +324,17 @@ jobs:
               assert (Path("/tmp/cv_render_demo") / a["filename"]).is_file(), a
           '
           rm -rf /tmp/cv_render_demo /tmp/cv_render_demo.json
+          careeros portfolio demo > /tmp/portfolio_demo.json
+          python -c '
+          import json
+          p = json.load(open("/tmp/portfolio_demo.json", encoding="utf-8"))
+          assert p["status"] == "ok", p
+          assert p["synthetic_demo"] is True, p
+          assert p["plan_status"] == "awaiting_approval", p
+          assert p["patch_status"] == "blocked", p
+          assert p["live_portfolio_modified"] is False, p
+          '
+          rm -f /tmp/portfolio_demo.json
           careeros check-due \
             --now "2026-12-17T02:00:00Z" \
             --last-reconciled "2026-12-07T02:00:00Z" \
