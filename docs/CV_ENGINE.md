@@ -25,3 +25,4 @@ CareerOS generates two synchronised, evidence-grounded variants without publishi
 
 - **PDF / DOCX Rendering (`T-601` Part 2, PENDING):** Actual Typst PDF compilation and `python-docx` rendering + page-count render-and-trim iterations belong to Prompt 012. `budget.py` performs deterministic content-budget planning only and does **not** prove physical PDF page counts.
 - **Owner Template (`OQ-05`):** Provisional ATS-oriented defaults (`1` page target, `2` pages max, `A4`, single-column) apply until the owner supplies their preferred CV template.
+- **Verification Status (`Prompt 011-C`):** `F-047`–`F-055` preserved; `composition.py` and `eligibility.py` coverage closure tests added after CI #51 (`50644742450`); hosted verification pending.

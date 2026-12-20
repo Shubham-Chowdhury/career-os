@@ -575,6 +575,14 @@ def test_group_j_real_docker_mixed_pdf(tmp_path: Path) -> None:
 def test_group_j_real_docker_hanging_container_cleanup() -> None:
     docker_bin = shutil.which("docker")
     assert docker_bin is not None
+    before_ps = subprocess.run(
+        [docker_bin, "ps", "-a", "--filter", "name=careeros-cert-", "--format", "{{.Names}}"],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=True,
+    )
+    before_names = {n.strip() for n in before_ps.stdout.splitlines() if n.strip()}
     worker = DockerContainerSandboxWorker()
     png_bytes = _render_synthetic_cert_image(["Timeout Test"], fmt="PNG")
     # Deadline 0.2s forces container timeout cleanup on real Docker
@@ -597,7 +605,9 @@ def test_group_j_real_docker_hanging_container_cleanup() -> None:
         timeout=10.0,
         check=True,
     )
-    assert ps.stdout.strip() == ""
+    after_names = {n.strip() for n in ps.stdout.splitlines() if n.strip()}
+    leaked = sorted(after_names - before_names)
+    assert not leaked, f"Leaked owned certificate worker containers: {leaked}"
 
 
 def test_group_j_real_docker_no_writable_host_mount() -> None:

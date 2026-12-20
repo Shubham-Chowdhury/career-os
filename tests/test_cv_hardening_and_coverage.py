@@ -695,9 +695,7 @@ def test_budget_ranking_service_and_hidden_mandatory_branches() -> None:
         source_entity_id="edu_cv01",
         selection_reason="test",
     )
-    edu_mand_4 = [
-        edu_mand.model_copy(update={"entry_id": f"ent_edu{i:03d}"}) for i in range(4)
-    ]
+    edu_mand_4 = [edu_mand.model_copy(update={"entry_id": f"ent_edu{i:03d}"}) for i in range(4)]
     kept_3, trimmed_3, block_3 = apply_content_budget(
         [
             CVSection(section=CVSectionKind.PROJECTS, heading="Projects", entries=[p_opt]),
@@ -753,12 +751,28 @@ def test_budget_ranking_service_and_hidden_mandatory_branches() -> None:
     )
     assert res_conflict.status == "blocked" and "ranking_conflict_blocked" in res_conflict.blockers
 
+    # Valid no-profile snapshot (reconciling profile approvals) succeeds with placeholder
+    removed_profile_ids = {p.id for p in snap.profiles}
+    snap_noprof_valid = snap.model_copy(
+        update={
+            "profiles": [],
+            "approvals": [a for a in snap.approvals if a.target_id not in removed_profile_ids],
+        }
+    )
     res_noprof = generate_cv_candidate(
-        snap.model_copy(update={"profiles": []}),
+        snap_noprof_valid,
         CVGenerationRequest(audience=CVAudience.PUBLIC, generated_at=ts),
     )
     assert res_noprof.status == "ready" and res_noprof.renderer_safe_document is not None
     assert res_noprof.renderer_safe_document.contact.full_name == "Authorized Profile Unavailable"
+
+    # Dangling profile approval reference fails closed
+    res_dangling = generate_cv_candidate(
+        snap.model_copy(update={"profiles": []}),
+        CVGenerationRequest(audience=CVAudience.PUBLIC, generated_at=ts),
+    )
+    assert res_dangling.status == "blocked"
+    assert "invalid_knowledge_snapshot" in res_dangling.blockers
 
     res_miss_lock = generate_cv_candidate(
         snap,
@@ -862,22 +876,23 @@ def test_comparison_all_categories_and_validation_error_branches() -> None:
     cmp_rev = compare_cv_documents(doc_b, doc_a)
     assert "certificate_removed" in {c.category for c in cmp_rev.changes}
 
-    # Validation error branches: bad schema, dest mismatch, dup section/entry/bullet, bad URLs
-    orig_bul = proj_sec.entries[0].bullets[0]
-    altered_bul = orig_bul.model_copy(
+    # Order-independent selection of public project and claim bullet (FIX-003)
+    target_entry = next(e for e in proj_sec.entries if e.entry_id == "ent_proj_cvpub01")
+    target_bullet = next(b for b in target_entry.bullets if b.bullet_id == "bul_claim_cvpub01")
+    altered_bul = target_bullet.model_copy(
         update={"text": "Changed", "evidence_ids": [], "claim_ids": []}
     )
     bad_proj_sec = proj_sec.model_copy(
         update={
             "entries": [
-                proj_sec.entries[0].model_copy(
+                target_entry.model_copy(
                     update={
                         "url": "http://bad.example",
                         "extra_urls": ["http://extra-bad.example"],
-                        "bullets": [orig_bul, altered_bul],
+                        "bullets": [target_bullet, altered_bul],
                     }
                 ),
-                proj_sec.entries[0],
+                target_entry,
             ]
         }
     )

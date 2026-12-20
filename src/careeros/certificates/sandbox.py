@@ -40,6 +40,8 @@ DEFAULT_WORKER_IMAGE = "careeros-cert-worker:ci"
 _MAX_RESULT_JSON_BYTES = 1_048_576
 _MAX_CONTAINER_STDERR_BYTES = 16_384
 _CLEANUP_TIMEOUT_SECONDS = 10.0
+_CLEANUP_MAX_ATTEMPTS = 3
+_CLEANUP_RETRY_BACKOFF_SECONDS = 0.2
 
 _QUARANTINE_CODES = frozenset(
     {
@@ -145,57 +147,64 @@ def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _cleanup_container(docker_bin: str, container_name: str) -> None:
-    """Idempotently remove a specific worker container and fail closed if state is ambiguous."""
-    try:
-        rm_res = subprocess.run(
-            [docker_bin, "rm", "-f", container_name],
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            timeout=_CLEANUP_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        raise CertificateProcessingError(
-            "Worker container cleanup failed.",
-            code="CONTAINER_CLEANUP_FAILED",
-        ) from None
-
-    try:
-        inspect = subprocess.run(
-            [docker_bin, "inspect", "-f", "{{.State.Status}}|{{.State.Running}}", container_name],
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=_CLEANUP_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        raise CertificateProcessingError(
-            "Worker container cleanup verification failed.",
-            code="CONTAINER_CLEANUP_FAILED",
-        ) from None
-
-    if inspect.returncode == 0:
-        parts = inspect.stdout.strip().split("|")
-        if len(parts) != 2 or parts[1].lower() != "false" or rm_res.returncode != 0:
+    """Idempotently remove a specific worker container and confirm actual absence."""
+    for attempt in range(_CLEANUP_MAX_ATTEMPTS):
+        try:
+            subprocess.run(
+                [docker_bin, "rm", "-f", container_name],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                timeout=_CLEANUP_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
             raise CertificateProcessingError(
-                "Worker container could not be confirmed terminated and removed.",
+                "Worker container cleanup failed.",
+                code="CONTAINER_CLEANUP_FAILED",
+            ) from None
+
+        try:
+            inspect = subprocess.run(
+                [
+                    docker_bin,
+                    "inspect",
+                    "-f",
+                    "{{.State.Status}}|{{.State.Running}}",
+                    container_name,
+                ],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=_CLEANUP_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise CertificateProcessingError(
+                "Worker container cleanup verification failed.",
+                code="CONTAINER_CLEANUP_FAILED",
+            ) from None
+
+        if inspect.returncode != 0:
+            stderr_low = inspect.stderr.lower()
+            if "no such container" in stderr_low or "no such object" in stderr_low:
+                return
+            raise CertificateProcessingError(
+                "Worker container absence could not be verified.",
                 code="CONTAINER_CLEANUP_FAILED",
             )
-        return
 
-    stderr_low = inspect.stderr.lower()
-    if "no such container" in stderr_low or "no such object" in stderr_low:
-        return
+        # Container still exists (exited or running); bounded retry before failing closed
+        if attempt + 1 < _CLEANUP_MAX_ATTEMPTS:
+            time.sleep(_CLEANUP_RETRY_BACKOFF_SECONDS * (attempt + 1))
 
     raise CertificateProcessingError(
-        "Worker container absence could not be verified.",
+        "Worker container could not be confirmed removed.",
         code="CONTAINER_CLEANUP_FAILED",
     )
 
@@ -448,10 +457,9 @@ class DockerContainerSandboxWorker:
             req_file.write_text(json.dumps(req_payload), encoding="utf-8")
             os.chmod(req_file, 0o444)
 
-            cmd = [
+            create_cmd = [
                 docker_bin,
-                "run",
-                "--rm",
+                "create",
                 "--init",
                 "--name",
                 container_name,
@@ -477,92 +485,126 @@ class DockerContainerSandboxWorker:
                 self._image_name,
             ]
 
-            proc = subprocess.Popen(
-                cmd,
-                shell=False,
-                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=(os.name != "nt"),
-            )
-
-            out_chunks: list[bytes] = []
-            overflow = threading.Event()
-            drain_error = threading.Event()
-
-            def _drain(stream: Any, max_bytes: int, collect: bool) -> None:
-                total = 0
-                try:
-                    while True:
-                        chunk = stream.read(4096)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > max_bytes:
-                            overflow.set()
-                            _kill_proc_group(proc)
-                            break
-                        if collect:
-                            out_chunks.append(chunk)
-                except OSError:
-                    drain_error.set()
-
-            t_out = threading.Thread(
-                target=_drain,
-                args=(proc.stdout, _MAX_RESULT_JSON_BYTES, True),
-                daemon=True,
-            )
-            t_err = threading.Thread(
-                target=_drain,
-                args=(proc.stderr, _MAX_CONTAINER_STDERR_BYTES, False),
-                daemon=True,
-            )
-            t_out.start()
-            t_err.start()
-
-            needs_cleanup = False
+            docker_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            # Always clean up the owned container (even if create times out ambiguously)
             try:
-                wait_budget = max(0.1, deadline_monotonic - time.monotonic())
+                create_budget = max(0.1, deadline_monotonic - time.monotonic())
                 try:
-                    rc = proc.wait(timeout=wait_budget)
+                    create_res = subprocess.run(
+                        create_cmd,
+                        shell=False,
+                        env=docker_env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=create_budget,
+                        check=False,
+                    )
                 except subprocess.TimeoutExpired:
-                    needs_cleanup = True
-                    _kill_proc_group(proc)
-                    proc.wait(timeout=5.0)
                     raise CertificateProcessingError(
-                        "Isolated document container exceeded wall-clock deadline.",
+                        "Isolated document container creation exceeded deadline.",
                         code="DOCUMENT_OCR_TIMEOUT",
                     ) from None
+                except OSError:
+                    raise CertificateProcessingError(
+                        "Failed to invoke Docker runtime for container creation.",
+                        code="ISOLATION_UNAVAILABLE",
+                    ) from None
 
-                t_out.join(timeout=1.0)
-                t_err.join(timeout=1.0)
-                if overflow.is_set():
-                    needs_cleanup = True
+                if create_res.returncode != 0:
                     raise CertificateProcessingError(
-                        "Isolated document container exceeded stdio output limit.",
-                        code="WORKER_OUTPUT_LIMIT",
+                        "Isolated document container creation failed.",
+                        code="WORKER_FAILED",
                     )
-                if drain_error.is_set():
-                    needs_cleanup = True
+
+                remaining_before_start = deadline_monotonic - time.monotonic()
+                if remaining_before_start <= 0:
                     raise CertificateProcessingError(
-                        "Isolated document container stdio stream failed.",
-                        code="WORKER_INVALID_OUTPUT",
+                        "Processing deadline expired before container start.",
+                        code="DOCUMENT_OCR_TIMEOUT",
                     )
-            except BaseException:
-                needs_cleanup = True
-                raise
+
+                start_cmd = [docker_bin, "start", "-a", container_name]
+                proc = subprocess.Popen(
+                    start_cmd,
+                    shell=False,
+                    env=docker_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=(os.name != "nt"),
+                )
+
+                out_chunks: list[bytes] = []
+                overflow = threading.Event()
+                drain_error = threading.Event()
+
+                def _drain(stream: Any, max_bytes: int, collect: bool) -> None:
+                    total = 0
+                    try:
+                        while True:
+                            chunk = stream.read(4096)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > max_bytes:
+                                overflow.set()
+                                _kill_proc_group(proc)
+                                break
+                            if collect:
+                                out_chunks.append(chunk)
+                    except OSError:
+                        drain_error.set()
+
+                t_out = threading.Thread(
+                    target=_drain,
+                    args=(proc.stdout, _MAX_RESULT_JSON_BYTES, True),
+                    daemon=True,
+                )
+                t_err = threading.Thread(
+                    target=_drain,
+                    args=(proc.stderr, _MAX_CONTAINER_STDERR_BYTES, False),
+                    daemon=True,
+                )
+                t_out.start()
+                t_err.start()
+
+                try:
+                    wait_budget = max(0.1, deadline_monotonic - time.monotonic())
+                    try:
+                        rc = proc.wait(timeout=wait_budget)
+                    except subprocess.TimeoutExpired:
+                        _kill_proc_group(proc)
+                        proc.wait(timeout=5.0)
+                        raise CertificateProcessingError(
+                            "Isolated document container exceeded wall-clock deadline.",
+                            code="DOCUMENT_OCR_TIMEOUT",
+                        ) from None
+
+                    t_out.join(timeout=1.0)
+                    t_err.join(timeout=1.0)
+                    if overflow.is_set():
+                        raise CertificateProcessingError(
+                            "Isolated document container exceeded stdio output limit.",
+                            code="WORKER_OUTPUT_LIMIT",
+                        )
+                    if drain_error.is_set():
+                        raise CertificateProcessingError(
+                            "Isolated document container stdio stream failed.",
+                            code="WORKER_INVALID_OUTPUT",
+                        )
+                finally:
+                    for stream in (proc.stdout, proc.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                    t_out.join(timeout=1.0)
+                    t_err.join(timeout=1.0)
             finally:
-                for stream in (proc.stdout, proc.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
-                t_out.join(timeout=1.0)
-                t_err.join(timeout=1.0)
-                if needs_cleanup:
-                    _cleanup_container(docker_bin, container_name)
+                _cleanup_container(docker_bin, container_name)
 
             raw_result = parse_bounded_worker_stdout(b"".join(out_chunks))
             return validate_worker_result_payload(

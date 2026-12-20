@@ -233,12 +233,15 @@ def test_docker_sandbox_fails_closed_when_unavailable_and_handles_limits() -> No
         proc.wait.return_value = 0
         return proc
 
+    def _fake_q_run(cmd: list[str], **kwargs: object) -> MagicMock:
+        del kwargs
+        if cmd[1] == "inspect":
+            return MagicMock(returncode=1, stdout="", stderr="No such container")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
     with (
         patch("careeros.certificates.sandbox.shutil.which", return_value="/usr/bin/docker"),
-        patch(
-            "careeros.certificates.sandbox.subprocess.run",
-            return_value=MagicMock(returncode=0),
-        ),
+        patch("careeros.certificates.sandbox.subprocess.run", side_effect=_fake_q_run),
         patch("careeros.certificates.sandbox.subprocess.Popen", side_effect=_fake_popen),
         patch("careeros.certificates.sandbox.time.monotonic", return_value=100.0),
     ):
@@ -250,3 +253,140 @@ def test_docker_sandbox_fails_closed_when_unavailable_and_handles_limits() -> No
                 deadline_monotonic=120.0,
             )
         assert exc_q.value.code == "ENCRYPTED_PDF"
+
+
+def test_docker_cleanup_retries_exited_container_and_handles_create_races() -> None:
+    from careeros.certificates.sandbox import _cleanup_container
+
+    # 1. Exited-but-not-removed container retries and succeeds once absent
+    responses = [
+        MagicMock(returncode=0, stdout="", stderr=""),  # rm attempt 1
+        MagicMock(returncode=0, stdout="exited|false", stderr=""),  # still exists!
+        MagicMock(returncode=0, stdout="", stderr=""),  # rm attempt 2
+        MagicMock(returncode=1, stdout="", stderr="Error: No such container"),  # absent!
+    ]
+    with (
+        patch("careeros.certificates.sandbox.subprocess.run", side_effect=responses) as mock_run,
+        patch("careeros.certificates.sandbox.time.sleep"),
+    ):
+        _cleanup_container("/usr/bin/docker", "careeros-cert-owned01")
+    rm_calls = [c.args[0] for c in mock_run.call_args_list if c.args[0][1] == "rm"]
+    assert all(cmd == ["/usr/bin/docker", "rm", "-f", "careeros-cert-owned01"] for cmd in rm_calls)
+    assert len(rm_calls) == 2
+
+    # 2. Exited container persisting across all attempts fails closed
+    always_exited = [
+        MagicMock(returncode=0, stdout="", stderr=""),
+        MagicMock(returncode=0, stdout="exited|false", stderr=""),
+    ] * 3
+    with (
+        patch("careeros.certificates.sandbox.subprocess.run", side_effect=always_exited),
+        patch("careeros.certificates.sandbox.time.sleep"),
+        pytest.raises(CertificateProcessingError) as exc_persist,
+    ):
+        _cleanup_container("/usr/bin/docker", "careeros-cert-owned02")
+    assert exc_persist.value.code == "CONTAINER_CLEANUP_FAILED"
+
+    # 3. Inspect error or rm timeout fails closed
+    with (
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            side_effect=[
+                MagicMock(returncode=0, stdout="", stderr=""),
+                MagicMock(returncode=1, stdout="", stderr="permission denied"),
+            ],
+        ),
+        pytest.raises(CertificateProcessingError) as exc_insp,
+    ):
+        _cleanup_container("/usr/bin/docker", "careeros-cert-owned03")
+    assert exc_insp.value.code == "CONTAINER_CLEANUP_FAILED"
+
+    with (
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["docker", "rm"], timeout=10.0),
+        ),
+        pytest.raises(CertificateProcessingError) as exc_rm_to,
+    ):
+        _cleanup_container("/usr/bin/docker", "careeros-cert-owned04")
+    assert exc_rm_to.value.code == "CONTAINER_CLEANUP_FAILED"
+
+    # 4. Ambiguous timeout during `docker create` still runs cleanup
+    worker = DockerContainerSandboxWorker()
+    seen_cmds: list[list[str]] = []
+
+    def _fake_create_timeout(cmd: list[str], **kwargs: object) -> MagicMock:
+        del kwargs
+        seen_cmds.append(cmd)
+        if cmd[1] == "create":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+        if cmd[1] == "inspect":
+            return MagicMock(returncode=1, stdout="", stderr="No such container")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with (
+        patch("careeros.certificates.sandbox.shutil.which", return_value="/usr/bin/docker"),
+        patch("careeros.certificates.sandbox.subprocess.run", side_effect=_fake_create_timeout),
+        patch("careeros.certificates.sandbox.time.monotonic", return_value=100.0),
+        pytest.raises(CertificateProcessingError) as exc_create_to,
+    ):
+        worker.process_document(
+            _png_bytes(),
+            detected_format=CertificateDocumentFormat.PNG,
+            policy=CertificateProcessingPolicy(),
+            deadline_monotonic=105.0,
+        )
+    assert exc_create_to.value.code == "DOCUMENT_OCR_TIMEOUT"
+    assert any(c[1] == "rm" for c in seen_cmds)
+
+    # 5. Deadline expired after `create` prevents `start` and still cleans up
+    seen_cmds_2: list[list[str]] = []
+
+    def _fake_expired_after_create(cmd: list[str], **kwargs: object) -> MagicMock:
+        del kwargs
+        seen_cmds_2.append(cmd)
+        if cmd[1] == "inspect":
+            return MagicMock(returncode=1, stdout="", stderr="No such container")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with (
+        patch("careeros.certificates.sandbox.shutil.which", return_value="/usr/bin/docker"),
+        patch(
+            "careeros.certificates.sandbox.subprocess.run", side_effect=_fake_expired_after_create
+        ),
+        patch("careeros.certificates.sandbox.subprocess.Popen") as mock_popen,
+        patch("careeros.certificates.sandbox.time.monotonic", side_effect=[100.0, 100.5, 110.0]),
+        pytest.raises(CertificateProcessingError) as exc_pre_start,
+    ):
+        worker.process_document(
+            _png_bytes(),
+            detected_format=CertificateDocumentFormat.PNG,
+            policy=CertificateProcessingPolicy(),
+            deadline_monotonic=105.0,
+        )
+    assert exc_pre_start.value.code == "DOCUMENT_OCR_TIMEOUT"
+    mock_popen.assert_not_called()
+    assert any(c[1] == "rm" for c in seen_cmds_2)
+
+    # 6. `docker create` non-zero return fails with WORKER_FAILED and cleans up
+    def _fake_create_fail(cmd: list[str], **kwargs: object) -> MagicMock:
+        del kwargs
+        if cmd[1] == "create":
+            return MagicMock(returncode=1, stdout="", stderr="bad flag")
+        if cmd[1] == "inspect":
+            return MagicMock(returncode=1, stdout="", stderr="No such container")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with (
+        patch("careeros.certificates.sandbox.shutil.which", return_value="/usr/bin/docker"),
+        patch("careeros.certificates.sandbox.subprocess.run", side_effect=_fake_create_fail),
+        patch("careeros.certificates.sandbox.time.monotonic", return_value=100.0),
+        pytest.raises(CertificateProcessingError) as exc_cfail,
+    ):
+        worker.process_document(
+            _png_bytes(),
+            detected_format=CertificateDocumentFormat.PNG,
+            policy=CertificateProcessingPolicy(),
+            deadline_monotonic=105.0,
+        )
+    assert exc_cfail.value.code == "WORKER_FAILED"
