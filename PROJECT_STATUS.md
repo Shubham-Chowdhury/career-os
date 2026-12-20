@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 012 — PRODUCTION PDF AND DOCX RENDERING ENGINE (T-601 PART 2)`
-**Current Phase:** `Phase 6 — T-601 Part 2 CV Rendering` (**`T-504` & `CP-5` CLOUD VERIFIED (`CI #48`); `T-601 Part 1` CLOUD VERIFIED (`CI #54`); `T-601 Part 2` IMPLEMENTED — AWAITING HOSTED LOCK BOOTSTRAP AND CI VERIFICATION; `T-602` NOT STARTED; `CP-6` PENDING; `OQ-05` PENDING OWNER CV TEMPLATE INPUT**)
+**Last Reviewed Prompt:** `PROMPT 012-A — VERIFIED HOSTED DEPENDENCY LOCK INTEGRATION`
+**Current Phase:** `Phase 6 — T-601 Part 2 CV Rendering` (**`T-504` & `CP-5` CLOUD VERIFIED (`CI #48`); `T-601 Part 1` CLOUD VERIFIED (`CI #54`); `T-601 Part 2` IMPLEMENTED — DEPENDENCIES LOCKED — AWAITING HOSTED CLOUD VERIFICATION; `T-602` NOT STARTED; `CP-6` PENDING; `OQ-05` PENDING OWNER CV TEMPLATE INPUT**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -124,6 +124,7 @@
   - Implemented `src/careeros/cv/templates/default_ats_v1.typ` (provisional ATS-friendly A4/Letter single-column template packaged as wheel resource), `render_models.py`, `render_pdf.py` (pinned Typst `v0.13.1`, SHA-256 verified in CI, JSON-data-only isolation), `render_docx.py` (`python-docx>=1.2.0,<2.0`, validated HTTPS OOXML hyperlinks, optional LibreOffice headless page-count check), `render_validation.py` (independent `pypdf` & bounded ZIP/XML inspection + NFC cross-format parity), `render_service.py` (trusted re-authorization boundary, bounded render-and-trim pagination loop, atomic `os.replace` writes), and `careeros cv render-demo --output-dir <dir>`.
   - Added `CVRenderingError` in `src/careeros/errors.py`, added `python-docx>=1.2.0,<2.0` to `pyproject.toml` (hosted `lock-dependencies.yml` bootstrap required before Foundation CI), updated `.github/workflows/ci.yml`, and added Groups A–H tests in `tests/test_cv_render_pdf_and_docx.py` and `tests/test_cv_render_pagination_and_security.py`.
   - `T-602` remains **NOT STARTED**; `CP-6` remains **PENDING**; `OQ-05` remains **PENDING OWNER CV TEMPLATE INPUT**.
+- **Hosted Lock Bootstrap #5 (`05210446ca6ee7893faf0b957ff4a93fd17944ce`, PASSED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50662474483` (Job `156328134283`) — Regenerated `requirements-ci.lock` adding `python-docx==1.2.0` and `lxml==6.2.1` (`28` packages, `952` SHA-256 hashes, `0` malformed hashes; pure additive `+171` lines, existing packages/hashes unchanged). Retrieved via transfer branch `lock-transfer/bootstrap-5` (`cd4e3e955059d6416e1ac2209aff9de1d2ea820c`), verified Git blob `6f31320763b2511f0fa8637c495017bd78a4e8a8` and local SHA-256 `8C14B346F5F0B5499CB4AF3F0887FB56FF6D0E1429DD5CF856F8519F63574E80`. **`T-601 Part 2`:** `IMPLEMENTED — DEPENDENCIES LOCKED — AWAITING HOSTED CLOUD VERIFICATION`.
 
 ---
 
