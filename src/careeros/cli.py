@@ -51,6 +51,7 @@ from careeros.knowledge.storage import JsonFileKnowledgeStorage
 from careeros.models.checkpoint import SynchronisationCheckpoint
 from careeros.models.common import DEFAULT_RECONCILIATION_INTERVAL_HOURS
 from careeros.models.run import TriggerType
+from careeros.ranking.service import run_synthetic_ranking_demo
 from careeros.scheduling import evaluate_reconciliation_due
 
 logger = logging.getLogger("careeros.cli")
@@ -164,6 +165,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     intel_sub = intel.add_subparsers(dest="intelligence_command")
     intel_sub.add_parser("demo", help="Run a synthetic zero-network intelligence demo.")
+
+    ranking = subparsers.add_parser(
+        "ranking",
+        help="Evidence-based project ranking and featured selection demo.",
+    )
+    ranking_sub = ranking.add_subparsers(dest="ranking_command")
+    ranking_sub.add_parser("demo", help="Run a synthetic deterministic project ranking demo.")
 
     return parser
 
@@ -427,6 +435,12 @@ def _handle_intelligence(args: argparse.Namespace) -> str:
     return json.dumps(payload, indent=2)
 
 
+def _handle_ranking(args: argparse.Namespace) -> str:
+    if args.ranking_command != "demo":
+        raise InputValidationError("Provide a valid ranking subcommand (demo).")
+    return json.dumps(run_synthetic_ranking_demo(), indent=2)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -464,6 +478,10 @@ def main(
             return 0
         if args.command == "intelligence":
             payload = _handle_intelligence(args)
+            out.write(f"{payload}\n")
+            return 0
+        if args.command == "ranking":
+            payload = _handle_ranking(args)
             out.write(f"{payload}\n")
             return 0
     except CareerOSError as exc:

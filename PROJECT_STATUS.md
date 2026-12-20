@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 008-A4 — FINAL AI INTELLIGENCE QUALITY GATE CLOSURE`
-**Current Phase:** `Phase 5 — AI Intelligence Foundation (MOD-04: T-501, T-502)` (**`CI #38` FAILED on 1 Ruff Format File & 1 Invalid Test Fixture ID; `008-A4` `FIX-001`–`FIX-002` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `CP-5` NOT YET COMPLETE**)
+**Last Reviewed Prompt:** `PROMPT 009 — EVIDENCE-BASED PROJECT RANKING & DECISION ENGINE (T-503)`
+**Current Phase:** `Phase 5 — MOD-05 Project Ranking & Decision Engine (T-503)` (**`CI #39` PASSED for `T-501`/`T-502`; `T-503` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `T-504` & `CP-5` PENDING**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -78,10 +78,13 @@
 
 - **Hosted CI #35 (`ec053ee4b60f237de01ed61dbafef1f9fbd73a52`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50530814832 (`23` locked packages & Docker build passed; failed on `InferenceProvider` vs `IntelligenceProvider` import error, mypy duplicate test module import, Ruff `F401`/`I001`/format, and CLI smoke `ImportError`).
 - **Hosted CI #36 (`8a8948d6599367722e023177de818f8dcf90b780`, FAILED on mypy/format/coverage gates):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50532578262 — `230` pytest tests passed in `24.44s` (`0` failed, all `8` Docker certificate tests passed), Ruff lint passed, `93.59%` aggregate protected coverage (`94%` overall), CLI smoke passed. Failed on: `1` mypy `HTTPError` header type error in `tests/test_intelligence_gemini_and_grounding.py`, `4` files Ruff formatting, and `4` intelligence modules `< 90%` (`cache.py` `83.33%`, `fallback.py` `86.67%`, `gemini.py` `80.85%`, `grounding.py` `89.87%`).
-- **Hosted CI #38 (`9294b0ebd51bc23fcc71491ab51f1a9afbb03ebb`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50598788807 — Docker worker build, hash-verified install, lock parity (`23` locked packages), Ruff lint, strict mypy (`71` source files), all `8` real Docker integration tests, CLI smoke tests, `95%` overall coverage, `94.64%` aggregate protected coverage, and all protected individual module coverages (`>= 90.00%`: `cache.py` `98.51%`, `disclosure.py` `92.23%`, `fallback.py` `90.00%`, `gemini.py` `96.56%`, `grounding.py` `95.45%`, `models.py` `100.00%`, `prompts.py` `100.00%`, `service.py` `90.54%`, `synthetic.py` `95.56%`) passed. Failed on: `1` Ruff formatting error in `tests/test_intelligence_gemini_and_grounding.py` and `1` pytest failure (`233 passed, 1 failed, 234 collected` in `18.24s`: invalid `StableId` fixture IDs in `test_group_k_deterministic_fallback_branches`).
-- **Prompt 008-A4 (`FIX-001`–`FIX-002`, IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION):**
-  - `FIX-001`: Applied exact Ruff formatting to `json.dumps(...).encode("utf-8")` in `tests/test_intelligence_gemini_and_grounding.py`.
-  - `FIX-002`: Replaced all six short `StableId` fixture IDs in `test_group_k_deterministic_fallback_branches` (`ev_c1`->`ev_c001`, `ev_b`->`ev_b001`, `ev_1`->`ev_001`, `ev_2`->`ev_002`, `p_b`->`proj_b001`, `p_a`->`proj_a001`) and updated assertions in `tests/test_intelligence_contracts_and_privacy.py`. Production code unchanged; live Gemini integration remains **unverified**; `CP-5` remains pending.
+- **Hosted CI #39 (`8afd4f48b97ef7043f05be7bbf252cfb3297560e`, PASSED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50600077287 (Job `156132778708`) — **Overall workflow: SUCCESS.** `234` pytest tests passed in `16.92s` (`0` failed, `0` skipped), `23` locked dependencies verified, Ruff lint passed, `71` files formatted, strict mypy passed across `71` source files, all `8` real Docker integration tests passed, CLI smoke tests passed, `95%` overall coverage, `94.74%` aggregate protected coverage, and every protected module `>= 90%` (`cache.py` `98.51%`, `disclosure.py` `92.23%`, `fallback.py` `100.00%`, `gemini.py` `96.56%`, `grounding.py` `95.45%`, `models.py` `100.00%`, `prompts.py` `100.00%`, `service.py` `90.54%`, `synthetic.py` `95.56%`). **`T-501` and `T-502` are CLOUD VERIFIED.** Live Gemini integration remains unverified; `T-503`, `T-504`, `CP-5`, and production deployment remain separately tracked.
+
+---
+
+## 2E. Project Ranking & Decision Engine (`T-503`, `MOD-05`)
+
+- **Prompt 009 (`T-503`, IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION):** Implemented `src/careeros/ranking/` (`models.py`, `eligibility.py`, `features.py`, `scoring.py`, `similarity.py`, `selection.py`, `metrics.py`, `service.py`), `RankingError` in `src/careeros/errors.py`, `careeros ranking demo` in `src/careeros/cli.py`, `docs/RANKING_ENGINE.md`, `7` new test modules (`tests/test_ranking_*.py`), and `.github/workflows/ci.yml` per-module/aggregate coverage protection + CLI smoke check. `T-504` and `CP-5` remain pending.
 
 ---
 

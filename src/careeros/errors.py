@@ -88,6 +88,12 @@ class InferenceError(CareerOSError):
         self.requests_used = requests_used
 
 
+class RankingError(CareerOSError):
+    """Raised when ranking policy, weights, or preference constraints are invalid."""
+
+    default_code = "RANKING_ERROR"
+
+
 class VaultUninitializedError(StorageError):
     """Raised when a prepared vault store has no CareerOS state files yet."""
 

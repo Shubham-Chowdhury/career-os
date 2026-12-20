@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71f2c7b83a209ba61e3a6997f5791cbeec3`) is **Complete** and Phase 3 `CP-3` is **Verified** (`CI #22` at `7fadca2`: `140 passed`, `94%` overall / `93.93%` scoped `MOD-01`–`MOD-03` coverage). `Prompt 006` (`src/careeros/vault/` durable vault contract, GitHub Git Data adapter, ephemeral SQLite index, and collection orchestrator) passed all `158` tests and `94.56%` scoped coverage in `CI #28` (`2b1022e`, failed solely on 1 `F401` unused import); `Prompt 006-F` is **Authored — Awaiting `CI #29`**. Live `career-vault`, `OQ-02`, real GitHub credentials, Gemini API, CV/Portfolio generation, and production scheduling are **not** connected yet.
+> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), and Phase 5 `MOD-04` `T-501`/`T-502` (`CI #39` at `8afd4f4`: `234 passed`, `94.74%` protected coverage) are **Cloud Verified**. `Prompt 009` (`T-503` `src/careeros/ranking/` + `careeros ranking demo`) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION**. Live `career-vault`, real GitHub/Gemini credentials, `T-504`, CV/Portfolio generation, and production scheduling are **not** connected yet.
 
 ---
 
@@ -41,6 +41,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system topology an
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 8-module architecture, boundaries, deployment topology, and Mermaid diagrams |
 | [docs/DATA_MODEL.md](docs/DATA_MODEL.md) | Canonical JSON schemas, privacy tiers, evidence tracking, and ephemeral SQLite |
 | [docs/AI_ML_STRATEGY.md](docs/AI_ML_STRATEGY.md) | Gemini free-tier contracts, deterministic fallbacks, scoring, and CPU ML |
+| [docs/RANKING_ENGINE.md](docs/RANKING_ENGINE.md) | Nine-dimensional scoring, eligibility, duplicate suppression, diversity, and 5-pp replacement |
 | [docs/GITHUB_INTEGRATION.md](docs/GITHUB_INTEGRATION.md) | GitHub API discovery, incremental hashing, rate limits, and repo lifecycle |
 | [docs/CERTIFICATE_ENGINE.md](docs/CERTIFICATE_ENGINE.md) | Certificate OCR, field extraction, confidence scoring, and expiry handling |
 | [docs/CV_ENGINE.md](docs/CV_ENGINE.md) | CV selection, Typst/LaTeX PDF & `python-docx` rendering, and ATS validation |
