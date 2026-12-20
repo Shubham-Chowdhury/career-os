@@ -30,6 +30,7 @@ from careeros.certificates.models import (
 )
 from careeros.certificates.sandbox import SandboxExtractionResult
 from careeros.config import ExecutionMode, load_runtime_config
+from careeros.cv.synthetic import run_synthetic_cv_demo
 from careeros.errors import CareerOSError, InputValidationError
 from careeros.intelligence.disclosure import build_disclosable_inference_request
 from careeros.intelligence.evaluation import run_cp5_ai_evaluation_harness
@@ -185,6 +186,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     learning_sub = learning.add_subparsers(dest="learning_command")
     learning_sub.add_parser("demo", help="Run a synthetic zero-network preference learning demo.")
+
+    cv_cmd = subparsers.add_parser(
+        "cv",
+        help="Evidence-grounded CV content generation and privacy demo.",
+    )
+    cv_sub = cv_cmd.add_subparsers(dest="cv_command")
+    cv_sub.add_parser("demo", help="Run a synthetic dual-audience CV content generation demo.")
 
     return parser
 
@@ -468,6 +476,12 @@ def _handle_learning(args: argparse.Namespace) -> str:
     return json.dumps(run_synthetic_learning_demo(), indent=2)
 
 
+def _handle_cv(args: argparse.Namespace) -> str:
+    if args.cv_command != "demo":
+        raise InputValidationError("Provide a valid cv subcommand (demo).")
+    return json.dumps(run_synthetic_cv_demo(), indent=2)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -513,6 +527,10 @@ def main(
             return 0
         if args.command == "learning":
             payload = _handle_learning(args)
+            out.write(f"{payload}\n")
+            return 0
+        if args.command == "cv":
+            payload = _handle_cv(args)
             out.write(f"{payload}\n")
             return 0
     except CareerOSError as exc:

@@ -39,14 +39,16 @@
 - [x] `T-501`: Implement provider-independent inference interface + Gemini free-tier adapter + PII redaction *(CLOUD VERIFIED — `CI #39`, `runs/50600077287`; live Gemini integration unverified)*.
 - [x] `T-502`: Implement deterministic fallback analyser and template-based bullet generator *(CLOUD VERIFIED — `CI #39`, `runs/50600077287`)*.
 - [x] `T-503`: Implement `MOD-05` configurable weighted scorer (100% total), 5-pp replacement threshold, diversity, and explainability *(CLOUD VERIFIED — `CI #43`, `runs/50611638231`, `249 passed`, `94.89%` protected coverage)*.
-- [x] `T-504`: Implement preference learning & evaluation harness (`scikit-learn` CPU baseline) *(IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; lock bootstrap #4 `45bb08f` passed, CI #44–#47 failed, every protected module `>= 90%` in CI #47, `010-D` final test/format fix pending CI; durable live recommendation persistence pending later orchestration phase)*.
-- **Checkpoint `CP-5`:** **PENDING** — Implemented in `src/careeros/intelligence/evaluation.py` (`010-D` corrected); awaiting hosted CI verification.
+- [x] `T-504`: Implement preference learning & evaluation harness (`scikit-learn` CPU baseline) *(COMPLETE AND HOSTED CLOUD-VERIFIED in `CI #48`, `20e817c`, `runs/50632123826`, `258 passed`, `94.90%` protected coverage; live Gemini, real-world predictive effectiveness, and durable live feedback persistence remain pending)*.
+- **Checkpoint `CP-5`:** **PASSED FOR UNIT, SYNTHETIC EVALUATION AND HOSTED INTEGRATION CHECKPOINT** — `CI #48` (`runs/50632123826`) passed all gates (`intelligence/evaluation.py` `99.37%`).
 
 ## Phase 6 — Content Generation (`MOD-06`: CV & Portfolio)
 *Dependencies: `CP-5`, owner portfolio & CV inputs (`OPEN_QUESTIONS.md` `OQ-03`, `OQ-04`, `OQ-05`).*
-- [ ] `T-601`: Implement CV Generator (`Typst` PDF + `python-docx` DOCX) with page-budget and ATS validation.
-- [ ] `T-602`: Inspect existing portfolio repository and implement content-only Portfolio Adapter.
-- **Checkpoint `CP-6`:** Generated PDF/DOCX pass text/link extraction; portfolio builds cleanly with zero visual-design rewrites.
+- [-] `T-601`: Implement CV Generator (`MOD-06A`):
+  - **Part 1 (Content Generation, Privacy, Tailoring, Budget, Semantic Diff):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`src/careeros/cv/`, `careeros cv demo`, Groups A–I tests).
+  - **Part 2 (Typst PDF & `python-docx` Rendering & Validation):** `PENDING — PDF/DOCX RENDERING AND VALIDATION` (`OQ-05`: `PENDING OWNER CV TEMPLATE INPUT`).
+- [ ] `T-602`: Inspect existing portfolio repository and implement content-only Portfolio Adapter (`NOT STARTED`).
+- **Checkpoint `CP-6`:** **PENDING** — Content engine awaiting hosted CI; PDF/DOCX rendering and portfolio adapter pending.
 
 ## Phase 7 — Quality Assurance, Automation & Release Recovery (`MOD-07`, `MOD-08`)
 *Dependencies: `CP-4`, `CP-6`.*

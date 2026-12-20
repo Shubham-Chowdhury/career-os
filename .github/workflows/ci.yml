@@ -130,10 +130,12 @@ jobs:
               "src/careeros/intelligence/",
               "src/careeros/learning/",
               "src/careeros/ranking/",
+              "src/careeros/cv/",
           )
           exempt = {
               "src/careeros/certificates/__init__.py",
               "src/careeros/collectors/__init__.py",
+              "src/careeros/cv/__init__.py",
               "src/careeros/intelligence/__init__.py",
               "src/careeros/knowledge/__init__.py",
               "src/careeros/learning/__init__.py",
@@ -167,6 +169,15 @@ jobs:
               "src/careeros/learning/trainer.py",
               "src/careeros/learning/worker.py",
               "src/careeros/intelligence/evaluation.py",
+              "src/careeros/cv/budget.py",
+              "src/careeros/cv/comparison.py",
+              "src/careeros/cv/composition.py",
+              "src/careeros/cv/eligibility.py",
+              "src/careeros/cv/models.py",
+              "src/careeros/cv/service.py",
+              "src/careeros/cv/synthetic.py",
+              "src/careeros/cv/tailoring.py",
+              "src/careeros/cv/validation.py",
           }
           norm_files = {k.replace("\\", "/"): v for k, v in files.items()}
           missing = sorted(m for m in required_cert_modules if m not in norm_files)
@@ -242,6 +253,15 @@ jobs:
           assert eval_data["status"] == "ok", eval_data
           assert eval_data["all_pillars_passed"] is True, eval_data
           assert eval_data["unsupported_claim_acceptance_rate"] == 0.0, eval_data
+          '
+          careeros cv demo > /tmp/cv_demo.json
+          python -c '
+          import json
+          cv_data = json.load(open("/tmp/cv_demo.json", encoding="utf-8"))
+          assert cv_data["synthetic"] is True, cv_data
+          assert cv_data["public_status"] == "ready", cv_data
+          assert cv_data["private_status"] == "ready", cv_data
+          assert cv_data["idempotent_no_change"] is True, cv_data
           '
           careeros check-due \
             --now "2026-12-17T02:00:00Z" \

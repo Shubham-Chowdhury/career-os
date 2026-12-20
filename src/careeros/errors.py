@@ -164,3 +164,15 @@ class GitHubNotFoundError(GitHubCollectorError):
     """Raised on HTTP 404 when a required repository, branch, or resource is inaccessible."""
 
     default_code = "GITHUB_NOT_FOUND"
+
+
+class CVGenerationError(CareerOSError):
+    """Raised when CV composition, privacy disclosure, or budgeting fails."""
+
+    default_code = "CV_GENERATION_ERROR"
+
+
+class CVValidationError(CVGenerationError):
+    """Raised when a CV request or candidate document fails structural/safety validation."""
+
+    default_code = "CV_VALIDATION_ERROR"

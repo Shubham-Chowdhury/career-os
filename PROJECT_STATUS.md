@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 010-D — FINAL PHASE 5 REGRESSION CLOSURE`
-**Current Phase:** `Phase 5 — T-504 Preference Learning & CP-5 AI Evaluation` (**`T-503` CLOUD VERIFIED (`CI #43`); `T-504` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `CP-5` PENDING**)
+**Last Reviewed Prompt:** `PROMPT 011 — PHASE 6A: INTELLIGENT CV CONTENT GENERATION ENGINE (T-601 PART 1 / MOD-06A)`
+**Current Phase:** `Phase 6A — T-601 Part 1 CV Content Generation` (**`T-504` & `CP-5` CLOUD VERIFIED (`CI #48`); `T-601 Part 1` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `T-601 Part 2` PENDING; `T-602` NOT STARTED; `CP-6` PENDING; `OQ-05` PENDING OWNER CV TEMPLATE INPUT**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -101,7 +101,16 @@
 - **Hosted CI #46 (`615cde82299949fba7798b982496ba43e563b40e`, FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50627356629` (Job `156218194271`) — Docker cert build, hash-verified install (`29` locked packages), Ruff lint, CLI smoke, and `94.28%` aggregate protected coverage (`94%` overall) passed. Failed: Ruff format (`1` file: `test_learning_dataset_and_splitting.py`), mypy strict (`3` errors in `test_learning_dataset_and_splitting.py`: `RepositoryRecord` `full_name`/`owner_login` and `FeedbackEvent` `target_kind`), pytest (`254 passed, 1 failed` in `28.46s`: `bad_eval_split.adequate` expected `False` while `chronological_group_split()` validly recovered an alternative earlier cutoff), and per-module coverage (`learning/registry.py` `87.00%`, `learning/trainer.py` `89.36%`, `learning/worker.py` `82.50%`).
 - **Prompt 010-C Corrections (`FIX-001`–`FIX-007`):** Fixed Ruff format & `RepositoryRecord`/`FeedbackEvent` constructors, separated Scenario A/B splitting tests & provenance tests, and closed per-module branch coverage gaps.
 - **Hosted CI #47 (`77ce497f741e3851be1294567eb1f695d476cb74`, FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50629011446` (Job `156223328485`) — Docker worker build, hash-verified install (`29` locked packages), Ruff lint, strict mypy (`100` source files), CLI smoke, `94.80%` aggregate protected coverage (`95%` overall), and **every protected module `>= 90%`** passed (`dataset.py` `93.50%`, `evaluation.py` `94.29%`, `models.py` `90.27%`, `registry.py` `98.00%`, `service.py` `91.75%`, `splitting.py` `93.69%`, `trainer.py` `100.00%`, `worker.py` `92.50%`, `intelligence/evaluation.py` `99.37%`). Only `2` failures remained: Ruff format (`1` line in `tests/test_learning_training_and_lifecycle.py`) and pytest (`257 passed, 1 failed` in `30.07s`: `_Arr` mock unsubscriptable in `_NanClf`/`_BadClsClf`).
-- **Prompt 010-D Corrections (`FIX-001`–`FIX-003`, `T-504` `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION`; `CP-5` `PENDING`):** Collapsed line 489 to single-line Ruff format (`FIX-001`), fixed `_NanClf` and `_BadClsClf` `coef_`/`intercept_` subscriptability (`FIX-002`), and verified subsequent worker scenarios (`FIX-003`) without modifying any production source files. Static review completed; hosted CI verification pending.
+- **Hosted CI #48 (`20e817cba6856a560aa9e86e486ea7f28fe4027a`, PASSED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50632123826` (Job `156233084882`) — **Overall workflow: SUCCESS.** Docker worker build, `29` locked packages, `pip check`, Ruff lint/format (`100` files), strict mypy (`100` source files), `258` pytest tests in `37.39s` (`0` failed), CLI smoke, `95%` overall coverage, `94.90%` aggregate protected coverage, and every protected module `>= 90%` (`dataset.py` `93.50%`, `evaluation.py` `94.29%`, `models.py` `90.27%`, `registry.py` `98.00%`, `service.py` `91.75%`, `splitting.py` `93.69%`, `trainer.py` `100.00%`, `worker.py` `100.00%`, `intelligence/evaluation.py` `99.37%`). **`T-504` is COMPLETE AND HOSTED CLOUD-VERIFIED; `CP-5` PASSED FOR UNIT, SYNTHETIC EVALUATION AND HOSTED INTEGRATION CHECKPOINT; Phase 5 is COMPLETE AND CLOUD-VERIFIED WITHIN IMPLEMENTED SCOPE.** (Live Gemini integration, real-world predictive effectiveness, durable live learning feedback persistence, and production vault/credentials remain pending.)
+
+---
+
+## 2G. CV Content Generation Engine (`T-601` Part 1, `MOD-06A`)
+
+- **Prompt 011 (`T-601` Part 1, `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION`):**
+  - Implemented `src/careeros/cv/` (`models.py`, `eligibility.py`, `composition.py`, `tailoring.py`, `budget.py`, `comparison.py`, `validation.py`, `service.py`, `synthetic.py`) with `CVGenerationError`/`CVValidationError` in `src/careeros/errors.py` and `careeros cv demo` in `src/careeros/cli.py`.
+  - Authored `tests/test_cv_models_and_privacy.py`, `tests/test_cv_composition_tailoring_and_budget.py`, and `tests/test_cv_certs_comparison_and_service.py` (Groups A–I) and added `src/careeros/cv/*` + `careeros cv demo` to `.github/workflows/ci.yml` (`>= 90%`).
+  - `T-601 Part 2` (Typst PDF & `python-docx` rendering) remains **PENDING**; `T-602` is **NOT STARTED**; `CP-6` is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**.
 
 ---
 
@@ -116,4 +125,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: Run `CareerOS Foundation CI` on `main` for `Prompt 010-D` (`T-504` / `CP-5` verification); await explicit owner authorisation before Phase 6 (`MOD-06`). Live `career-vault` repo creation, durable recommendation persistence, and real credentials remain governed by later integration/cutover phases (`T-801`).**
+**Next: Run `CareerOS Foundation CI` on `main` for `Prompt 011` (`T-601` Part 1 verification); await explicit owner authorisation for `Prompt 012` (`T-601` Part 2 PDF/DOCX rendering). `OQ-05` (owner CV template) and `T-801` (live `career-vault` & credentials) remain pending.**
