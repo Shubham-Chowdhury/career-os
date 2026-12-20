@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from docx import Document
+from docx.document import Document as DocxDocument
 from pypdf import PdfWriter
 
 from careeros.cv.models import (
@@ -120,17 +121,14 @@ def test_docx_contact_metadata_and_project_links() -> None:
         assert pdf_b is None and lo_v == "unknown"
         assert "docx_pagination_unverified:libreoffice_conversion_failed" in lo_w
 
-    # Empty DOCX save fails closed
+    # Empty DOCX save fails closed (real Document + hyperlinks; only save suppressed)
     with (
-        patch("careeros.cv.render_docx.Document") as mock_doc_cls,
-        pytest.raises(CVRenderingError, match="empty"),
+        patch.object(DocxDocument, "save", autospec=True, return_value=None),
+        pytest.raises(CVRenderingError, match="empty") as exc_empty,
     ):
-        mock_doc = MagicMock()
-        mock_doc.sections = [MagicMock()]
-        mock_doc.styles = {"Normal": MagicMock()}
-        mock_doc.save.side_effect = lambda buf: None
-        mock_doc_cls.return_value = mock_doc
         render_docx_bytes(base_view, req.template)
+
+    assert exc_empty.value.code == "DOCX_EMPTY_OUTPUT"
 
 
 def test_render_service_trim_atomic_and_pagination_branches(tmp_path: Path) -> None:
@@ -389,9 +387,7 @@ def test_validation_pdf_docx_and_early_rejection_security() -> None:
     empty_doc.core_properties.comments = "ev_meta_leak99"
     empty_buf = BytesIO()
     empty_doc.save(empty_buf)
-    val_sem, _ = validate_docx_artifact(
-        empty_buf.getvalue(), view, tmpl, rendered_page_count=2
-    )
+    val_sem, _ = validate_docx_artifact(empty_buf.getvalue(), view, tmpl, rendered_page_count=2)
     assert not val_sem.valid
     assert "docx_no_editable_text" in val_sem.errors
     assert "docx_missing_contact_name" in val_sem.errors
