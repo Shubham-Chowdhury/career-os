@@ -842,9 +842,9 @@ def test_group_h_gemini_error_branches_and_transport() -> None:
         (
             200,
             {},
-            json.dumps(
-                {"candidates": [{"finishReason": "STOP", "content": {"parts": []}}]}
-            ).encode("utf-8"),
+            json.dumps({"candidates": [{"finishReason": "STOP", "content": {"parts": []}}]}).encode(
+                "utf-8"
+            ),
             "INVALID_PROVIDER_JSON",
         ),
         (

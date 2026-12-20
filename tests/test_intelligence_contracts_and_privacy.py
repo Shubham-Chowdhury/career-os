@@ -490,7 +490,7 @@ def test_group_k_deterministic_fallback_branches() -> None:
                 issuer="Cloud Org",
                 issue_date=date(2026, 1, 1),
                 expiry_date=date(2028, 1, 1),
-                evidence_ids=["ev_c1"],
+                evidence_ids=["ev_c001"],
             ),
         ],
     )
@@ -508,14 +508,14 @@ def test_group_k_deterministic_fallback_branches() -> None:
         task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
         approved_projects=[
             ApprovedProjectContext(
-                project_id="p_b",
+                project_id="proj_b001",
                 title="Project B",
                 summary=None,
                 technologies=["Python"],
-                evidence_ids=["ev_b"],
+                evidence_ids=["ev_b001"],
             ),
             ApprovedProjectContext(
-                project_id="p_a",
+                project_id="proj_a001",
                 title="Project A",
                 summary="Explicit summary A.",
                 technologies=["Go"],
@@ -529,9 +529,9 @@ def test_group_k_deterministic_fallback_branches() -> None:
         deadline_monotonic=9999999999.0,
     )
     assert len(res_proj.candidates) == 1
-    assert res_proj.candidates[0].subject_id == "p_b"
+    assert res_proj.candidates[0].subject_id == "proj_b001"
     assert "Project 'Project B' documented with Python." == res_proj.candidates[0].text
-    assert "p_a" in res_proj.missing_information[0]
+    assert "proj_a001" in res_proj.missing_information[0]
 
     bullet_req = InferenceRequest(
         task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION,
@@ -541,14 +541,14 @@ def test_group_k_deterministic_fallback_branches() -> None:
                 title="Shared Service",
                 contribution_scope=ContributionScope.PROJECT_IMPLEMENTATION,
                 technologies=["Python"],
-                evidence_ids=["ev_1"],
+                evidence_ids=["ev_001"],
             ),
             ApprovedProjectContext(
                 project_id="p_indiv",
                 title="Solo Tool",
                 contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
                 technologies=["Rust"],
-                evidence_ids=["ev_2"],
+                evidence_ids=["ev_002"],
             ),
         ],
     )
