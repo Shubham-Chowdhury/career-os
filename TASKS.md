@@ -38,7 +38,7 @@
 *Dependencies: `CP-3`, career objectives (`OPEN_QUESTIONS.md` `OQ-06`).*
 - [x] `T-501`: Implement provider-independent inference interface + Gemini free-tier adapter + PII redaction *(CLOUD VERIFIED — `CI #39`, `runs/50600077287`; live Gemini integration unverified)*.
 - [x] `T-502`: Implement deterministic fallback analyser and template-based bullet generator *(CLOUD VERIFIED — `CI #39`, `runs/50600077287`)*.
-- [x] `T-503`: Implement `MOD-05` configurable weighted scorer (100% total), 5-pp replacement threshold, diversity, and explainability *(IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION after `009-B` `FIX-001`–`FIX-004` & `R-010`–`R-014`)*.
+- [x] `T-503`: Implement `MOD-05` configurable weighted scorer (100% total), 5-pp replacement threshold, diversity, and explainability *(IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION after `009-C` `FIX-001`–`FIX-003`)*.
 - [ ] `T-504`: Implement preference learning & evaluation harness (`scikit-learn` CPU baseline) *(PENDING)*.
 - **Checkpoint `CP-5`:** AI eval suite verifies zero hallucinated claims and deterministic fallback parity.
 

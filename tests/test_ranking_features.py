@@ -397,13 +397,13 @@ def test_r012_r013_and_features_coverage_branches() -> None:
 
     # test_status="failed" sets has_tests=True without quality_checks_verified=True;
     # non-fork original_diff_pct and release_tag are captured
+    proj_noskill = proj.model_copy(update={"skill_ids": []})
     snap_ok = KnowledgeSnapshot(
         repositories=[repo],
-        projects=[proj],
-        skills=[skill],
+        projects=[proj_noskill],
         evidence=[ev_01],
     )
-    fv_ok = extract_project_features(proj, snap_ok, evaluation_time=ts)
+    fv_ok = extract_project_features(proj_noskill, snap_ok, evaluation_time=ts)
     assert fv_ok.has_tests is True
     assert fv_ok.quality_checks_verified is False
     assert fv_ok.has_releases is True
@@ -420,18 +420,18 @@ def test_r012_r013_and_features_coverage_branches() -> None:
     )
     snap_conf_c = KnowledgeSnapshot(
         repositories=[repo],
-        projects=[proj],
+        projects=[proj_noskill],
         evidence=[ev_01, ev_conf_commits],
     )
-    fv_cc = extract_project_features(proj, snap_conf_c, evaluation_time=ts)
+    fv_cc = extract_project_features(proj_noskill, snap_conf_c, evaluation_time=ts)
     assert fv_cc.has_individual_attribution is False
     assert fv_cc.individual_commit_share_pct is None
 
     # Project-level source cannot substitute for missing repo-level commit count
     snap_proj_only = KnowledgeSnapshot(
         repositories=[repo],
-        projects=[proj],
+        projects=[proj_noskill],
         evidence=[ev_proj_level],
     )
-    fv_po = extract_project_features(proj, snap_proj_only, evaluation_time=ts)
+    fv_po = extract_project_features(proj_noskill, snap_proj_only, evaluation_time=ts)
     assert fv_po.has_individual_attribution is False

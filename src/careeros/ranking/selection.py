@@ -161,25 +161,25 @@ def select_featured_projects(
     incumbent_set = set(dedup_incumbents)
     added_pins: set[str] = {pid for pid in ordered_pins if pid not in incumbent_set}
 
-    # Reconcile non-pinned eligible incumbents against remaining capacity and stack diversity.
+    # Reconcile stack diversity BEFORE capacity so dual-violating incumbents get DIVERSITY_LIMIT.
     capacity_dropped_incumbents: set[str] = set()
     diversity_dropped_incumbents: set[str] = set()
     for inc in eligible_incumbents:
         if inc in pin_set:
             continue
-        if len(active) >= policy.featured_limit:
-            capacity_dropped_incumbents.add(inc)
-            continue
-        if _stack_allows(
+        if not _stack_allows(
             inc,
             active,
             vectors=vectors,
             pinned_set=pin_set,
             max_per_stack=policy.diversity_max_per_stack,
         ):
-            active.append(inc)
-        else:
             diversity_dropped_incumbents.add(inc)
+            continue
+        if len(active) >= policy.featured_limit:
+            capacity_dropped_incumbents.add(inc)
+            continue
+        active.append(inc)
 
     active_set = set(active)
     challengers = [
@@ -321,13 +321,17 @@ def select_featured_projects(
                 )
             )
         elif pid in capacity_dropped_incumbents:
-            # Displaced by owner-forced pin capacity without falsely claiming REPLACED_HIGHER_SCORE
-            reasons.append(RankingReasonCode.PINNED_BY_OWNER)
+            if added_pins:
+                reasons.append(RankingReasonCode.PINNED_BY_OWNER)
+                cap_role: Literal["replaced_out", "archived_non_featured"] = "replaced_out"
+            else:
+                reasons.append(RankingReasonCode.CAPACITY_LIMIT)
+                cap_role = "archived_non_featured"
             decisions.append(
                 SelectionDecision(
                     project_id=pid,
                     selected=False,
-                    role="replaced_out",
+                    role=cap_role,
                     reason_codes=reasons,
                     score=sc,
                 )

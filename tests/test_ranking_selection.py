@@ -556,9 +556,62 @@ def test_r010_pins_before_incumbents_and_r011_stale_projection_rejection() -> No
     noscore_res = res.model_copy(update={"scores": {}})
     assert build_public_ranking_projection(noscore_res, snap).status == "blocked_incomplete"
 
-    # Newly blocked repository -> blocked_conflict
+    # Newly blocked repository after ranking -> blocked_incomplete (authorization missing)
     blocked_proj = build_public_ranking_projection(
         res, snap, blocked_repository_node_ids=frozenset({"R_kgDOR1101"})
     )
-    assert blocked_proj.status == "blocked_conflict"
+    assert blocked_proj.status == "blocked_incomplete"
     assert blocked_proj.featured_projects == []
+
+    # Revoked approval -> blocked_incomplete
+    revoked_snap = snap.model_copy(
+        update={
+            "approvals": [appr.model_copy(update={"decision": "rejected"})],
+        }
+    )
+    assert build_public_ranking_projection(res, revoked_snap).status == "blocked_incomplete"
+
+    # Capacity-only removal with distinct stacks and no pins -> CAPACITY_LIMIT (no PINNED_BY_OWNER)
+    eligs_cap = [
+        EligibilityDecision(project_id=pid, eligible=True, public_title=pid)
+        for pid in ["proj_c01", "proj_c02", "proj_c03"]
+    ]
+    vecs_cap = {
+        "proj_c01": _fv("proj_c01", stack="python"),
+        "proj_c02": _fv("proj_c02", stack="go"),
+        "proj_c03": _fv("proj_c03", stack="rust"),
+    }
+    scores_cap = {
+        "proj_c01": _make_score("proj_c01", 9000),
+        "proj_c02": _make_score("proj_c02", 8000),
+        "proj_c03": _make_score("proj_c03", 7000),
+    }
+    _, sel_cap, _, _, _, _, decs_cap, _, _, _ = select_featured_projects(
+        eligibility_decisions=eligs_cap,
+        vectors=vecs_cap,
+        scores=scores_cap,
+        policy=RankingPolicy(featured_limit=2, diversity_max_per_stack=2),
+        pinned_ids=[],
+        excluded_ids=set(),
+        incumbent_featured_ids=["proj_c01", "proj_c02", "proj_c03"],
+    )
+    assert sel_cap == ["proj_c01", "proj_c02"]
+    cmap = {d.project_id: d for d in decs_cap}
+    assert RankingReasonCode.CAPACITY_LIMIT in cmap["proj_c03"].reason_codes
+    assert RankingReasonCode.PINNED_BY_OWNER not in cmap["proj_c03"].reason_codes
+    assert RankingReasonCode.REPLACED_HIGHER_SCORE not in cmap["proj_c03"].reason_codes
+
+    # Actual owner-pin displacement on distinct stacks -> PINNED_BY_OWNER (no REPLACED_HIGHER_SCORE)
+    _, sel_pin_cap, _, _, _, _, decs_pin_cap, _, _, _ = select_featured_projects(
+        eligibility_decisions=eligs_cap,
+        vectors=vecs_cap,
+        scores=scores_cap,
+        policy=RankingPolicy(featured_limit=2, diversity_max_per_stack=2),
+        pinned_ids=["proj_c03"],
+        excluded_ids=set(),
+        incumbent_featured_ids=["proj_c01", "proj_c02"],
+    )
+    assert sel_pin_cap == ["proj_c03", "proj_c01"]
+    pmap = {d.project_id: d for d in decs_pin_cap}
+    assert RankingReasonCode.PINNED_BY_OWNER in pmap["proj_c02"].reason_codes
+    assert RankingReasonCode.REPLACED_HIGHER_SCORE not in pmap["proj_c02"].reason_codes
