@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import subprocess
 import tracemalloc
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
@@ -25,6 +27,10 @@ from careeros.learning.registry import (
     rollback_model,
 )
 from careeros.learning.service import run_preference_learning_pipeline
+from careeros.learning.trainer import (
+    measure_isolated_training_process,
+    train_logistic_regression,
+)
 
 
 def _build_corpus(n: int = 24) -> list[HistoricalFeedbackObservation]:
@@ -74,12 +80,19 @@ def test_group_f_g_h_i_j_n_cpu_training_parity_promotion_and_rollback() -> None:
     assert res.used_deterministic_fallback is False
     assert res.runtime_seconds < 10.0
     assert peak_bytes < 100 * 1024 * 1024
+    assert res.resource_metrics is not None
+    assert res.resource_metrics.artifact_size_bytes > 0
     assert res.candidate_artifact is not None
     assert res.evaluation is not None
     assert res.evaluation.improved_over_baseline is True
     assert res.evaluation.eligible_for_promotion is True
     assert res.evaluation.metric_status["ndcg_at_4"] == "measured"
     assert res.evaluation.metric_status["pairwise_accuracy"] == "measured"
+
+    # FIX-008: Isolated fresh-process RSS & timing measurement
+    iso_metrics = measure_isolated_training_process(obs[:18], timeout_seconds=10.0)
+    assert iso_metrics.total_seconds < 10.0
+    assert iso_metrics.dataset_size_bytes > 0
 
     art = res.candidate_artifact
     assert art.verify_digest() is True
@@ -146,14 +159,33 @@ def test_group_f_g_h_i_j_n_cpu_training_parity_promotion_and_rollback() -> None:
     with pytest.raises(LearningError):
         rollback_model(rolled, updated_at=trained_at + timedelta(hours=2))
 
-    # Group H: Insufficient support when eval set has single class
+    # Group H: Insufficient support when eval set has single class + fair cohort checks
     single_class_rep = evaluate_candidate_against_baseline(art, [obs[0], obs[2]])
     assert single_class_rep.metric_status["ndcg_at_4"] == "insufficient_support"
     assert single_class_rep.eligible_for_promotion is False
 
-    # Trainer & registry error-guard branches
-    from careeros.learning.trainer import train_logistic_regression
+    # Contradictory repeated project_id in eval_obs resolves fairly to latest observation
+    rep_obs = list(obs[18:]) + [
+        obs[18].model_copy(
+            update={
+                "observation_id": "obs_rep999",
+                "feedback_event_id": "fb_rep999",
+                "feedback_occurred_at": obs[18].feedback_occurred_at + timedelta(minutes=5),
+                "label": 0,
+            }
+        )
+    ]
+    rep_eval = evaluate_candidate_against_baseline(art, rep_obs)
+    assert "contradictory_eval_labels_resolved_to_latest" in rep_eval.notes
 
+    # FIX-004 / ML-001: Tampering evaluation_metrics or eligible_for_promotion invalidates artifact
+    tampered_eval = res.evaluation.model_copy(update={"eligible_for_promotion": False})
+    tampered_art_eval = art.model_copy(update={"evaluation_metrics": tampered_eval})
+    assert tampered_art_eval.verify_digest() is False
+    with pytest.raises(LearningError):
+        create_candidate_lifecycle_record(art, tampered_eval, created_at=trained_at)
+
+    # Trainer & registry error-guard branches (FIX-009 / FIX-010)
     with pytest.raises(LearningError):
         train_logistic_regression(
             obs[:2],
@@ -163,27 +195,91 @@ def test_group_f_g_h_i_j_n_cpu_training_parity_promotion_and_rollback() -> None:
         )
     with pytest.raises(LearningError):
         train_logistic_regression(
+            obs[:24],
+            dataset_digest=ds.dataset_digest,
+            model_id="mlv_maxs",
+            trained_at=trained_at,
+            config=TrainingConfig(max_samples=20),
+        )
+    with pytest.raises(LearningError):
+        train_logistic_regression(
             [o for o in obs if o.label == 1][:6],
             dataset_digest=ds.dataset_digest,
             model_id="mlv_onecls",
             trained_at=trained_at,
         )
+    with patch("careeros.learning.trainer.time.monotonic", side_effect=[0.0, 0.0, 0.01, 0.2]):
+        with pytest.raises(LearningError, match="deadline"):
+            train_logistic_regression(
+                obs[:10],
+                dataset_digest=ds.dataset_digest,
+                model_id="mlv_timeout",
+                trained_at=trained_at,
+                config=TrainingConfig(training_timeout_seconds=0.06),
+            )
+
+    with patch(
+        "careeros.learning.trainer._fit_sklearn_logistic",
+        return_value=([0.0] * 10, [1.0] * 10, [0.1] * 10, 0.0, [0, 2], "sklearn", 0.01),
+    ):
+        with pytest.raises(LearningError):
+            train_logistic_regression(
+                obs[:10],
+                dataset_digest=ds.dataset_digest,
+                model_id="mlv_badcls",
+                trained_at=trained_at,
+            )
+
+    with patch(
+        "careeros.learning.trainer._fit_sklearn_logistic",
+        side_effect=RuntimeError("boom"),
+    ):
+        with pytest.raises(LearningError):
+            train_logistic_regression(
+                obs[:10],
+                dataset_digest=ds.dataset_digest,
+                model_id="mlv_err",
+                trained_at=trained_at,
+            )
+
+    with patch(
+        "careeros.learning.trainer.subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            args=["py"], returncode=1, stdout="", stderr="oom"
+        ),
+    ):
+        with pytest.raises(LearningError):
+            measure_isolated_training_process(obs[:6], timeout_seconds=1.0)
+
+    with patch(
+        "careeros.learning.trainer.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd="py", timeout=1.0),
+    ):
+        with pytest.raises(LearningError):
+            measure_isolated_training_process(obs[:6], timeout_seconds=1.0)
 
     for bad_rec, bad_art, bad_ap in [
         (rec, tampered, good_appr),
-        (rec.model_copy(update={"artifact_digest": f"sha256:{'0' * 64}"}), art, good_appr),
-        (promoted, art, good_appr),
         (
-            rec,
-            art.model_copy(
+            rec.model_copy(
+                update={"model_version": rec.model_version.model_copy(update={"id": "mlv_other99"})}
+            ),
+            art,
+            good_appr,
+        ),
+        (
+            rec.model_copy(
                 update={
-                    "evaluation_metrics": res.evaluation.model_copy(
-                        update={"eligible_for_promotion": False}
+                    "model_version": rec.model_version.model_copy(
+                        update={"dataset_digest": f"sha256:{'1' * 64}"}
                     )
                 }
             ),
+            art,
             good_appr,
         ),
+        (rec.model_copy(update={"artifact_digest": f"sha256:{'0' * 64}"}), art, good_appr),
+        (promoted, art, good_appr),
         (rec, art, None),
         (rec, art, good_appr.model_copy(update={"archived": True})),
         (rec, art, good_appr.model_copy(update={"privacy_tier": PrivacyClassification.PRIVATE})),

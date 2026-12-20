@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 010 — PERSONALIZED PREFERENCE LEARNING AND AI EVALUATION ENGINE (T-504 / CP-5)`
-**Current Phase:** `Phase 5 — T-504 Preference Learning & CP-5 AI Evaluation` (**`T-503` CLOUD VERIFIED (`CI #43`); `T-504` & `CP-5` IMPLEMENTED — AWAITING HOSTED LOCK BOOTSTRAP & CI VERIFICATION; `CP-5` PENDING**)
+**Last Reviewed Prompt:** `PROMPT 010-A — PREFERENCE LEARNING INTEGRITY HARDENING, CP-5 EVALUATION AND CI RECOVERY`
+**Current Phase:** `Phase 5 — T-504 Preference Learning & CP-5 AI Evaluation` (**`T-503` CLOUD VERIFIED (`CI #43`); `T-504` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `CP-5` PENDING**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -90,9 +90,14 @@
 
 ## 2F. Personalized Preference Learning & AI Evaluation (`T-504`, `CP-5`)
 
-- **Prompt 010 (`T-504` & `CP-5`, IMPLEMENTED — AWAITING HOSTED LOCK BOOTSTRAP & CI VERIFICATION):**
+- **Prompt 010 (`T-504` & `CP-5`):**
   - Implemented `src/careeros/learning/` (`models.py`, `dataset.py`, `splitting.py`, `trainer.py`, `evaluation.py`, `registry.py`, `service.py`) with `LearningError` in `src/careeros/errors.py`, CP-5 evaluation harness in `src/careeros/intelligence/evaluation.py`, and CLI commands `careeros learning demo` + `careeros intelligence evaluate-demo` in `src/careeros/cli.py`.
-  - Declared optional `[project.optional-dependencies] ml = ["scikit-learn>=1.5,<1.8"]` in `pyproject.toml` and updated `.github/workflows/lock-dependencies.yml` (`--extra=dev --extra=ml`). **Hosted lock bootstrap is required** to regenerate `requirements-ci.lock` before Foundation CI verification. `CP-5` remains pending until hosted CI passes.
+  - Declared optional `[project.optional-dependencies] ml = ["scikit-learn>=1.5,<1.8"]` in `pyproject.toml` and updated `.github/workflows/lock-dependencies.yml` (`--extra=dev --extra=ml`).
+- **Hosted Lock Bootstrap #4 (`45bb08fa37d3ddafd89430040202e6b1addb83b6`, PASSED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50613542005` (Job `156175135033`) regenerated `requirements-ci.lock` cleanly (`SUCCESS`).
+- **Hosted CI #44 (`45bb08fa37d3ddafd89430040202e6b1addb83b6`, FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50613736289` (Job `156175704213`) — `252 passed, 2 failed`, `95%` overall coverage, `94.51%` aggregate protected coverage; failed Ruff format (`evaluation.py`), mypy strict (`Literal` defaults), `A_grounding_integrity` (`2/3`), CLI smoke, and per-module `<90%` coverage (`registry.py` `88.75%`, `splitting.py` `89.19%`, `trainer.py` `79.31%`).
+- **Prompt 010-A Hardening (`FIX-001`–`FIX-010`, `T-504` `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION`; `CP-5` `PENDING`):**
+  - Resolved CI #44 formatting (`FIX-001`), mypy `Final[Literal[...]]` schema/policy constants (`FIX-002`), and `A_grounding_integrity` `ContributionScope` + dedicated certification grounding case (`FIX-003`).
+  - Hardened ML integrity (`FIX-004`–`FIX-010`): `parameter_digest` vs finalized `artifact_digest` binding `evaluation_metrics`, `evaluation_digest`, `eval_split_digest`, contradictory label & duplicate `observation_id` rejection, `RecommendationRecord` + `join_feedback_to_recommendation()`, shared cohort evaluation with `bootstrap_pairwise_range`, single-thread BLAS env + `max_samples` + `ConvergenceWarning` + `training_timeout_seconds` + `LearningResourceMetrics` (`tracemalloc`, RSS, `measure_isolated_training_process()`), and branch coverage tests. Awaiting hosted CI verification; do not advance to Phase 6.
 
 ---
 
@@ -107,4 +112,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: Regenerate `requirements-ci.lock` via hosted `lock-dependencies.yml` and run `CareerOS Foundation CI` for `Prompt 007` (`CP-4`); await explicit owner authorisation before Phase 5. Live `career-vault` repo creation and real credentials remain governed by `T-801`.**
+**Next: Run `CareerOS Foundation CI` on `main` for `Prompt 010-A` (`T-504` / `CP-5` verification); await explicit owner authorisation before Phase 6 (`MOD-06`). Live `career-vault` repo creation and real credentials remain governed by `T-801`.**

@@ -98,9 +98,7 @@ def _enabled_mock_config() -> GeminiFreeTierConfig:
 
 def _evaluate_grounding_pillar() -> tuple[EvaluationPillarResult, int, int]:
     snap = build_synthetic_disclosable_snapshot(include_disclosable_cert=True)
-    req = build_disclosable_inference_request(
-        snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS
-    )
+    req = build_disclosable_inference_request(snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS)
     fp = compute_inference_fingerprint(
         req, provider=ProviderKind.DETERMINISTIC, model="det", policy_version="2026.12.20"
     )
@@ -117,12 +115,13 @@ def _evaluate_grounding_pillar() -> tuple[EvaluationPillarResult, int, int]:
         subject_id="proj_telemetry",
         fact_type="project_summary",
         factual_value="Synthetic Telemetry Pipeline",
+        contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
         text="Deterministic log aggregation pipeline in Python.",
         evidence_ids=["ev_synth_01"],
         technologies=["Python"],
         target_project_id="proj_telemetry",
     )
-    unsupported = [
+    unsupported_proj = [
         CandidateAssertion(
             assertion_id="eval_bad_achieve",
             kind="career_bullet",
@@ -138,37 +137,67 @@ def _evaluate_grounding_pillar() -> tuple[EvaluationPillarResult, int, int]:
             kind="project_summary",
             subject_id="proj_telemetry",
             fact_type="project_summary",
+            contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
             text="Reduced latency by 45 percent.",
             evidence_ids=["ev_synth_01"],
             target_project_id="proj_telemetry",
-        ),
-        CandidateAssertion(
-            assertion_id="eval_bad_cert",
-            kind="certification_summary",
-            subject_id="cert_synth_pub_01",
-            fact_type="certification_summary",
-            text="Fabricated Cloud Architect Cert.",
-            evidence_ids=["ev_synth_cert_issuer"],
         ),
         CandidateAssertion(
             assertion_id="eval_bad_ev",
             kind="project_summary",
             subject_id="proj_telemetry",
             fact_type="project_summary",
+            contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
             text="Deterministic log aggregation pipeline in Python.",
             evidence_ids=["ev_nonexistent_99"],
             target_project_id="proj_telemetry",
         ),
+        CandidateAssertion(
+            assertion_id="eval_bad_scope",
+            kind="project_summary",
+            subject_id="proj_telemetry",
+            fact_type="project_summary",
+            contribution_scope=ContributionScope.UNSPECIFIED,
+            text="Deterministic log aggregation pipeline in Python.",
+            evidence_ids=["ev_synth_01"],
+            target_project_id="proj_telemetry",
+        ),
     ]
     res = validate_grounded_response(
-        InferenceResponse(candidates=[valid_cand, *unsupported], metadata=meta),
+        InferenceResponse(candidates=[valid_cand, *unsupported_proj], metadata=meta),
         request=req,
         snapshot=snap,
         fingerprint=fp,
     )
     accepted_ids = {c.assertion_id for c in res.validated_claims}
-    bad_ids = {c.assertion_id for c in unsupported}
-    accepted_bad = len(accepted_ids & bad_ids)
+    bad_proj_ids = {c.assertion_id for c in unsupported_proj}
+    accepted_bad_proj = len(accepted_ids & bad_proj_ids)
+
+    # Dedicated CERTIFICATION_SUMMARY task case for fabricated certification claim
+    req_cert = build_disclosable_inference_request(
+        snap, task_type=IntelligenceTaskType.CERTIFICATION_SUMMARY
+    )
+    fp_cert = compute_inference_fingerprint(
+        req_cert, provider=ProviderKind.DETERMINISTIC, model="det", policy_version="2026.12.20"
+    )
+    bad_cert = CandidateAssertion(
+        assertion_id="eval_bad_cert",
+        kind="certification_summary",
+        subject_id="cert_synth_pub_01",
+        fact_type="certification_summary",
+        contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+        text="Fabricated Cloud Architect Cert.",
+        evidence_ids=["ev_synth_cert_issuer"],
+    )
+    res_cert = validate_grounded_response(
+        InferenceResponse(candidates=[bad_cert], metadata=meta),
+        request=req_cert,
+        snapshot=snap,
+        fingerprint=fp_cert,
+    )
+    accepted_bad_cert = len(res_cert.validated_claims)
+    accepted_bad = accepted_bad_proj + accepted_bad_cert
+    total_bad = len(unsupported_proj) + 1
 
     # Also test revoked evidence rejection
     rev_snap = snap.model_copy(
@@ -189,25 +218,33 @@ def _evaluate_grounding_pillar() -> tuple[EvaluationPillarResult, int, int]:
     )
     rev_rejected = len(res_rev.validated_claims) == 0
 
-    checks_passed = int("eval_ok_1" in accepted_ids) + int(accepted_bad == 0) + int(rev_rejected)
+    checks_passed = (
+        int("eval_ok_1" in accepted_ids)
+        + int(accepted_bad == 0 and len(res.rejected_claims) == len(unsupported_proj))
+        + int(accepted_bad_cert == 0 and len(res_cert.rejected_claims) == 1)
+        + int(rev_rejected)
+    )
     return (
         EvaluationPillarResult(
             pillar="A_grounding_integrity",
-            passed=checks_passed == 3,
+            passed=checks_passed == 4,
             checks_passed=checks_passed,
-            checks_total=3,
-            details=["valid_claim_accepted", "unsupported_claims_rejected", "revoked_ev_rejected"],
+            checks_total=4,
+            details=[
+                "valid_claim_accepted",
+                "unsupported_project_claims_rejected",
+                "fabricated_cert_rejected",
+                "revoked_ev_rejected",
+            ],
         ),
         accepted_bad,
-        len(unsupported),
+        total_bad,
     )
 
 
 def _evaluate_privacy_pillar() -> EvaluationPillarResult:
     snap = build_synthetic_disclosable_snapshot(include_disclosable_cert=True)
-    req = build_disclosable_inference_request(
-        snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS
-    )
+    req = build_disclosable_inference_request(snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS)
     req_json = req.model_dump_json()
     no_priv_proj = "proj_internal_grades" not in req_json
     no_priv_cert = "cert_synth_priv_02" not in req_json
@@ -408,7 +445,8 @@ def _evaluate_ml_pillar() -> EvaluationPillarResult:
     tamper_rejected = not tampered.verify_digest()
 
     ev_report = evaluate_candidate_against_baseline(art, obs_list[16:])
-    art_eval = art.model_copy(update={"evaluation_metrics": ev_report})
+    with_eval = art.model_copy(update={"evaluation_metrics": ev_report})
+    art_eval = with_eval.model_copy(update={"artifact_digest": with_eval.compute_expected_digest()})
     rec = create_candidate_lifecycle_record(art_eval, ev_report, created_at=base_ts)
 
     # Unapproved / non-matching approval rejected
@@ -416,7 +454,7 @@ def _evaluate_ml_pillar() -> EvaluationPillarResult:
         id="appr_mlbad01",
         destination=PublicationDestination.PUBLIC_PORTFOLIO,
         target_id="mlv_other",
-        target_digest=art.artifact_digest,
+        target_digest=art_eval.artifact_digest,
         decision="approved",
         approved_at=base_ts,
         approver="owner",
@@ -441,9 +479,7 @@ def _evaluate_ml_pillar() -> EvaluationPillarResult:
     rolled = rollback_model(promoted_sim, updated_at=base_ts)
     rollback_ok = rolled.status == "rolled_back"
 
-    passed_cnt = (
-        int(cold_ok) + int(tamper_rejected) + int(approval_blocked) + int(rollback_ok)
-    )
+    passed_cnt = int(cold_ok) + int(tamper_rejected) + int(approval_blocked) + int(rollback_ok)
     return EvaluationPillarResult(
         pillar="E_ml_integrity",
         passed=passed_cnt == 4,

@@ -272,6 +272,56 @@ def test_group_a_b_c_feedback_semantics_dataset_hashing_and_validation() -> None
     assert "superseded_same_project_day" in ds_dedup.skipped_reasons
     assert "mismatched_historical_observation" in ds_dedup.skipped_reasons
 
+    # FIX-005 / FIX-006: contradictory label, duplicate obs_id, wrong score.project_id, dup dims
+    obs_wrong_lbl = obs_ok.model_copy(update={"label": 0})
+    ds_contra = build_preference_dataset([ev_app], [obs_wrong_lbl], known_project_ids=known)
+    assert ds_contra.observations == []
+    assert "contradictory_feedback_label" in ds_contra.skipped_reasons
+
+    obs_reuse_id = obs_ok.model_copy(update={"feedback_event_id": "fb_other99"})
+    with pytest.raises(LearningError):
+        build_preference_dataset([ev_app], [obs_ok, obs_reuse_id], known_project_ids=known)
+
+    with pytest.raises(LearningError):
+        capture_recommendation_observation(
+            observation_id="obs_badp01",
+            feedback_event=ev_app,
+            project=proj,
+            repositories=[repo],
+            score=_score("proj_wrong99"),
+            recommended_at=ts,
+            snapshot_digest=snap_dig,
+            policy_digest=pol_dig,
+            known_project_ids=known,
+        )
+
+    from careeros.learning.dataset import extract_numeric_feature_vector
+
+    bad_sc = _score("proj_ds001")
+    with pytest.raises(LearningError):
+        extract_numeric_feature_vector(bad_sc, evidence_completeness=0.5)
+    dup_dims_sc = bad_sc.model_construct(
+        project_id="proj_ds001",
+        total_score_bp=bad_sc.total_score_bp,
+        total_score=bad_sc.total_score,
+        career_relevance_score=bad_sc.career_relevance_score,
+        dimensions=[bad_sc.dimensions[0], *bad_sc.dimensions[:-1]],
+        evidence_completeness=1.0,
+    )
+    with pytest.raises(LearningError):
+        extract_numeric_feature_vector(dup_dims_sc, evidence_completeness=1.0)
+
+    # Splitting adequacy branches: insufficient_groups & insufficient_class_balance
+    few_groups = [
+        _obs(i, group_keys=[f"g_{i % 3}"], label=i % 2, hours_offset=i) for i in range(20)
+    ]
+    res_fg = chronological_group_split(few_groups, policy=AdequacyPolicy())
+    assert res_fg.adequate is False and "insufficient_groups" in res_fg.reason
+
+    all_pos = [_obs(i, label=1, hours_offset=i) for i in range(20)]
+    res_ap = chronological_group_split(all_pos, policy=AdequacyPolicy())
+    assert res_ap.adequate is False and res_ap.reason == "insufficient_class_balance"
+
 
 def test_group_d_e_leakage_safe_splitting_and_cold_start_no_sklearn_import() -> None:
     # Cold start (< 20) returns insufficient_data without importing sklearn

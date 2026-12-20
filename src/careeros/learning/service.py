@@ -88,7 +88,7 @@ def run_preference_learning_pipeline(
         )
 
     try:
-        artifact, elapsed = train_logistic_regression(
+        artifact, res_metrics = train_logistic_regression(
             split.train,
             dataset_digest=dataset.dataset_digest,
             model_id=model_id,
@@ -96,7 +96,10 @@ def run_preference_learning_pipeline(
             config=training_config,
         )
         evaluation = evaluate_candidate_against_baseline(artifact, split.eval_obs)
-        signed_with_eval = artifact.model_copy(update={"evaluation_metrics": evaluation})
+        with_eval = artifact.model_copy(update={"evaluation_metrics": evaluation})
+        signed_with_eval = with_eval.model_copy(
+            update={"artifact_digest": with_eval.compute_expected_digest()}
+        )
         advisory = predict_advisory_preferences(signed_with_eval, split.eval_obs)
     except LearningError as exc:
         return LearningPipelineResult(
@@ -106,6 +109,11 @@ def run_preference_learning_pipeline(
             adequacy=split.adequacy,
         )
 
+    final_metrics = res_metrics.model_copy(
+        update={
+            "artifact_size_bytes": len(signed_with_eval.model_dump_json().encode("utf-8")),
+        }
+    )
     return LearningPipelineResult(
         status="candidate_trained",
         used_deterministic_fallback=False,
@@ -114,7 +122,8 @@ def run_preference_learning_pipeline(
         candidate_artifact=signed_with_eval,
         evaluation=evaluation,
         advisory_predictions=advisory,
-        runtime_seconds=round(elapsed, 6),
+        runtime_seconds=final_metrics.total_seconds,
+        resource_metrics=final_metrics,
     )
 
 

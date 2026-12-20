@@ -21,11 +21,20 @@ def create_candidate_lifecycle_record(
     *,
     created_at: datetime,
 ) -> ModelLifecycleRecord:
-    """Register a validated candidate ModelVersion awaiting explicit owner approval."""
+    """Register a validated, finalized candidate ModelVersion awaiting owner approval."""
     if not artifact.verify_digest():
         raise LearningError("Cannot register candidate with invalid artifact digest.")
     if artifact.artifact_schema_version != ARTIFACT_SCHEMA_VERSION:
         raise LearningError("Unsupported model artifact schema version.")
+    if not evaluation.verify_evaluation_digest():
+        raise LearningError("Evaluation report failed digest verification.")
+    if artifact.evaluation_metrics != evaluation:
+        raise LearningError("Candidate artifact evaluation_metrics does not match evaluation.")
+    if (
+        evaluation.model_id != artifact.model_id
+        or evaluation.dataset_digest != artifact.dataset_digest
+    ):
+        raise LearningError("Evaluation provenance does not match candidate artifact.")
 
     metrics_dict: dict[str, float] = {}
     if evaluation.ndcg_at_4 is not None:
@@ -68,9 +77,13 @@ def promote_candidate(
         raise LearningError("Candidate artifact failed integrity verification.")
     if artifact.artifact_schema_version != ARTIFACT_SCHEMA_VERSION:
         raise LearningError("Unsupported candidate artifact schema version.")
+    if record.model_version.id != artifact.model_id:
+        raise LearningError("Lifecycle ModelVersion.id does not match candidate model_id.")
+    if record.model_version.dataset_digest != artifact.dataset_digest:
+        raise LearningError("Lifecycle dataset_digest does not match candidate artifact.")
     if record.artifact_digest != artifact.artifact_digest:
         raise LearningError("Lifecycle record digest does not match candidate artifact.")
-    if record.status != "candidate":
+    if record.status != "candidate" or record.model_version.status != "candidate":
         raise LearningError("Only candidate models can be promoted.")
     if not record.evaluation_passed or artifact.evaluation_metrics is None:
         raise LearningError("Candidate failed evaluation and cannot be promoted.")

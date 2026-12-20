@@ -9,11 +9,11 @@
 
 | Pillar | Verified Invariants (Synthetic Corpus Only) |
 | :--- | :--- |
-| **A. Grounding Integrity** | Valid evidence-backed claims accepted; fabricated achievements, invented numeric metrics, fabricated certs, nonexistent `evidence_id`s, and revoked evidence rejected (`unsupported_claim_acceptance_rate == 0.0`). |
+| **A. Grounding Integrity** | Valid evidence-backed project & certification claims (`ContributionScope.INDIVIDUAL_CONTRIBUTION`) accepted (`4/4` checks); fabricated achievements, invented numeric metrics, fabricated certs, nonexistent `evidence_id`s, and revoked evidence rejected (`unsupported_claim_acceptance_rate == 0.0`). |
 | **B. Privacy Integrity** | Private projects (`proj_internal_grades`), private certs (`cert_synth_priv_02`), and canary secrets/emails scrubbed from outputs. |
 | **C. Deterministic Fallback** | Mocked timeout, invalid JSON, schema mismatch, `429` rate limit, empty response, and disabled provider all fall back cleanly to `DeterministicFallbackProvider` (`$0`, 0 live API calls). |
 | **D. Ranking Integrity** | `run_synthetic_ranking_demo()` verifies 5-pp retention, duplicate suppression, private exclusion, and private-pin conflict blocking (`status="blocked_conflict"`). |
-| **E. ML Integrity** | `< 20` cold-start fallback, tampered artifact digest rejection, mismatched approval rejection, and `promoted -> rolled_back` restoration. |
+| **E. ML Integrity** | `< 20` cold-start fallback, finalized `artifact_digest` binding `evaluation_metrics` & `evaluation_digest`, tampered digest rejection, mismatched approval rejection, and `promoted -> rolled_back` restoration. |
 
 ---
 

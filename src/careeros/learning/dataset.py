@@ -1,4 +1,4 @@
-"""Historical feedback capture, label semantics, and dataset builder (`T-504`)."""
+"""Historical feedback capture, label consistency, and dataset builder (`T-504`)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from careeros.learning.models import (
     FeedbackLabelKind,
     HistoricalFeedbackObservation,
     PreferenceDataset,
+    RecommendationRecord,
     compute_dataset_digest,
 )
 from careeros.ranking.models import ProjectScore
@@ -23,42 +24,40 @@ def extract_numeric_feature_vector(
     *,
     evidence_completeness: float,
 ) -> list[float]:
-    """Extract fixed-order 10-element numeric vector from a deterministic ProjectScore."""
-    dim_scores = {d.dimension.value: float(d.normalised_score) for d in score.dimensions}
-    vec = [dim_scores[name] for name in FIXED_FEATURE_ORDER[:-1]]
+    """Extract fixed-order 10-element numeric vector from a validated ProjectScore."""
+    expected_dims = list(FIXED_FEATURE_ORDER[:-1])
+    dim_scores: dict[str, float] = {}
+    for d in score.dimensions:
+        name = d.dimension.value
+        if name in dim_scores:
+            raise LearningError(f"Duplicate scoring dimension '{name}' in ProjectScore.")
+        dim_scores[name] = float(d.normalised_score)
+    if set(dim_scores.keys()) != set(expected_dims):
+        raise LearningError("ProjectScore dimensions do not match FIXED_FEATURE_ORDER.")
+    if abs(float(score.evidence_completeness) - float(evidence_completeness)) > 1e-6:
+        raise LearningError("Inconsistent evidence_completeness supplied for ProjectScore.")
+
+    vec = [dim_scores[name] for name in expected_dims]
     vec.append(round(float(evidence_completeness) * 100.0, 4))
     if len(vec) != EXPECTED_FEATURE_DIM:
         raise LearningError("Feature vector dimension mismatch.")
     return vec
 
 
-def capture_recommendation_observation(
+def build_recommendation_record(
     *,
-    observation_id: str,
-    feedback_event: FeedbackEvent,
+    recommendation_id: str,
     project: ProjectRecord,
     repositories: list[RepositoryRecord],
     score: ProjectScore,
     recommended_at: datetime,
     snapshot_digest: str,
     policy_digest: str,
-    known_project_ids: set[str],
-    valid_proposal_project_ids: set[str] | None = None,
-) -> tuple[HistoricalFeedbackObservation | None, FeedbackLabelKind]:
-    """Join a FeedbackEvent to historical recommendation-time features safely."""
-    label_kind = classify_feedback_label(
-        feedback_event,
-        known_project_ids=known_project_ids,
-        valid_proposal_project_ids=valid_proposal_project_ids,
-    )
-    if label_kind not in {FeedbackLabelKind.POSITIVE, FeedbackLabelKind.NEGATIVE}:
-        return None, label_kind
-    if feedback_event.target_id != project.id:
-        return None, FeedbackLabelKind.UNRELATED
-    if feedback_event.occurred_at < recommended_at:
-        raise LearningError("Feedback timestamp precedes recommendation timestamp.")
+) -> RecommendationRecord:
+    """Capture immutable recommendation-time features before any owner feedback occurs."""
+    if score.project_id != project.id:
+        raise LearningError("ProjectScore.project_id does not match target ProjectRecord.id.")
 
-    label: int = 1 if label_kind == FeedbackLabelKind.POSITIVE else 0
     group_keys: list[str] = [project.id]
     if project.group_id:
         group_keys.append(f"group:{project.group_id}")
@@ -73,21 +72,91 @@ def capture_recommendation_observation(
     features = extract_numeric_feature_vector(
         score, evidence_completeness=score.evidence_completeness
     )
-    obs = HistoricalFeedbackObservation(
-        observation_id=observation_id,
-        feedback_event_id=feedback_event.id,
+    return RecommendationRecord(
+        recommendation_id=recommendation_id,
         target_project_id=project.id,
         recommended_at=recommended_at,
-        feedback_occurred_at=feedback_event.occurred_at,
         snapshot_digest=snapshot_digest,
         policy_digest=policy_digest,
         features=features,
         baseline_score=float(score.total_score),
-        label=1 if label == 1 else 0,
         group_keys=group_keys,
         evidence_completeness=float(score.evidence_completeness),
     )
+
+
+def join_feedback_to_recommendation(
+    *,
+    observation_id: str,
+    feedback_event: FeedbackEvent,
+    recommendation: RecommendationRecord,
+    known_project_ids: set[str],
+    valid_proposal_project_ids: set[str] | None = None,
+) -> tuple[HistoricalFeedbackObservation | None, FeedbackLabelKind]:
+    """Join a later FeedbackEvent strictly against an existing immutable RecommendationRecord."""
+    label_kind = classify_feedback_label(
+        feedback_event,
+        known_project_ids=known_project_ids,
+        valid_proposal_project_ids=valid_proposal_project_ids,
+    )
+    if label_kind not in {FeedbackLabelKind.POSITIVE, FeedbackLabelKind.NEGATIVE}:
+        return None, label_kind
+    if feedback_event.target_id != recommendation.target_project_id:
+        return None, FeedbackLabelKind.UNRELATED
+    if feedback_event.occurred_at < recommendation.recommended_at:
+        raise LearningError("Feedback timestamp precedes recommendation timestamp.")
+
+    label: int = 1 if label_kind == FeedbackLabelKind.POSITIVE else 0
+    obs = HistoricalFeedbackObservation(
+        observation_id=observation_id,
+        recommendation_id=recommendation.recommendation_id,
+        feedback_event_id=feedback_event.id,
+        target_project_id=recommendation.target_project_id,
+        recommended_at=recommendation.recommended_at,
+        feedback_occurred_at=feedback_event.occurred_at,
+        snapshot_digest=recommendation.snapshot_digest,
+        policy_digest=recommendation.policy_digest,
+        features=list(recommendation.features),
+        baseline_score=float(recommendation.baseline_score),
+        label=1 if label == 1 else 0,
+        group_keys=list(recommendation.group_keys),
+        evidence_completeness=float(recommendation.evidence_completeness),
+    )
     return obs, label_kind
+
+
+def capture_recommendation_observation(
+    *,
+    observation_id: str,
+    feedback_event: FeedbackEvent,
+    project: ProjectRecord,
+    repositories: list[RepositoryRecord],
+    score: ProjectScore,
+    recommended_at: datetime,
+    snapshot_digest: str,
+    policy_digest: str,
+    known_project_ids: set[str],
+    valid_proposal_project_ids: set[str] | None = None,
+    recommendation_id: str | None = None,
+) -> tuple[HistoricalFeedbackObservation | None, FeedbackLabelKind]:
+    """Build an immutable recommendation record and join it with a FeedbackEvent."""
+    rec_id = recommendation_id or f"rec_{observation_id.removeprefix('obs_')}"
+    rec = build_recommendation_record(
+        recommendation_id=rec_id,
+        project=project,
+        repositories=repositories,
+        score=score,
+        recommended_at=recommended_at,
+        snapshot_digest=snapshot_digest,
+        policy_digest=policy_digest,
+    )
+    return join_feedback_to_recommendation(
+        observation_id=observation_id,
+        feedback_event=feedback_event,
+        recommendation=rec,
+        known_project_ids=known_project_ids,
+        valid_proposal_project_ids=valid_proposal_project_ids,
+    )
 
 
 def classify_feedback_label(
@@ -123,11 +192,18 @@ def build_preference_dataset(
     historical_observations: list[HistoricalFeedbackObservation],
     *,
     known_project_ids: set[str],
+    valid_proposal_project_ids: set[str] | None = None,
     max_samples: int = 2_000,
 ) -> PreferenceDataset:
-    """Construct a deterministic, deduplicated, digest-bound PreferenceDataset."""
+    """Construct a deterministic, label-consistent, digest-bound PreferenceDataset."""
     obs_by_event_id: dict[str, HistoricalFeedbackObservation] = {}
+    seen_obs_ids: dict[str, str] = {}
     for obs in historical_observations:
+        prev_ev = seen_obs_ids.get(obs.observation_id)
+        if prev_ev is not None and prev_ev != obs.feedback_event_id:
+            raise LearningError("Duplicate observation_id reused across distinct feedback events.")
+        seen_obs_ids[obs.observation_id] = obs.feedback_event_id
+
         existing = obs_by_event_id.get(obs.feedback_event_id)
         if existing is not None:
             if existing != obs:
@@ -146,7 +222,11 @@ def build_preference_dataset(
             raise LearningError("Conflicting duplicated feedback_event_id.")
         seen_event_ids.add(ev.id)
 
-        kind = classify_feedback_label(ev, known_project_ids=known_project_ids)
+        kind = classify_feedback_label(
+            ev,
+            known_project_ids=known_project_ids,
+            valid_proposal_project_ids=valid_proposal_project_ids,
+        )
         if kind not in {FeedbackLabelKind.POSITIVE, FeedbackLabelKind.NEGATIVE}:
             skipped_count += 1
             skipped_reasons.append(f"non_training_label:{kind.value}")
@@ -163,6 +243,12 @@ def build_preference_dataset(
         ):
             skipped_count += 1
             skipped_reasons.append("mismatched_historical_observation")
+            continue
+
+        expected_label = 1 if kind == FeedbackLabelKind.POSITIVE else 0
+        if matched.label != expected_label:
+            skipped_count += 1
+            skipped_reasons.append("contradictory_feedback_label")
             continue
 
         # Collapse repeated/superseded feedback on same project & UTC date to latest observation
