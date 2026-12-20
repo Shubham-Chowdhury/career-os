@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), and Phase 5 (`MOD-04` `T-501`/`T-502`, `MOD-05` `T-503`, `T-504`, `CP-5` in `CI #48` at `20e817c`: `258 passed`, `94.90%` protected coverage, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. `Prompt 011-C` (`T-601` Part 1 `src/careeros/cv/` + `careeros cv demo` + `F-056` Docker cleanup hardening after CI #51) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION** (`T-601` Part 2 PDF/DOCX rendering **PENDING**, `T-602` **NOT STARTED**, `CP-6` **PENDING**). Live `career-vault`, real GitHub/Gemini credentials, live CV publishing, and production scheduling are **not** connected yet.
+> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), and Phase 5 (`MOD-04` `T-501`/`T-502`, `MOD-05` `T-503`, `T-504`, `CP-5` in `CI #48` at `20e817c`: `258 passed`, `94.90%` protected coverage, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. `CI #52` (`eb60269`) passed all CV coverage gates (`95.10%`–`100.00%`), all `8` real Docker tests, and `95.21%` aggregate protected coverage, failing solely on 1 obsolete mock in `test_fix006_cleanup_container_fail_closed_paths`. `Prompt 011-D` (`T-601` Part 1 `src/careeros/cv/` + test alignment) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION** (`T-601` Part 2 PDF/DOCX rendering **PENDING**, `T-602` **NOT STARTED**, `CP-6` **PENDING**). Live `career-vault`, real GitHub/Gemini credentials, live CV publishing, and production scheduling are **not** connected yet.
 
 ---
 

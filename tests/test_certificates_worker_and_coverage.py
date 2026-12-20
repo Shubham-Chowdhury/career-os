@@ -8,7 +8,7 @@ import traceback
 from datetime import UTC, date, datetime
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from PIL import Image
@@ -36,6 +36,8 @@ from careeros.certificates.models import (
 )
 from careeros.certificates.ocr import TesseractSubprocessEngine, parse_tesseract_tsv
 from careeros.certificates.sandbox import (
+    _CLEANUP_MAX_ATTEMPTS,
+    _CLEANUP_RETRY_BACKOFF_SECONDS,
     _cleanup_container,
     parse_bounded_worker_stdout,
     validate_worker_result_payload,
@@ -189,27 +191,57 @@ def test_fix006_cleanup_container_fail_closed_paths() -> None:
     ):
         _cleanup_container("/usr/bin/docker", "careeros-cert-test1")
 
-    # 2. Container present and stopped, rm_res succeeded -> confirmed
-    with patch(
-        "careeros.certificates.sandbox.subprocess.run",
-        side_effect=[
-            MagicMock(returncode=0, stderr=""),
-            MagicMock(returncode=0, stdout="exited|false\n", stderr=""),
-        ],
+    # 2. Container present and stopped, retried and confirmed absent on attempt 2
+    with (
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            side_effect=[
+                MagicMock(returncode=0, stderr=""),
+                MagicMock(returncode=0, stdout="exited|false\n", stderr=""),
+                MagicMock(returncode=0, stderr=""),
+                MagicMock(returncode=1, stdout="", stderr="Error: No such container: x"),
+            ],
+        ) as mock_stopped_run,
+        patch("careeros.certificates.sandbox.time.sleep") as mock_stopped_sleep,
     ):
         _cleanup_container("/usr/bin/docker", "careeros-cert-test2")
+    assert mock_stopped_run.call_count == 4
+    stopped_rm_calls = [c.args[0] for c in mock_stopped_run.call_args_list if c.args[0][1] == "rm"]
+    assert stopped_rm_calls == [
+        ["/usr/bin/docker", "rm", "-f", "careeros-cert-test2"],
+        ["/usr/bin/docker", "rm", "-f", "careeros-cert-test2"],
+    ]
+    assert mock_stopped_sleep.call_args_list == [call(_CLEANUP_RETRY_BACKOFF_SECONDS * 1)]
 
-    # 3. Container still running -> fails closed
-    with patch(
-        "careeros.certificates.sandbox.subprocess.run",
-        side_effect=[
+    # 3. Container still running across all bounded attempts -> fails closed
+    expected_backoffs = [
+        call(_CLEANUP_RETRY_BACKOFF_SECONDS * (attempt + 1))
+        for attempt in range(_CLEANUP_MAX_ATTEMPTS - 1)
+    ]
+    running_responses = [
+        resp
+        for _ in range(_CLEANUP_MAX_ATTEMPTS)
+        for resp in (
             MagicMock(returncode=0, stderr=""),
             MagicMock(returncode=0, stdout="running|true\n", stderr=""),
-        ],
+        )
+    ]
+    with (
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            side_effect=running_responses,
+        ) as mock_running_run,
+        patch("careeros.certificates.sandbox.time.sleep") as mock_running_sleep,
     ):
         with pytest.raises(CertificateProcessingError) as exc_run:
             _cleanup_container("/usr/bin/docker", "careeros-cert-test3")
         assert exc_run.value.code == "CONTAINER_CLEANUP_FAILED"
+    assert mock_running_run.call_count == _CLEANUP_MAX_ATTEMPTS * 2
+    running_rm_calls = [c.args[0] for c in mock_running_run.call_args_list if c.args[0][1] == "rm"]
+    assert running_rm_calls == [
+        ["/usr/bin/docker", "rm", "-f", "careeros-cert-test3"]
+    ] * _CLEANUP_MAX_ATTEMPTS
+    assert mock_running_sleep.call_args_list == expected_backoffs
 
     # 4. Daemon unavailable / permission error on inspect -> fails closed without raw stderr
     secret_path = "/private/owner/secret_host_path"
@@ -237,6 +269,32 @@ def test_fix006_cleanup_container_fail_closed_paths() -> None:
         with pytest.raises(CertificateProcessingError) as exc_to:
             _cleanup_container("/usr/bin/docker", "careeros-cert-test5")
         assert exc_to.value.code == "CONTAINER_CLEANUP_FAILED"
+
+    # 6. Stopped container persists across all bounded attempts -> fails closed
+    exited_responses = [
+        resp
+        for _ in range(_CLEANUP_MAX_ATTEMPTS)
+        for resp in (
+            MagicMock(returncode=0, stderr=""),
+            MagicMock(returncode=0, stdout="exited|false\n", stderr=""),
+        )
+    ]
+    with (
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            side_effect=exited_responses,
+        ) as mock_exited_run,
+        patch("careeros.certificates.sandbox.time.sleep") as mock_exited_sleep,
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_exited:
+            _cleanup_container("/usr/bin/docker", "careeros-cert-test6")
+        assert exc_exited.value.code == "CONTAINER_CLEANUP_FAILED"
+    assert mock_exited_run.call_count == _CLEANUP_MAX_ATTEMPTS * 2
+    exited_rm_calls = [c.args[0] for c in mock_exited_run.call_args_list if c.args[0][1] == "rm"]
+    assert exited_rm_calls == [
+        ["/usr/bin/docker", "rm", "-f", "careeros-cert-test6"]
+    ] * _CLEANUP_MAX_ATTEMPTS
+    assert mock_exited_sleep.call_args_list == expected_backoffs
 
 
 def test_fix008_worker_entry_shared_page_deadlines_and_formats(tmp_path: Path) -> None:

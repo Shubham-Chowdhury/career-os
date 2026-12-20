@@ -45,7 +45,7 @@
 ## Phase 6 — Content Generation (`MOD-06`: CV & Portfolio)
 *Dependencies: `CP-5`, owner portfolio & CV inputs (`OPEN_QUESTIONS.md` `OQ-03`, `OQ-04`, `OQ-05`).*
 - [-] `T-601`: Implement CV Generator (`MOD-06A`):
-  - **Part 1 (Content Generation, Privacy, Tailoring, Budget, Semantic Diff):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`src/careeros/cv/`, `careeros cv demo`, `011-C` coverage & `F-056` Docker cleanup hardening after CI #51).
+  - **Part 1 (Content Generation, Privacy, Tailoring, Budget, Semantic Diff):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`src/careeros/cv/`, `careeros cv demo`; `CI #52` passed all CV modules at `95.10%`–`100.00%` and all `8` real Docker tests; `Prompt 011-D` aligned `test_fix006_cleanup_container_fail_closed_paths` with bounded retry-until-absent cleanup).
   - **Part 2 (Typst PDF & `python-docx` Rendering & Validation):** `PENDING — PDF/DOCX RENDERING AND VALIDATION` (`OQ-05`: `PENDING OWNER CV TEMPLATE INPUT`).
 - [ ] `T-602`: Inspect existing portfolio repository and implement content-only Portfolio Adapter (`NOT STARTED`).
 - **Checkpoint `CP-6`:** **PENDING** — Content engine awaiting hosted CI; PDF/DOCX rendering and portfolio adapter pending.

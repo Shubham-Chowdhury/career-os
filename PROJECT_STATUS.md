@@ -1,7 +1,7 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 011-C — FINAL CV QUALITY GATES AND CERTIFICATE WORKER CLEANUP RELIABILITY`
+**Last Reviewed Prompt:** `PROMPT 011-D — DOCKER CLEANUP REGRESSION CORRECTION AND CV INTELLIGENCE VERIFICATION`
 **Current Phase:** `Phase 6A — T-601 Part 1 CV Content Generation` (**`T-504` & `CP-5` CLOUD VERIFIED (`CI #48`); `T-601 Part 1` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `T-601 Part 2` PENDING; `T-602` NOT STARTED; `CP-6` PENDING; `OQ-05` PENDING OWNER CV TEMPLATE INPUT**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
@@ -118,6 +118,8 @@
   - Hardened `src/careeros/certificates/sandbox.py` (`F-056`): separated `docker create` from `docker start -a` (always cleaning up even on ambiguous `create` timeout or pre-start deadline expiry), and updated `_cleanup_container()` to retry bounded `rm -f` + `inspect` until confirmed **absent** (never accepting an exited container as cleaned up). Enhanced `test_group_j_real_docker_hanging_container_cleanup` before/after diagnostics and added mocked Docker cleanup race tests in `tests/test_certificates_validation.py`.
   - Added `tests/test_cv_composition_and_eligibility_coverage.py` closing `composition.py` and `eligibility.py` branch coverage while preserving `F-047`–`F-055`. Static review completed; hosted CI verification pending.
   - `T-601 Part 2` (Typst PDF & `python-docx` rendering) remains **PENDING**; `T-602` is **NOT STARTED**; `CP-6` is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**.
+- **Hosted CI #52 (`eb602691cc90b88c93913882f2005c4f7ae28d9d`, FAILED solely on 1 obsolete mock test):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50646806022` (Job `156283288894`) — Docker worker build, locked dependency install (`29` packages verified), Ruff lint/format, strict mypy (`115` source files), all `8` real Docker integration tests (including `test_group_j_real_docker_hanging_container_cleanup`), all protected individual module coverage gates, aggregate protected coverage (`95.21%`, `95%` overall), and CLI smoke **PASSED**. CV coverage: `budget.py` `100.00%`, `comparison.py` `97.89%`, `composition.py` `95.10%`, `eligibility.py` `97.15%`, `models.py` `97.61%`, `service.py` `100.00%`, `synthetic.py` `100.00%`, `tailoring.py` `100.00%`, `validation.py` `95.29%`. Certificate `sandbox.py` coverage: `94.41%`. **Sole failure:** `tests/test_certificates_worker_and_coverage.py::test_fix006_cleanup_container_fail_closed_paths` (`StopIteration` at line 200 / `sandbox.py:153`) because the old mock only supplied 2 subprocess responses and assumed a stopped container (`exited|false`) is accepted as cleaned up.
+- **Prompt 011-D Test Alignment (`FIX-001`–`FIX-004`, `T-601` Part 1 `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION`):** Updated `tests/test_certificates_worker_and_coverage.py` to match the bounded retry-until-absent cleanup contract without modifying production code: stopped-then-removed (`4` calls, `1` backoff sleep), persistent running (`6` calls, `2` backoff sleeps, `CONTAINER_CLEANUP_FAILED`), and persistent stopped regression (`6` calls, `2` backoff sleeps, `CONTAINER_CLEANUP_FAILED`), while preserving privacy-canary, daemon-error, and timeout scenarios. Other `_cleanup_container()` test callers (`test_certificates_validation.py`, `test_certificates_branch_coverage.py`, `test_certificates_pipeline.py`) audited and confirmed aligned. Hosted CI verification pending.
 
 ---
 
