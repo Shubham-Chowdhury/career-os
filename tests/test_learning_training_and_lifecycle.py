@@ -374,3 +374,268 @@ def test_group_f_g_h_i_j_n_cpu_training_parity_promotion_and_rollback() -> None:
     ]:
         with pytest.raises(LearningError):
             promote_candidate(bad_rec, bad_art, bad_ap, updated_at=trained_at)
+
+
+def test_registry_trainer_and_worker_edge_guards() -> None:
+    import builtins
+    import importlib.metadata
+    import warnings
+    from typing import Any
+
+    from careeros.learning.trainer import _terminate_and_reap_process
+    from careeros.learning.worker import _measure_linux_peak_rss_bytes, run_worker_payload
+    from careeros.learning.worker import main as worker_main
+
+    obs = _build_corpus(24)
+    ds = PreferenceDataset(observations=obs, dataset_digest=compute_dataset_digest(obs))
+    trained_at = datetime(2026, 12, 10, 0, 0, 0, tzinfo=UTC)
+    res = run_preference_learning_pipeline(ds, model_id="mlv_edge01", trained_at=trained_at)
+    assert res.candidate_artifact is not None and res.evaluation is not None
+    art = res.candidate_artifact
+    ev = res.evaluation
+
+    # FIX-004 Registry: optional None metrics, mismatched eval provenance, schema & eligible guards
+    none_ev_draft = ev.model_copy(
+        update={
+            "ndcg_at_4": None,
+            "pairwise_accuracy": None,
+            "classification_accuracy": None,
+            "eligible_for_promotion": False,
+        }
+    )
+    none_ev = none_ev_draft.model_copy(
+        update={"evaluation_digest": none_ev_draft.compute_expected_evaluation_digest()}
+    )
+    art_none_ev_draft = art.model_copy(update={"evaluation_metrics": none_ev})
+    art_none_ev = art_none_ev_draft.model_copy(
+        update={"artifact_digest": art_none_ev_draft.compute_expected_digest()}
+    )
+    rec_none = create_candidate_lifecycle_record(art_none_ev, none_ev, created_at=trained_at)
+    assert rec_none.model_version.eval_metrics == {}
+    assert rec_none.evaluation_passed is False
+
+    bad_prov_ev_draft = ev.model_copy(update={"model_id": "mlv_other01"})
+    bad_prov_ev = bad_prov_ev_draft.model_copy(
+        update={"evaluation_digest": bad_prov_ev_draft.compute_expected_evaluation_digest()}
+    )
+    with pytest.raises(LearningError):
+        create_candidate_lifecycle_record(art, bad_prov_ev, created_at=trained_at)
+
+    appr_inelig = ApprovalRecord(
+        id="appr_inelig01",
+        destination=PublicationDestination.PUBLIC_PORTFOLIO,
+        target_id=art_none_ev.model_id,
+        target_digest=art_none_ev.artifact_digest,
+        decision="approved",
+        approved_at=trained_at,
+        approver="owner",
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=trained_at,
+        updated_at=trained_at,
+    )
+    rec_sim_pass = rec_none.model_copy(update={"evaluation_passed": True})
+    with pytest.raises(LearningError, match="not eligible"):
+        promote_candidate(rec_sim_pass, art_none_ev, appr_inelig, updated_at=trained_at)
+
+    rec_ok = create_candidate_lifecycle_record(art, ev, created_at=trained_at)
+    with patch("careeros.learning.registry.ARTIFACT_SCHEMA_VERSION", "9.9.9"):
+        with pytest.raises(LearningError, match="Unsupported model artifact schema"):
+            create_candidate_lifecycle_record(art, ev, created_at=trained_at)
+        with pytest.raises(LearningError, match="Unsupported candidate artifact schema"):
+            promote_candidate(rec_ok, art, appr_inelig, updated_at=trained_at)
+
+    # FIX-005 Trainer: cleanup fallback, non-POSIX path, non-finite & byte-budget guards
+    mock_proc = MagicMock()
+    mock_proc.pid = 999999
+    mock_proc.communicate.side_effect = subprocess.TimeoutExpired(cmd="py", timeout=2.0)
+    with (
+        patch("careeros.learning.trainer.sys.platform", "linux"),
+        patch("careeros.learning.trainer.os.killpg", side_effect=OSError("no pg")),
+    ):
+        _terminate_and_reap_process(mock_proc)
+    mock_proc.kill.assert_called_once()
+    mock_proc.wait.assert_called_once()
+
+    mock_win_proc = MagicMock()
+    with patch("careeros.learning.trainer.sys.platform", "win32"):
+        _terminate_and_reap_process(mock_win_proc)
+    mock_win_proc.kill.assert_called_once()
+
+    mock_ok_proc = MagicMock()
+    mock_ok_proc.returncode = 0
+    mock_ok_proc.communicate.return_value = (
+        json.dumps(
+            {
+                "scaler_means": ["nan"] * 10,
+                "scaler_scales": [1.0] * 10,
+                "coefficients": [0.1] * 10,
+                "intercept": 0.0,
+                "classes": [0, 1],
+            }
+        ),
+        "",
+    )
+    with (
+        patch("careeros.learning.trainer.sys.platform", "win32"),
+        patch("careeros.learning.trainer.subprocess.Popen", return_value=mock_ok_proc),
+        pytest.raises(LearningError, match="non-finite"),
+    ):
+        train_logistic_regression(
+            obs[:10], dataset_digest=ds.dataset_digest, model_id="mlv_nan01", trained_at=trained_at
+        )
+
+    bad_feat_obs = list(obs[:10])
+    bad_feat_obs[0] = obs[0].model_copy(
+        update={"features": [float("nan"), *obs[0].features[1:]]}
+    )
+    with pytest.raises(LearningError, match="non-finite"):
+        train_logistic_regression(
+            bad_feat_obs,
+            dataset_digest=ds.dataset_digest,
+            model_id="mlv_badf01",
+            trained_at=trained_at,
+        )
+
+    with patch("careeros.learning.trainer.MAX_SERIALIZED_TRAINING_BYTES", 10):
+        with pytest.raises(LearningError, match="byte budget"):
+            train_logistic_regression(
+                obs[:10],
+                dataset_digest=ds.dataset_digest,
+                model_id="mlv_big01",
+                trained_at=trained_at,
+            )
+
+    with patch.object(CandidateModelArtifact, "verify_digest", return_value=False):
+        with pytest.raises(LearningError, match="size or digest"):
+            train_logistic_regression(
+                obs[:10],
+                dataset_digest=ds.dataset_digest,
+                model_id="mlv_vfail",
+                trained_at=trained_at,
+            )
+
+    # FIX-006 Worker: non-Linux RSS, missing sklearn, ConvergenceWarning, errors & CLI protocol
+    with patch("careeros.learning.worker.sys.platform", "win32"):
+        assert _measure_linux_peak_rss_bytes() == (None, "unavailable")
+
+    valid_payload = json.dumps(
+        {
+            "x": [o.features for o in obs[:10]],
+            "y": [o.label for o in obs[:10]],
+            "config": TrainingConfig().model_dump(mode="json"),
+        }
+    )
+    real_import = builtins.__import__
+
+    def _no_sklearn(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.startswith("sklearn"):
+            raise ImportError("no sklearn")
+        return real_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=_no_sklearn):
+        with pytest.raises(LearningError, match="unavailable"):
+            run_worker_payload(valid_payload)
+
+    from sklearn.exceptions import ConvergenceWarning
+
+    class _Arr:
+        def __init__(self, data: Any) -> None:
+            self._data = data
+
+        def tolist(self) -> Any:
+            return self._data
+
+    class _FakeScaler:
+        mean_ = _Arr([0.0] * 10)
+        scale_ = _Arr([1.0] * 10)
+
+        def fit_transform(self, x: Any) -> Any:
+            return x
+
+    class _ConvClf:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def fit(self, x: Any, y: Any) -> _ConvClf:
+            warnings.warn("did not converge", ConvergenceWarning, stacklevel=2)
+            return self
+
+    with (
+        patch("sklearn.preprocessing.StandardScaler", _FakeScaler),
+        patch("sklearn.linear_model.LogisticRegression", _ConvClf),
+    ):
+        with pytest.raises(LearningError, match="converge"):
+            run_worker_payload(valid_payload)
+        assert tracemalloc.is_tracing() is False
+
+    class _BoomClf:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def fit(self, x: Any, y: Any) -> _BoomClf:
+            raise RuntimeError("fit_boom")
+
+    with (
+        patch("sklearn.preprocessing.StandardScaler", _FakeScaler),
+        patch("sklearn.linear_model.LogisticRegression", _BoomClf),
+    ):
+        with pytest.raises(LearningError, match="fitting failed"):
+            run_worker_payload(valid_payload)
+        assert tracemalloc.is_tracing() is False
+
+    class _NanClf:
+        coef_ = _Arr([[float("nan")] * 10])
+        intercept_ = _Arr([0.0])
+        classes_ = _Arr([0, 1])
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def fit(self, x: Any, y: Any) -> _NanClf:
+            return self
+
+    with (
+        patch("sklearn.preprocessing.StandardScaler", _FakeScaler),
+        patch("sklearn.linear_model.LogisticRegression", _NanClf),
+    ):
+        with pytest.raises(LearningError, match="non-finite"):
+            run_worker_payload(valid_payload)
+
+    class _BadClsClf:
+        coef_ = _Arr([[0.1] * 10])
+        intercept_ = _Arr([0.0])
+        classes_ = _Arr([0, 2])
+
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def fit(self, x: Any, y: Any) -> _BadClsClf:
+            return self
+
+    with (
+        patch("sklearn.preprocessing.StandardScaler", _FakeScaler),
+        patch("sklearn.linear_model.LogisticRegression", _BadClsClf),
+    ):
+        with pytest.raises(LearningError, match="class ordering"):
+            run_worker_payload(valid_payload)
+
+    with patch(
+        "careeros.learning.worker.importlib.metadata.version",
+        side_effect=importlib.metadata.PackageNotFoundError,
+    ):
+        out_pkg = json.loads(run_worker_payload(valid_payload))
+        assert out_pkg["dependency_provenance"] == "scikit-learn==unknown"
+
+    err_buf = StringIO()
+    with (
+        patch("sys.stdin", StringIO("{}")),
+        patch("sys.stderr", err_buf),
+        patch(
+            "careeros.learning.worker.run_worker_payload",
+            side_effect=RuntimeError("canary_err"),
+        ),
+    ):
+        assert worker_main() == 1
+    assert "unexpectedly" in err_buf.getvalue()
+    assert "canary_err" not in err_buf.getvalue()

@@ -367,21 +367,47 @@ def test_group_d_e_leakage_safe_splitting_and_cold_start_no_sklearn_import() -> 
 
     # Deterministic split reproduction
     split_again = chronological_group_split(obs_list, policy=AdequacyPolicy())
-    assert [o.observation_id for o in split.train] == [
-        o.observation_id for o in split_again.train
-    ]
+    assert [o.observation_id for o in split.train] == [o.observation_id for o in split_again.train]
     assert [o.observation_id for o in split.eval_obs] == [
         o.observation_id for o in split_again.eval_obs
     ]
 
-    # Eval partition inadequacy (all eval observations positive -> insufficient_eval_class_balance)
-    bad_eval_obs = [
-        _obs(i, label=(i % 2 if i < 18 else 1), hours_offset=i * 2) for i in range(24)
-    ]
-    bad_eval_split = chronological_group_split(bad_eval_obs, policy=AdequacyPolicy())
-    assert bad_eval_split.adequate is False
-    assert "eval" in bad_eval_split.reason
 
+def test_splitting_alternative_cutoff_and_impossible_class_balance() -> None:
+    # Scenario A: Alternative cutoff recovery when default 75/25 eval has single class
+    alt_obs = [_obs(i, label=(i % 2 if i < 18 else 1), hours_offset=i * 2) for i in range(24)]
+    alt_split = chronological_group_split(alt_obs, policy=AdequacyPolicy())
+    assert alt_split.adequate is True
+    alt_groups = compute_connected_groups(alt_obs)
+    t_groups = {alt_groups[o.observation_id] for o in alt_split.train}
+    e_groups = {alt_groups[o.observation_id] for o in alt_split.eval_obs}
+    assert t_groups.isdisjoint(e_groups)
+    assert max(o.feedback_occurred_at for o in alt_split.train) < min(
+        o.feedback_occurred_at for o in alt_split.eval_obs
+    )
+    assert sum(1 for o in alt_split.train if o.label == 1) >= 2
+    assert sum(1 for o in alt_split.train if o.label == 0) >= 2
+    assert sum(1 for o in alt_split.eval_obs if o.label == 1) >= 1
+    assert sum(1 for o in alt_split.eval_obs if o.label == 0) >= 1
+    alt_split_again = chronological_group_split(alt_obs, policy=AdequacyPolicy())
+    assert [o.observation_id for o in alt_split.train] == [
+        o.observation_id for o in alt_split_again.train
+    ]
+    assert [o.observation_id for o in alt_split.eval_obs] == [
+        o.observation_id for o in alt_split_again.eval_obs
+    ]
+
+    # Scenario B: Genuinely impossible evaluation class balance (first 5 negative, rest positive)
+    imp_obs = [_obs(i, label=(0 if i < 5 else 1), hours_offset=i * 2) for i in range(24)]
+    imp_split = chronological_group_split(imp_obs, policy=AdequacyPolicy())
+    assert imp_split.adequacy.adequate is True
+    assert imp_split.adequate is False
+    assert imp_split.reason == "impossible_leakage_safe_split"
+    assert imp_split.train == []
+    assert imp_split.eval_obs == []
+
+
+def test_training_boundary_mutation_and_recommendation_provenance() -> None:
     # Training boundary integrity: nested-list mutation and stale dataset_digest rejected
     mut_obs = [_obs(i, label=i % 2, hours_offset=i * 2) for i in range(20)]
     mut_ds = PreferenceDataset(
@@ -424,8 +450,9 @@ def test_group_d_e_leakage_safe_splitting_and_cold_start_no_sklearn_import() -> 
     repo0 = RepositoryRecord(
         id="repo_prov01",
         github_node_id="R_prov01",
-        full_name="owner/prov",
-        owner_login="owner",
+        name="prov-repo",
+        visibility="public",
+        default_branch="main",
         privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
         provenance=ProvenanceSource.GITHUB_API,
         created_at=ts0,
@@ -443,11 +470,10 @@ def test_group_d_e_leakage_safe_splitting_and_cold_start_no_sklearn_import() -> 
     )
     ev_bad_prop = FeedbackEvent(
         id="fb_prop01",
+        proposal_id="prop_other",
         target_id="proj_prov01",
-        target_kind="project",
         action="approved",
         occurred_at=ts0 + timedelta(minutes=5),
-        proposal_id="prop_other",
         privacy_tier=PrivacyClassification.PRIVATE,
         provenance=ProvenanceSource.OWNER_MANUAL,
         created_at=ts0,
