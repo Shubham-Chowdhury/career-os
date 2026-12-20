@@ -87,21 +87,41 @@ def _verify_public_cv_authorization(
     *,
     cv_render_result: CVRenderResult | None,
     public_cv_bytes: bytes | None,
+    allowed_download_path: str | None = None,
 ) -> tuple[PortfolioPublicCV | None, list[str]]:
-    """Reject unverified caller-supplied public CV metadata (F-064)."""
+    """Reject unverified or unvalidated caller-supplied public CV metadata (F-064 / FIX-007)."""
     if public_cv is None:
         return None, []
+    dp = public_cv.download_path
+    if (
+        not dp
+        or dp.startswith("/")
+        or ".." in dp
+        or "\\" in dp
+        or not dp.endswith(".pdf")
+        or (allowed_download_path is not None and dp != allowed_download_path)
+    ):
+        return None, ["public_cv_invalid_download_path"]
     if cv_render_result is None:
         return None, ["public_cv_missing_render_authorization"]
     if (
         cv_render_result.status != "rendered"
         or cv_render_result.audience != CVAudience.PUBLIC
         or cv_render_result.destination != PublicationDestination.PUBLIC_CV
+        or bool(cv_render_result.blockers)
     ):
         return None, ["public_cv_unauthorized_render_result"]
     pdf_art = next((a for a in cv_render_result.artifacts if a.format == RenderFormat.PDF), None)
     if pdf_art is None:
         return None, ["public_cv_missing_pdf_artifact"]
+    if not pdf_art.page_count_verified or pdf_art.page_count is None:
+        return None, ["public_cv_page_count_unverified"]
+    pdf_val = next(
+        (v for v in cv_render_result.validation_reports if v.format == RenderFormat.PDF),
+        None,
+    )
+    if pdf_val is None or not pdf_val.valid:
+        return None, ["public_cv_missing_or_invalid_validation_report"]
     if public_cv.sha256 != pdf_art.sha256:
         return None, ["public_cv_digest_mismatch"]
     if public_cv_bytes is not None:
@@ -133,6 +153,8 @@ def compose_public_portfolio_content(
             return PortfolioCompositionResult(
                 status="blocked", blockers=["ranking_conflict_blocked"]
             )
+        if ranking_result.incomplete:
+            return PortfolioCompositionResult(status="blocked", blockers=["ranking_incomplete"])
         if not set(ranking_result.selected_featured_ids).issubset(
             set(ranking_result.eligible_ranked_ids)
         ):
@@ -263,13 +285,9 @@ def compose_public_portfolio_content(
             if sk_ok and has_sk_ev and _scan_public_text(sk.name) and sk.name not in techs:
                 techs.append(sk.name)
 
-        demo_url = (
-            proj.demo_url if proj.demo_url and is_safe_https_url(proj.demo_url) else None
-        )
+        demo_url = proj.demo_url if proj.demo_url and is_safe_https_url(proj.demo_url) else None
         # Never re-enable pinned project as featured when ranking did not select it
-        is_featured = (
-            (proj.id in featured_ids) if ranking_result is not None else proj.pinned
-        )
+        is_featured = (proj.id in featured_ids) if ranking_result is not None else proj.pinned
         projects.append(
             PortfolioProject(
                 id=proj.id,
@@ -310,10 +328,23 @@ def compose_public_portfolio_content(
             continue
         if (
             cert.confidence is not None
-            and cert.confidence < _CERT_POLICY.auto_accept_confidence
+            and cert.confidence < _CERT_POLICY.min_confidence_threshold
             and cert.verification_state != VerificationState.OWNER_CONFIRMED
         ):
             excluded.append(f"low_confidence_cert:{cert.id}")
+            continue
+        if cert.evidence_ids:
+            cert_ev_ok = all(
+                (ev := evidence_by_id.get(eid)) is not None
+                and ev.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+                and is_evidence_valid(ev)
+                for eid in cert.evidence_ids
+            )
+            if not cert_ev_ok:
+                excluded.append(f"invalid_cert_evidence:{cert.id}")
+                continue
+        elif cert.verification_state != VerificationState.OWNER_CONFIRMED:
+            excluded.append(f"missing_cert_evidence:{cert.id}")
             continue
         lc = assess_certificate_lifecycle(
             cert.expiry_date,

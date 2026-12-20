@@ -9,7 +9,12 @@ from pathlib import Path
 import pytest
 
 from careeros.cv.models import CVAudience
-from careeros.cv.render_models import CVRenderResult, RenderArtifactReport, RenderFormat
+from careeros.cv.render_models import (
+    CVDocumentValidationResult,
+    CVRenderResult,
+    RenderArtifactReport,
+    RenderFormat,
+)
 from careeros.cv.synthetic import build_synthetic_cv_snapshot
 from careeros.knowledge.entities import (
     AchievementRecord,
@@ -89,6 +94,11 @@ def _rendered_public_cv(sha: str, ts: datetime) -> CVRenderResult:
                 tool_name="typst",
                 tool_version="0.14.2",
                 font_family_used="Liberation Sans",
+            )
+        ],
+        validation_reports=[
+            CVDocumentValidationResult(
+                valid=True, format=RenderFormat.PDF, page_count=1, extracted_text_chars=120
             )
         ],
         parity_ok=True,
@@ -381,12 +391,23 @@ def test_f057_f058_f062_f063_discovery_and_patch_hardening(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="byte limit"):
         extract_portfolio_content(repo_dir, tiny_cfg)
 
-    # Reconcile fails closed when adapter is not ready
+    # Reconcile fails closed when current_source_revision is missing or adapter is not ready
+    cp_miss, pp_miss, errs_miss = reconcile_portfolio_candidate(
+        snapshot=build_synthetic_cv_snapshot(),
+        repo_root=repo_dir,
+        baseline=base,
+        evaluation_date=date(2026, 12, 20),
+        current_source_revision=None,
+        config=tiny_cfg,
+    )
+    assert cp_miss is None and pp_miss is None and errs_miss == ["missing_current_source_revision"]
+
     cp, pp, errs = reconcile_portfolio_candidate(
         snapshot=build_synthetic_cv_snapshot(),
         repo_root=repo_dir,
         baseline=base,
         evaluation_date=date(2026, 12, 20),
+        current_source_revision="rev_head_002",
         config=tiny_cfg,
     )
     assert cp is None and pp is None and errs

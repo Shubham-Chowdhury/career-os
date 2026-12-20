@@ -5,8 +5,13 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from careeros.cv.eligibility import is_safe_https_url
+from careeros.cv.eligibility import index_approvals_by_target, is_safe_https_url
 from careeros.cv.render_models import CVRenderResult
+from careeros.knowledge.enums import (
+    PrivacyClassification,
+    PublicationDestination,
+    VerificationState,
+)
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.portfolio.composition import _LEAK_RE, compose_public_portfolio_content
 from careeros.portfolio.discovery import discover_portfolio_adapter, extract_portfolio_content
@@ -71,6 +76,80 @@ def validate_portfolio_content(content: PortfolioContent) -> tuple[bool, list[st
     return not errors, sorted(set(errors))
 
 
+def _derive_revoked_entity_ids(
+    snapshot: KnowledgeSnapshot,
+    *,
+    baseline: BaselineSnapshot,
+    current_b: PortfolioContent,
+) -> set[str]:
+    """Derive confirmed revoked/disqualified managed entity IDs from canonical state (FIX-004)."""
+    revoked: set[str] = set()
+    approvals = index_approvals_by_target(snapshot.approvals)
+    repos_by_id = {r.id: r for r in snapshot.repositories}
+    candidate_ids: set[str] = set()
+    for items in (
+        baseline.content.projects,
+        baseline.content.certifications,
+        baseline.content.skills,
+        current_b.projects,
+        current_b.certifications,
+        current_b.skills,
+    ):
+        for item in items:
+            candidate_ids.add(item.id)
+
+    for proj in snapshot.projects:
+        if proj.id not in candidate_ids:
+            continue
+        appr = approvals.get((proj.id, PublicationDestination.PUBLIC_PORTFOLIO))
+        if (
+            proj.archived
+            or proj.excluded
+            or proj.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+            or (appr is not None and appr.decision != "approved")
+        ):
+            revoked.add(proj.id)
+            continue
+        for rid in proj.repo_ids:
+            repo = repos_by_id.get(rid)
+            if (
+                repo is None
+                or repo.archived
+                or repo.visibility != "public"
+                or repo.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+                or repo.availability_status != "observed"
+            ):
+                revoked.add(proj.id)
+                break
+
+    for cert in snapshot.certifications:
+        if cert.id not in candidate_ids:
+            continue
+        appr = approvals.get((cert.id, PublicationDestination.PUBLIC_PORTFOLIO))
+        if (
+            cert.archived
+            or cert.superseded_by is not None
+            or cert.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+            or cert.verification_state
+            in (VerificationState.DISPUTED, VerificationState.REVOKED, VerificationState.UNKNOWN)
+            or (appr is not None and appr.decision != "approved")
+        ):
+            revoked.add(cert.id)
+
+    for sk in snapshot.skills:
+        if sk.id not in candidate_ids:
+            continue
+        appr = approvals.get((sk.id, PublicationDestination.PUBLIC_PORTFOLIO))
+        if (
+            sk.archived
+            or sk.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+            or (appr is not None and appr.decision != "approved")
+        ):
+            revoked.add(sk.id)
+
+    return revoked
+
+
 def reconcile_portfolio_candidate(
     *,
     snapshot: KnowledgeSnapshot,
@@ -88,7 +167,13 @@ def reconcile_portfolio_candidate(
     complete_inventory: bool = True,
 ) -> tuple[ChangePlan | None, CandidatePatchPlan | None, list[str]]:
     """Run discover -> extract -> compose -> validate -> 3-way merge -> revalidate -> patch."""
+    del owner_approved_shared  # FIX-005: bare bool cannot authorize SHARED_REVIEW before T-702
     cfg = config or AdapterConfig()
+    if baseline.adapter_id != cfg.adapter_id:
+        return None, None, ["adapter_id_mismatch"]
+    if current_source_revision is None or not current_source_revision.strip():
+        return None, None, ["missing_current_source_revision"]
+
     manifest = discover_portfolio_adapter(repo_root, cfg)
     if manifest.status != AdapterStatus.READY:
         return None, None, [f"adapter_not_ready:{manifest.status.value}", *manifest.issues]
@@ -109,14 +194,16 @@ def reconcile_portfolio_candidate(
     if not valid_ok:
         return None, None, val_errs
 
+    revoked_ids = _derive_revoked_entity_ids(snapshot, baseline=baseline, current_b=current_b)
     change_plan = plan_three_way_changes(
         baseline_a=baseline,
         current_b=current_b,
         proposal_c=comp.content,
         current_presentation_digests=manifest.presentation_digests,
         ownership_overrides=ownership_overrides,
-        owner_approved_shared=owner_approved_shared,
+        owner_approved_shared=False,
         complete_inventory=complete_inventory,
+        revoked_entity_ids=revoked_ids,
     )
 
     # F-062: Revalidate final merged output before planning any patch write
@@ -124,17 +211,12 @@ def reconcile_portfolio_candidate(
     if not merged_ok:
         return change_plan, None, merged_errs
 
-    eff_revision = (
-        current_source_revision
-        if current_source_revision is not None
-        else baseline.source_revision
-    )
     patch_plan = plan_content_patch(
         config=cfg,
         baseline=baseline,
         change_plan=change_plan,
         current_content_digest=current_b.compute_digest(),
-        current_source_revision=eff_revision,
+        current_source_revision=current_source_revision,
         current_ownership_digest=compute_ownership_policy_digest(ownership_overrides),
         current_file_digest=current_file_sha,
     )

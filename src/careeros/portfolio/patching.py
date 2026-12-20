@@ -102,8 +102,21 @@ def plan_content_patch(
     blockers: list[str] = []
     candidate_id = f"cand_{change_plan.plan_digest.removeprefix('sha256:')[:16]}"
 
+    if baseline.adapter_id != config.adapter_id:
+        blockers.append("adapter_id_mismatch")
     if baseline.content.compute_digest() != baseline.content_digest:
         blockers.append("baseline_content_digest_tampered")
+    if change_plan.merged_content.compute_digest() != change_plan.merged_digest:
+        blockers.append("change_plan_merged_digest_tampered")
+    recomputed_plan_digest = ChangePlan.compute_plan_digest(
+        baseline_digest=change_plan.baseline_digest,
+        current_digest=change_plan.current_digest,
+        proposal_digest=change_plan.proposal_digest,
+        merged_digest=change_plan.merged_digest,
+        status=change_plan.status,
+    )
+    if recomputed_plan_digest != change_plan.plan_digest:
+        blockers.append("change_plan_digest_tampered")
     if change_plan.baseline_digest != baseline.content_digest:
         blockers.append("change_plan_baseline_mismatch")
     if change_plan.current_digest != current_content_digest:
@@ -198,6 +211,21 @@ def apply_patch_in_isolated_dir(
         raise ValueError("Patch plan adapter identity mismatch.")
     if patch_plan.plan_digest != change_plan.plan_digest:
         raise ValueError("Patch plan digest does not match ChangePlan.")
+    if change_plan.status != "ready_to_apply":
+        raise ValueError("ChangePlan must be ready_to_apply before patching.")
+    if change_plan.merged_content.compute_digest() != change_plan.merged_digest:
+        raise ValueError("ChangePlan merged content digest mismatch.")
+    recomputed_pd = ChangePlan.compute_plan_digest(
+        baseline_digest=change_plan.baseline_digest,
+        current_digest=change_plan.current_digest,
+        proposal_digest=change_plan.proposal_digest,
+        merged_digest=change_plan.merged_digest,
+        status=change_plan.status,
+    )
+    if recomputed_pd != change_plan.plan_digest:
+        raise ValueError("ChangePlan digest verification failed.")
+    if len(patch_plan.operations) != 1:
+        raise ValueError("Expected exactly one content-only patch operation.")
     if isolated_root.is_symlink():
         raise ValueError("Refusing to write inside symlink repository root.")
 
@@ -232,7 +260,11 @@ def apply_patch_in_isolated_dir(
         else:
             if not target.is_file():
                 raise ValueError("Expected existing target file disappeared before patch.")
-            actual_curr_sha = f"sha256:{hashlib.sha256(target.read_bytes()).hexdigest()}"
+            with target.open("rb") as handle:
+                curr_bytes = handle.read(config.max_content_bytes + 1)
+            if len(curr_bytes) > config.max_content_bytes:
+                raise ValueError("Current target file exceeds byte limit.")
+            actual_curr_sha = f"sha256:{hashlib.sha256(curr_bytes).hexdigest()}"
             if actual_curr_sha != op.expected_current_digest:
                 raise ValueError("Stale target file digest; refusing to overwrite manual edits.")
 
