@@ -486,9 +486,7 @@ def test_registry_trainer_and_worker_edge_guards() -> None:
         )
 
     bad_feat_obs = list(obs[:10])
-    bad_feat_obs[0] = obs[0].model_copy(
-        update={"features": [float("nan"), *obs[0].features[1:]]}
-    )
+    bad_feat_obs[0] = obs[0].model_copy(update={"features": [float("nan"), *obs[0].features[1:]]})
     with pytest.raises(LearningError, match="non-finite"):
         train_logistic_regression(
             bad_feat_obs,
@@ -585,8 +583,8 @@ def test_registry_trainer_and_worker_edge_guards() -> None:
         assert tracemalloc.is_tracing() is False
 
     class _NanClf:
-        coef_ = _Arr([[float("nan")] * 10])
-        intercept_ = _Arr([0.0])
+        coef_ = [_Arr([float("nan")] * 10)]
+        intercept_ = [0.0]
         classes_ = _Arr([0, 1])
 
         def __init__(self, **kwargs: Any) -> None:
@@ -603,8 +601,8 @@ def test_registry_trainer_and_worker_edge_guards() -> None:
             run_worker_payload(valid_payload)
 
     class _BadClsClf:
-        coef_ = _Arr([[0.1] * 10])
-        intercept_ = _Arr([0.0])
+        coef_ = [_Arr([0.1] * 10)]
+        intercept_ = [0.0]
         classes_ = _Arr([0, 2])
 
         def __init__(self, **kwargs: Any) -> None:
