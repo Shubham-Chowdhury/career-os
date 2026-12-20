@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), Phase 5 (`CI #48`, `20e817c`), and Phase 6A **`T-601 Part 1`** (`CI #54`, `d9a4ba1`: `276 passed`, `95.21%` protected coverage, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. **`T-601 Part 2`** (Typst `v0.14.2` PDF & `python-docx` DOCX rendering, bounded pagination, independent validation, and `careeros cv render-demo`) is **IMPLEMENTED — DEPENDENCIES LOCKED — AWAITING HOSTED CLOUD VERIFICATION** (after `CI #55` Typst `v0.13.1` checksum failure). `T-602` is **NOT STARTED**; `CP-6` is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Live `career-vault`, real GitHub/Gemini credentials, live CV publishing, and production scheduling are **not** connected yet.
+> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), Phase 5 (`CI #48`, `20e817c`), and Phase 6A **`T-601 Part 1`** (`CI #54`, `d9a4ba1`: `276 passed`, `95.21%` protected coverage, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. **`T-601 Part 2`** (Typst `v0.14.2` install **CLOUD-VERIFIED** in `CI #56`; template/Ruff/mypy corrections & synthetic diagnostic tests implemented in `Prompt 012-C`) is **AWAITING HOSTED CLOUD VERIFICATION**. `T-602` is **NOT STARTED**; `CP-6` is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Live `career-vault`, real GitHub/Gemini credentials, live CV publishing, and production scheduling are **not** connected yet.
 
 ---
 

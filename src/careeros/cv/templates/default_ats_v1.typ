@@ -11,7 +11,6 @@
 #set document(
   title: data.contact.full_name,
   author: data.contact.full_name,
-  creator: "CareerOS",
 )
 
 #set page(
@@ -44,22 +43,22 @@
 }
 
 #let render_header(contact) = {
+  let parts = ()
+  for em in contact.emails {
+    parts.push([#em])
+  }
+  if contact.phone != none and contact.phone != "" {
+    parts.push([#contact.phone])
+  }
+  for (label, url) in contact.links.pairs() {
+    parts.push(link(url)[#label])
+  }
   align(left)[
     #text(size: (cfg.font_size_pt + 6.0) * 1pt, weight: "bold")[#contact.full_name]
     #if contact.headline != none and contact.headline != "" [
       \
       #text(size: (cfg.font_size_pt + 0.5) * 1pt, fill: rgb("#333333"))[#contact.headline]
     ]
-    #let parts = ()
-    #for em in contact.emails {
-      parts.push([#em])
-    }
-    #if contact.phone != none and contact.phone != "" {
-      parts.push([#contact.phone])
-    }
-    #for (label, url) in contact.links.pairs() {
-      parts.push(link(url)[#label])
-    }
     #if parts.len() > 0 [
       \
       #text(size: (cfg.font_size_pt - 1.0) * 1pt, fill: rgb("#333333"))[

@@ -119,7 +119,7 @@ def validate_pdf_artifact(
 
         annots = page.get("/Annots")
         if annots is not None:
-            for annot_ref in annots:  # type: ignore[attr-defined]
+            for annot_ref in annots:
                 annot = annot_ref.get_object()
                 action = annot.get("/A")
                 if action is not None and "/URI" in action:

@@ -494,9 +494,7 @@ def _handle_cv(args: argparse.Namespace) -> str:
         if result["status"] != "rendered":
             blockers = result.get("blockers")
             code = (
-                str(blockers[0])
-                if isinstance(blockers, list) and blockers
-                else "CV_RENDER_FAILED"
+                str(blockers[0]) if isinstance(blockers, list) and blockers else "CV_RENDER_FAILED"
             )
             raise CareerOSError(
                 f"Synthetic CV rendering failed ({code}).",
