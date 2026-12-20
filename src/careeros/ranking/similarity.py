@@ -1,4 +1,4 @@
-"""Deterministic duplicate suppression and README similarity (`MOD-05`)."""
+"""Deterministic non-transitive duplicate suppression & README similarity (`MOD-05`)."""
 
 from __future__ import annotations
 
@@ -19,19 +19,27 @@ def assess_project_duplicates(
     vectors: dict[str, ProjectFeatureVector],
     *,
     similarity_threshold: float = 0.85,
-) -> tuple[list[SimilarityAssessment], set[str]]:
-    """Identify duplicate groups by exact group_id or README similarity > threshold.
+    max_comparisons: int = 2_000,
+) -> tuple[list[SimilarityAssessment], set[str], bool]:
+    """Identify duplicates strictly against active (non-suppressed) representatives.
 
-    Higher-ranked project (earlier in ordered_eligible_ids) is retained;
-    lower-ranked duplicates are added to suppressed_ids.
+    Prevents transitive suppression chains (A suppresses B, B suppresses C when A !~ C).
+    Returns (assessments, suppressed_ids, budget_exhausted).
     """
     assessments: list[SimilarityAssessment] = []
     suppressed: set[str] = set()
+    active_representatives: list[str] = []
+    comparisons = 0
 
-    for i, id_a in enumerate(ordered_eligible_ids):
-        fv_a = vectors[id_a]
-        for id_b in ordered_eligible_ids[i + 1 :]:
-            fv_b = vectors[id_b]
+    for id_b in ordered_eligible_ids:
+        fv_b = vectors[id_b]
+        is_suppressed = False
+        for id_a in active_representatives:
+            if comparisons >= max_comparisons:
+                return assessments, suppressed, True
+            comparisons += 1
+            fv_a = vectors[id_a]
+
             if fv_a.group_id and fv_b.group_id and fv_a.group_id == fv_b.group_id:
                 suppressed.add(id_b)
                 assessments.append(
@@ -44,12 +52,11 @@ def assess_project_duplicates(
                         suppressed_project_id=id_b,
                     )
                 )
-                continue
+                is_suppressed = True
+                break
 
             sim = compute_readme_jaccard(fv_a.readme_tokens, fv_b.readme_tokens)
             is_dup = sim > similarity_threshold
-            if is_dup:
-                suppressed.add(id_b)
             assessments.append(
                 SimilarityAssessment(
                     project_a_id=id_a,
@@ -60,5 +67,12 @@ def assess_project_duplicates(
                     suppressed_project_id=id_b if is_dup else None,
                 )
             )
+            if is_dup:
+                suppressed.add(id_b)
+                is_suppressed = True
+                break
 
-    return assessments, suppressed
+        if not is_suppressed:
+            active_representatives.append(id_b)
+
+    return assessments, suppressed, False

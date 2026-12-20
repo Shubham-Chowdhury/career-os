@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 009 — EVIDENCE-BASED PROJECT RANKING & DECISION ENGINE (T-503)`
-**Current Phase:** `Phase 5 — MOD-05 Project Ranking & Decision Engine (T-503)` (**`CI #39` PASSED for `T-501`/`T-502`; `T-503` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `T-504` & `CP-5` PENDING**)
+**Last Reviewed Prompt:** `PROMPT 009-A — PROJECT RANKING ENGINE: PRODUCTION HARDENING AND CI RECOVERY`
+**Current Phase:** `Phase 5 — MOD-05 Project Ranking & Decision Engine (T-503)` (**`CI #40` FAILED on Ruff Lint, 6 Mypy Errors, 4 Pytest Failures & Per-Module Coverage; `009-A` `FIX-001`–`FIX-004` & `R-001`–`R-009` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `T-504` & `CP-5` PENDING**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -84,7 +84,12 @@
 
 ## 2E. Project Ranking & Decision Engine (`T-503`, `MOD-05`)
 
-- **Prompt 009 (`T-503`, IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION):** Implemented `src/careeros/ranking/` (`models.py`, `eligibility.py`, `features.py`, `scoring.py`, `similarity.py`, `selection.py`, `metrics.py`, `service.py`), `RankingError` in `src/careeros/errors.py`, `careeros ranking demo` in `src/careeros/cli.py`, `docs/RANKING_ENGINE.md`, `7` new test modules (`tests/test_ranking_*.py`), and `.github/workflows/ci.yml` per-module/aggregate coverage protection + CLI smoke check. `T-504` and `CP-5` remain pending.
+- **Hosted CI #40 (`e221baaebbeb76956133803938018a8213089e56`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50601784325 (Job `156138182262`) — `23` hash-locked packages verified, Docker worker build passed, Ruff format passed (`87` files), `94%` overall coverage, `94.03%` aggregate protected coverage. Failed on: `1` Ruff lint error (`ScoringDimension`), `6` strict mypy errors (`features.py:113`, `test_ranking_models.py:68,95`, `test_ranking_eligibility.py:187`, `service.py:131`, `test_ranking_selection.py:352,354`), `4` pytest failures (`241 passed, 4 failed` in `17.05s`), per-module coverage `< 90%` (`features.py` `82.75%`, `scoring.py` `86.93%`, `service.py` `85.37%`), and `careeros ranking demo` CLI smoke failure.
+- **Prompt 009-A (`FIX-001`–`FIX-004` & `R-001`–`R-009`, IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION):**
+  - `FIX-001`–`FIX-002` & `FIX-004`: Removed unused `ScoringDimension`, fixed `features.py` variable narrowing, removed unused `type: ignore`s in `test_ranking_models.py`, replaced `CV_PDF` with `PUBLIC_CV`, and replaced `snapshot.content_digest()` with `snapshot.compute_digest()` in `service.py` and `test_ranking_selection.py`.
+  - `FIX-003` & `R-005` & `R-008`: Implemented scoped canonical evidence deduplication with `alias_to_canonical`, strict project-owned & commit-SHA-matched provenance (preventing shared-skill cross-project leakage), trusted README-only tokenization, and conservative multi-repo commit/fork aggregation (`features.py`).
+  - `R-001`, `R-002`, `R-003` & `R-007`: Reconciled incumbent diversity/capacity BEFORE hysteresis, evaluated all feasible non-pinned replacement victims, blocked conflicting pinned configurations (`conflict_blocked=True`), and enforced non-transitive duplicate suppression with bounded comparison budgets (`selection.py`, `similarity.py`).
+  - `R-004` & `R-009`: Classified `RankingResult` as `internal_only=True`, added allowlisted `PublicRankingProjection` (`build_public_ranking_projection()`), and sanitized `RankingError` in `_effective_policy`. Added regression/coverage tests across `tests/test_ranking_*.py`. `T-504` and `CP-5` remain pending.
 
 ---
 

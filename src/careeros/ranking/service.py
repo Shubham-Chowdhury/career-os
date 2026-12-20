@@ -8,7 +8,7 @@ from decimal import Decimal
 
 from pydantic import ValidationError
 
-from careeros.errors import RankingError
+from careeros.errors import PrivacyViolationError, RankingError
 from careeros.knowledge.entities import (
     ApprovalRecord,
     EvidenceRecord,
@@ -27,13 +27,15 @@ from careeros.knowledge.enums import (
     PublicationDestination,
     VerificationState,
 )
-from careeros.knowledge.privacy import record_content_digest
+from careeros.knowledge.privacy import project_public_knowledge, record_content_digest
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.ranking.eligibility import evaluate_project_eligibility
 from careeros.ranking.features import extract_project_features
 from careeros.ranking.models import (
     ProjectFeatureVector,
     ProjectScore,
+    PublicFeaturedProject,
+    PublicRankingProjection,
     RankingPolicy,
     RankingResult,
     ScoringWeights,
@@ -56,8 +58,8 @@ def _effective_policy(
             weights=weights,
             replacement_threshold_pp=Decimal(str(user_preference.replacement_threshold_pp)),
         )
-    except ValidationError as exc:
-        raise RankingError(f"Invalid UserPreference ranking policy: {exc}") from None
+    except ValidationError:
+        raise RankingError("Invalid UserPreference ranking policy.") from None
 
 
 def rank_and_select_projects(
@@ -117,6 +119,8 @@ def rank_and_select_projects(
         sim_assessments,
         selection_decisions,
         conflicts,
+        conflict_blocked,
+        incomplete,
     ) = select_featured_projects(
         eligibility_decisions=eligibility_decisions,
         vectors=vectors,
@@ -128,7 +132,7 @@ def rank_and_select_projects(
     )
 
     return RankingResult(
-        snapshot_digest=snapshot.content_digest(),
+        snapshot_digest=snapshot.compute_digest(),
         policy_digest=active_policy.policy_digest(),
         destination=destination,
         evaluated_at=eval_dt,
@@ -142,6 +146,76 @@ def rank_and_select_projects(
         similarity_assessments=sim_assessments,
         selection_decisions=selection_decisions,
         conflict_errors=conflicts,
+        conflict_blocked=conflict_blocked,
+        incomplete=incomplete,
+    )
+
+
+def build_public_ranking_projection(
+    result: RankingResult,
+    snapshot: KnowledgeSnapshot,
+    *,
+    policy_version: str = "2026.12.20",
+    blocked_repository_node_ids: frozenset[str] = frozenset(),
+) -> PublicRankingProjection:
+    """Build strict allowlisted public projection from approved projects only."""
+    if result.conflict_blocked:
+        return PublicRankingProjection(
+            destination=result.destination,
+            evaluated_at=result.evaluated_at,
+            policy_version=policy_version,
+            status="blocked_conflict",
+            featured_projects=[],
+        )
+    if result.incomplete:
+        return PublicRankingProjection(
+            destination=result.destination,
+            evaluated_at=result.evaluated_at,
+            policy_version=policy_version,
+            status="blocked_incomplete",
+            featured_projects=[],
+        )
+
+    try:
+        public_view = project_public_knowledge(
+            snapshot,
+            destination=result.destination,
+            blocked_repository_node_ids=blocked_repository_node_ids,
+            evaluation_date=result.evaluated_at.date(),
+        )
+    except PrivacyViolationError:
+        return PublicRankingProjection(
+            destination=result.destination,
+            evaluated_at=result.evaluated_at,
+            policy_version=policy_version,
+            status="blocked_conflict",
+            featured_projects=[],
+        )
+
+    approved_titles = {p.id: p.title for p in public_view.projects}
+    sel_by_id = {d.project_id: d for d in result.selection_decisions}
+    featured: list[PublicFeaturedProject] = []
+    for pid in result.selected_featured_ids:
+        title = approved_titles.get(pid)
+        score = result.scores.get(pid)
+        dec = sel_by_id.get(pid)
+        if title is None or score is None:
+            continue
+        featured.append(
+            PublicFeaturedProject(
+                project_id=pid,
+                public_title=title,
+                total_score=score.total_score,
+                reason_codes=list(dec.reason_codes) if dec is not None else [],
+            )
+        )
+
+    return PublicRankingProjection(
+        destination=result.destination,
+        evaluated_at=result.evaluated_at,
+        policy_version=policy_version,
+        status="ready",
+        featured_projects=featured,
     )
 
 

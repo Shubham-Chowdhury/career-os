@@ -1,4 +1,4 @@
-"""Deterministic featured selection, diversity, and 5-pp replacement (`MOD-05`)."""
+"""Deterministic featured selection, diversity, conflict blocking & 5-pp policy (`MOD-05`)."""
 
 from __future__ import annotations
 
@@ -51,8 +51,10 @@ def select_featured_projects(
     list[SimilarityAssessment],
     list[SelectionDecision],
     list[str],
+    bool,
+    bool,
 ]:
-    """Select featured projects deterministically with diversity and 5-pp replacement."""
+    """Select featured projects deterministically with strict constraint & conflict handling."""
     conflicts: list[str] = []
     elig_by_id = {d.project_id: d for d in eligibility_decisions}
     eligible_ids = [d.project_id for d in eligibility_decisions if d.eligible]
@@ -60,13 +62,23 @@ def select_featured_projects(
 
     ordered_pins: list[str] = []
     seen_pins: set[str] = set()
+    conflicted_pin_ids: set[str] = set()
     for pid in pinned_ids:
         if pid in excluded_ids:
-            conflicts.append(f"Project '{pid}' is both pinned and excluded.")
+            conflicts.append("Pinned project conflicts with owner exclusion.")
+            conflicted_pin_ids.add(pid)
             continue
-        if pid in eligible_set and pid not in seen_pins:
+        if pid not in eligible_set:
+            conflicts.append("Pinned project is ineligible for publication.")
+            conflicted_pin_ids.add(pid)
+            continue
+        if pid not in seen_pins:
             seen_pins.add(pid)
             ordered_pins.append(pid)
+
+    if len(ordered_pins) > policy.featured_limit:
+        conflicts.append("Eligible pinned projects exceed featured_limit.")
+        conflicted_pin_ids.update(ordered_pins)
 
     pin_rank = {pid: idx for idx, pid in enumerate(ordered_pins)}
     pin_set = set(ordered_pins)
@@ -84,17 +96,51 @@ def select_featured_projects(
     eligible_ranked = sorted(eligible_ids, key=_rank_key)
     rank_pos = {pid: idx for idx, pid in enumerate(eligible_ranked)}
 
-    sim_assessments, suppressed_ids = assess_project_duplicates(
+    sim_assessments, suppressed_ids, budget_exhausted = assess_project_duplicates(
         eligible_ranked,
         vectors,
         similarity_threshold=policy.duplicate_similarity_threshold,
+        max_comparisons=policy.max_similarity_comparisons,
     )
     for sa in sim_assessments:
         if sa.is_duplicate and sa.project_a_id in pin_set and sa.project_b_id in pin_set:
-            conflicts.append(
-                f"Pinned projects '{sa.project_a_id}' and '{sa.project_b_id}' "
-                "belong to the same duplicate group."
+            conflicts.append("Pinned projects belong to the same duplicate group.")
+            conflicted_pin_ids.add(sa.project_a_id)
+            conflicted_pin_ids.add(sa.project_b_id)
+
+    conflict_blocked = bool(conflicts)
+    if conflict_blocked or budget_exhausted:
+        blocked_decisions: list[SelectionDecision] = []
+        for dec in eligibility_decisions:
+            pid = dec.project_id
+            reasons = list(dec.reason_codes)
+            if pid in conflicted_pin_ids:
+                reasons.append(RankingReasonCode.CONFLICTING_PREFERENCE)
+            elif not dec.eligible:
+                pass
+            else:
+                reasons.extend(scores[pid].reason_codes)
+            blocked_decisions.append(
+                SelectionDecision(
+                    project_id=pid,
+                    selected=False,
+                    role="ineligible" if not dec.eligible else "archived_non_featured",
+                    reason_codes=reasons,
+                    score=scores[pid].total_score if dec.eligible else None,
+                )
             )
+        return (
+            eligible_ranked,
+            [],
+            [],
+            [],
+            [],
+            sim_assessments,
+            blocked_decisions,
+            conflicts,
+            conflict_blocked,
+            budget_exhausted,
+        )
 
     dedup_incumbents: list[str] = []
     seen_inc: set[str] = set()
@@ -103,31 +149,47 @@ def select_featured_projects(
             seen_inc.add(inc)
             dedup_incumbents.append(inc)
 
-    active: list[str] = []
+    eligible_incumbents: list[str] = []
     removed_ineligible: list[str] = []
     for inc in dedup_incumbents:
         if inc not in eligible_set or inc in suppressed_ids:
             removed_ineligible.append(inc)
         else:
-            active.append(inc)
-    active.sort(key=lambda pid: rank_pos[pid])
+            eligible_incumbents.append(inc)
+    eligible_incumbents.sort(key=lambda pid: rank_pos[pid])
 
-    # Enforce featured_limit if existing active incumbents exceed limit
-    replaced_out: set[str] = set()
-    while len(active) > policy.featured_limit:
-        non_pinned = [pid for pid in active if pid not in pin_set]
-        victim = non_pinned[-1] if non_pinned else active[-1]
-        active.remove(victim)
-        replaced_out.add(victim)
+    # Reconcile mandatory capacity & stack diversity on incumbents BEFORE hysteresis
+    active: list[str] = []
+    incumbent_constraint_dropped: set[str] = set()
+    for inc in eligible_incumbents:
+        if inc in pin_set and len(active) < policy.featured_limit:
+            active.append(inc)
+    for inc in eligible_incumbents:
+        if inc in pin_set:
+            continue
+        if len(active) >= policy.featured_limit:
+            incumbent_constraint_dropped.add(inc)
+            continue
+        if _stack_allows(
+            inc,
+            active,
+            vectors=vectors,
+            pinned_set=pin_set,
+            max_per_stack=policy.diversity_max_per_stack,
+        ):
+            active.append(inc)
+        else:
+            incumbent_constraint_dropped.add(inc)
 
     active_set = set(active)
     challengers = [
         pid for pid in eligible_ranked if pid not in suppressed_ids and pid not in active_set
     ]
 
-    diversity_rejected: set[str] = set()
+    diversity_rejected: set[str] = set(incumbent_constraint_dropped)
     added_vacant: set[str] = set()
     added_replaced: set[str] = set()
+    replaced_out: set[str] = set()
     retained_below_margin: set[str] = set()
 
     # 1. Fill vacant slots first (no 5-pp margin required)
@@ -149,36 +211,44 @@ def select_featured_projects(
         else:
             remaining_challengers.append(cand)
 
-    # 2. Evaluate replacements against lowest-ranked non-pinned incumbent
+    # 2. Evaluate all feasible non-pinned victims for each challenger (lowest-ranked feasible first)
     for cand in remaining_challengers:
         non_pinned_active = sorted(
             [pid for pid in active if pid not in pin_set],
             key=lambda pid: rank_pos[pid],
+            reverse=True,
         )
         if not non_pinned_active:
             break
-        victim = non_pinned_active[-1]
-        trial_pool = [pid for pid in active if pid != victim]
-        if not _stack_allows(
-            cand,
-            trial_pool,
-            vectors=vectors,
-            pinned_set=pin_set,
-            max_per_stack=policy.diversity_max_per_stack,
-        ):
-            diversity_rejected.add(cand)
-            continue
 
-        margin_bp = scores[cand].total_score_bp - scores[victim].total_score_bp
-        if cand in pin_set or margin_bp >= policy.replacement_threshold_bp:
-            active.remove(victim)
+        chosen_victim: str | None = None
+        saw_margin_block = False
+        for victim in non_pinned_active:
+            trial_pool = [pid for pid in active if pid != victim]
+            if not _stack_allows(
+                cand,
+                trial_pool,
+                vectors=vectors,
+                pinned_set=pin_set,
+                max_per_stack=policy.diversity_max_per_stack,
+            ):
+                continue
+            margin_bp = scores[cand].total_score_bp - scores[victim].total_score_bp
+            if cand in pin_set or margin_bp >= policy.replacement_threshold_bp:
+                chosen_victim = victim
+                break
+            saw_margin_block = True
+            retained_below_margin.add(victim)
+
+        if chosen_victim is not None:
+            active.remove(chosen_victim)
             active.append(cand)
             active_set.add(cand)
-            active_set.discard(victim)
-            replaced_out.add(victim)
+            active_set.discard(chosen_victim)
+            replaced_out.add(chosen_victim)
             added_replaced.add(cand)
-        else:
-            retained_below_margin.add(victim)
+        elif not saw_margin_block:
+            diversity_rejected.add(cand)
 
     selected_featured = sorted(active, key=lambda pid: rank_pos[pid])
     selected_set = set(selected_featured)
@@ -285,4 +355,6 @@ def select_featured_projects(
         sim_assessments,
         decisions,
         conflicts,
+        conflict_blocked,
+        budget_exhausted,
     )

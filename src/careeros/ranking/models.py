@@ -128,6 +128,7 @@ class RankingPolicy(StrictBaseModel):
     diversity_max_per_stack: StrictInt = Field(default=2, ge=1, le=20)
     duplicate_similarity_threshold: float = Field(default=0.85, gt=0.0, le=1.0)
     max_evidence_per_project: StrictInt = Field(default=64, ge=1, le=500)
+    max_similarity_comparisons: StrictInt = Field(default=2_000, ge=1, le=50_000)
     policy_version: Annotated[StrictStr, Field(min_length=1, max_length=32)] = "2026.12.20"
 
     @field_validator("replacement_threshold_pp", mode="before")
@@ -278,8 +279,13 @@ class SelectionDecision(StrictBaseModel):
 
 
 class RankingResult(StrictBaseModel):
-    """Complete deterministic, advisory ranking and selection result."""
+    """Internal-only deterministic, advisory ranking and selection audit result.
 
+    SECURITY: Never serialize directly into a public portfolio or CV output.
+    Use `build_public_ranking_projection()` for allowlisted public outputs.
+    """
+
+    internal_only: Literal[True] = True
     snapshot_digest: Sha256Digest
     policy_digest: Sha256Digest
     destination: PublicationDestination
@@ -294,4 +300,26 @@ class RankingResult(StrictBaseModel):
     similarity_assessments: list[SimilarityAssessment] = Field(default_factory=list)
     selection_decisions: list[SelectionDecision] = Field(default_factory=list)
     conflict_errors: list[StrictStr] = Field(default_factory=list)
+    conflict_blocked: bool = False
+    incomplete: bool = False
+    advisory_only: Literal[True] = True
+
+
+class PublicFeaturedProject(StrictBaseModel):
+    """Allowlisted public projection of a single approved featured project."""
+
+    project_id: StableId
+    public_title: StrictStr
+    total_score: float = Field(ge=0.0, le=100.0)
+    reason_codes: list[RankingReasonCode] = Field(default_factory=list)
+
+
+class PublicRankingProjection(StrictBaseModel):
+    """Strict allowlisted public projection built from approved projects only."""
+
+    destination: PublicationDestination
+    evaluated_at: datetime
+    policy_version: Annotated[StrictStr, Field(min_length=1, max_length=32)]
+    status: Literal["ready", "blocked_conflict", "blocked_incomplete"]
+    featured_projects: list[PublicFeaturedProject] = Field(default_factory=list)
     advisory_only: Literal[True] = True

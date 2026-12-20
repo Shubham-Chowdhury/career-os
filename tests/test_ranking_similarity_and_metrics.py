@@ -40,12 +40,50 @@ def test_group_j_readme_similarity_and_stack_non_equivalence() -> None:
             evidence_completeness=1.0,
         ),
     }
-    assessments, suppressed = assess_project_duplicates(
+    assessments, suppressed, exhausted = assess_project_duplicates(
         ["proj_a001", "proj_b001"], vecs, similarity_threshold=0.85
     )
+    assert exhausted is False
     assert suppressed == {"proj_b001"}
     assert assessments[0].basis == "readme_tokens"
     assert assessments[0].is_duplicate is True
+
+    # R-007: Non-transitive similarity (A suppresses B, B ~ C, A !~ C -> C NOT suppressed)
+    vecs_nt = {
+        "proj_nt01": ProjectFeatureVector(
+            project_id="proj_nt01",
+            updated_at=ts,
+            readme_tokens=["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10"],
+            evidence_completeness=1.0,
+        ),
+        "proj_nt02": ProjectFeatureVector(
+            project_id="proj_nt02",
+            updated_at=ts,
+            readme_tokens=["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t11"],
+            evidence_completeness=1.0,
+        ),
+        "proj_nt03": ProjectFeatureVector(
+            project_id="proj_nt03",
+            updated_at=ts,
+            readme_tokens=["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t11", "t12"],
+            evidence_completeness=1.0,
+        ),
+    }
+    # sim(A, B) = 9/11 = 0.818; sim(B, C) = 9/11 = 0.818; sim(A, C) = 8/12 = 0.667
+    _, sup_nt, ex_nt = assess_project_duplicates(
+        ["proj_nt01", "proj_nt02", "proj_nt03"], vecs_nt, similarity_threshold=0.80
+    )
+    assert ex_nt is False
+    assert sup_nt == {"proj_nt02"}
+
+    # Bounded comparison budget exhaustion
+    _, _, ex_budget = assess_project_duplicates(
+        ["proj_nt01", "proj_nt02", "proj_nt03"],
+        vecs_nt,
+        similarity_threshold=0.80,
+        max_comparisons=1,
+    )
+    assert ex_budget is True
 
 
 def test_group_q_ndcg_at_4_and_replacement_churn() -> None:

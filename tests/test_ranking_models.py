@@ -64,8 +64,8 @@ def test_group_a_b_default_and_custom_weights_validation() -> None:
     with pytest.raises(ValidationError):
         ScoringWeights.model_validate({"weights": bad_extra})
 
-    bad_bool = dict(DEFAULT_SCORING_WEIGHTS)
-    bad_bool[ScoringDimension.DOCUMENTATION] = True  # type: ignore[assignment]
+    bad_bool: dict[object, object] = dict(DEFAULT_SCORING_WEIGHTS)
+    bad_bool[ScoringDimension.DOCUMENTATION] = True
     with pytest.raises(ValidationError):
         ScoringWeights.model_validate({"weights": bad_bool})
 
@@ -90,9 +90,10 @@ def test_group_e_t_policy_bounds_and_non_finite_rejection() -> None:
     assert pol.duplicate_similarity_threshold == 0.85
     assert pol.policy_digest().startswith("sha256:")
 
-    for bad_thresh in [True, float("nan"), float("inf"), -0.1, 100.1, "not-a-num"]:
+    bad_thresholds: list[object] = [True, float("nan"), float("inf"), -0.1, 100.1, "not-a-num"]
+    for bad_thresh in bad_thresholds:
         with pytest.raises(ValidationError):
-            RankingPolicy(replacement_threshold_pp=bad_thresh)  # type: ignore[arg-type]
+            RankingPolicy.model_validate({"replacement_threshold_pp": bad_thresh})
 
     for bad_sim in [float("nan"), float("inf"), 0.0, 1.5]:
         with pytest.raises(ValidationError):

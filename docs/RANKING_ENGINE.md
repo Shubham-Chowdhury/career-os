@@ -56,6 +56,9 @@
 ## 4. Privacy, Eligibility & Precedence
 
 - Ranking **never** grants publication permission and **never** mutates `KnowledgeSnapshot`.
+- **Internal vs Public Boundary (`R-004`, `R-009`):** `RankingResult` (`internal_only=True`) is internal-only audit data (never serialized into public portfolio/CV outputs). `build_public_ranking_projection()` constructs an allowlisted `PublicRankingProjection` strictly from currently approved projects (`status="ready" | "blocked_conflict" | "blocked_incomplete"`). `_effective_policy` raises a static sanitized `RankingError` without echoing raw preference values.
+- **Evidence Aliasing & Provenance (`FIX-003`, `R-005`, `R-008`):** `features.py` restricts evidence to project-owned (`project.id` or linked repo `github_node_id`), current, verified, commit-SHA-matched records, deduplicating identical `(source_digest, provenance, stable_source_id, verification_state)` tuples via `alias_to_canonical` while conservatively excluding conflicting digests. Shared skills never import another project's achievements; README tokens come solely from trusted `README.md` / `readme_text` evidence; multi-repo commit shares aggregate comparable counts across all linked repos or remain unknown.
+- **Conflict Handling (`R-003`):** Pinned+excluded, ineligible/private pins, `len(pinned) > featured_limit`, or duplicate-group pins set `conflict_blocked=True` and `selected_featured_ids=[]` without silently dropping pins.
 - `eligibility.py` delegates to `project_public_knowledge()` and additionally enforces `excluded`, `archived`, `PUBLIC_APPROVED`, observed public repository state, `blocked_repository_node_ids`, and destination-scoped `ApprovalRecord` digest freshness.
 - Ineligible projects expose only `project_id`, `eligible=False`, and sanitised `RankingReasonCode`s—never private titles, URLs, or evidence bodies.
 - Contradictory pinning (`pinned` + `excluded`, or pinned duplicates) records `CONFLICTING_PREFERENCE` in `conflict_errors`.
@@ -65,9 +68,8 @@
 ## 5. Ordering, Duplicate Suppression, Diversity & 5-pp Replacement
 
 - **Tie-Breaking:** `(not pinned, pin_order, -total_score_bp, -career_relevance_score, -updated_at, project_id)`.
-- **Duplicate Suppression:** Exact `group_id` match or normalised README token Jaccard `> 0.85` suppresses the lower-ranked representative (`DUPLICATE_SUPPRESSED`). Multi-repo `ProjectRecord`s are scored once.
-- **Diversity:** Max `2` featured projects sharing an exact normalised `primary_stack` (`DIVERSITY_LIMIT`), except eligible pinned projects (`PINNED_BY_OWNER`). Projects with `primary_stack=None` are not collapsed into one bucket.
-- **5-pp Replacement Policy:** Exact integer comparison `challenger_bp - incumbent_bp >= replacement_threshold_bp` (`500` bp = `5.00` pp): `84.99` vs `80.00` (`499 < 500`) retains incumbent; `85.00` vs `80.00` (`500 >= 500`) replaces. Ineligible/excluded incumbents are removed immediately; vacant slots fill without requiring a 5-pp margin; pinned incumbents cannot be displaced by score alone; non-featured projects remain in the vault.
+- **Duplicate Suppression (`R-007`):** Exact `group_id` matching (`basis="group_id"`) and pairwise README token Jaccard `> 0.85` (`basis="readme_tokens"`) are evaluated strictly against **active (non-suppressed) representatives** (`max_similarity_comparisons=2000` budget; exhaustion sets `incomplete=True`), preventing transitive suppression chains (`A` suppresses `B`, `B` suppresses `C` when `A !~ C`). Multi-repo `ProjectRecord`s are scored once.
+- **Diversity & Selection (`R-001`, `R-002`):** Mandatory capacity and `diversity_max_per_stack=2` are reconciled on eligible incumbents BEFORE hysteresis (constraint drops use `DIVERSITY_LIMIT`, never `REPLACED_HIGHER_SCORE`). Each challenger evaluates all feasible non-pinned victims in reverse rank order (`challenger_bp - victim_bp >= replacement_threshold_bp`). `primary_stack=None` is never collapsed into one bucket.
 
 ---
 

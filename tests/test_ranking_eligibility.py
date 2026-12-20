@@ -182,8 +182,8 @@ def test_group_g_p_eligibility_blocks_private_stale_archived_and_blocked_repos()
     serialized = "".join(d.model_dump_json() for d in decisions)
     assert "Secret Private Canary Title" not in serialized
 
-    # Destination isolation: CV_PDF has no approval even though PUBLIC_PORTFOLIO does
+    # Destination isolation: PUBLIC_CV has no approval even though PUBLIC_PORTFOLIO does
     _, eligible_cv = evaluate_project_eligibility(
-        snap, destination=PublicationDestination.CV_PDF, user_preference=pref
+        snap, destination=PublicationDestination.PUBLIC_CV, user_preference=pref
     )
     assert eligible_cv == []

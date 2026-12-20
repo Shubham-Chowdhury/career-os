@@ -14,7 +14,9 @@ from careeros.knowledge.entities import (
 )
 from careeros.knowledge.enums import (
     ContributionScope,
+    EvidenceSourceType,
     PrivacyClassification,
+    ProvenanceSource,
     VerificationState,
 )
 from careeros.knowledge.snapshot import KnowledgeSnapshot
@@ -34,6 +36,8 @@ _ALLOWED_STRUCTURAL = frozenset(
 _ALLOWED_QUALITY_CFG = frozenset({"linter", "type_checker", "formatter", "error_handling"})
 _ALLOWED_USEFULNESS = frozenset({"cli_entrypoint", "library_utility", "web_app", "documented_use"})
 _ALLOWED_README_SECTIONS = frozenset({"overview", "setup", "usage", "architecture"})
+_MAX_README_CHARS = 8_000
+_AliasKey = tuple[str, ProvenanceSource, str, VerificationState]
 
 
 def _parse_int(raw: str | None, *, min_val: int = 0, max_val: int = 1_000_000) -> int | None:
@@ -80,6 +84,20 @@ def _is_evidence_eligible(
     return True
 
 
+def _matches_commit_provenance(
+    ev: EvidenceRecord,
+    repos_by_node: dict[str, RepositoryRecord],
+) -> bool:
+    if ev.source_commit_sha is None:
+        return True
+    repo = repos_by_node.get(ev.stable_source_id)
+    if repo is None:
+        return True
+    if repo.last_commit_sha is None:
+        return False
+    return ev.source_commit_sha.lower() == repo.last_commit_sha.lower()
+
+
 def _collect_project_evidence(
     project: ProjectRecord,
     snapshot: KnowledgeSnapshot,
@@ -87,42 +105,53 @@ def _collect_project_evidence(
     *,
     max_evidence: int,
     evaluation_time: datetime | None,
-) -> list[EvidenceRecord]:
-    ev_by_id: dict[str, EvidenceRecord] = {e.id: e for e in snapshot.evidence}
-    repo_node_ids = {r.github_node_id for r in repos}
-    candidate_ids: list[str] = []
-
-    for feat in snapshot.project_features:
-        if feat.project_id == project.id and not feat.archived and feat.verified:
-            candidate_ids.extend(feat.evidence_ids)
-    for skill_id in project.skill_ids:
-        for skill in snapshot.skills:
-            if skill.id == skill_id and not skill.archived:
-                candidate_ids.extend(skill.evidence_ids)
-    for claim in snapshot.claims:
-        if claim.entity_id == project.id and not claim.archived:
-            candidate_ids.extend(claim.evidence_ids)
-    for ev in snapshot.evidence:
-        if ev.stable_source_id in repo_node_ids or ev.stable_source_id == project.id:
-            candidate_ids.append(ev.id)
-
-    selected: list[EvidenceRecord] = []
-    seen_ids: set[str] = set()
-    seen_digests: set[str] = set()
-    for eid in sorted(set(candidate_ids)):
-        ev = ev_by_id.get(eid)
-        if ev is None or ev.id in seen_ids:
+) -> tuple[list[EvidenceRecord], dict[str, str]]:
+    """Collect project-owned eligible evidence with deterministic scoped alias mapping."""
+    repos_by_node = {r.github_node_id: r for r in repos}
+    owned_records: list[EvidenceRecord] = []
+    for raw_ev in sorted(snapshot.evidence, key=lambda e: e.id):
+        if raw_ev.stable_source_id not in repos_by_node and raw_ev.stable_source_id != project.id:
             continue
-        if not _is_evidence_eligible(ev, evaluation_time=evaluation_time):
+        if not _is_evidence_eligible(raw_ev, evaluation_time=evaluation_time):
+            continue
+        if not _matches_commit_provenance(raw_ev, repos_by_node):
+            continue
+        owned_records.append(raw_ev)
+
+    canonical_by_key: dict[_AliasKey, EvidenceRecord] = {}
+    seen_digests: set[str] = set()
+    conflicting_digests: set[str] = set()
+    selected: list[EvidenceRecord] = []
+    alias_to_canonical: dict[str, str] = {}
+
+    for ev in owned_records:
+        key: _AliasKey = (
+            ev.source_digest,
+            ev.provenance,
+            ev.stable_source_id,
+            ev.verification_state,
+        )
+        if key in canonical_by_key:
+            canon = canonical_by_key[key]
+            alias_to_canonical[ev.id] = canon.id
             continue
         if ev.source_digest in seen_digests:
+            # Conflicting provenance/ownership/verification for same digest -> conservative skip
+            conflicting_digests.add(ev.source_digest)
             continue
-        seen_ids.add(ev.id)
-        seen_digests.add(ev.source_digest)
-        selected.append(ev)
         if len(selected) >= max_evidence:
-            break
-    return selected
+            continue
+        seen_digests.add(ev.source_digest)
+        canonical_by_key[key] = ev
+        alias_to_canonical[ev.id] = ev.id
+        selected.append(ev)
+
+    if conflicting_digests:
+        selected = [e for e in selected if e.source_digest not in conflicting_digests]
+        valid_ids = {e.id for e in selected}
+        alias_to_canonical = {k: v for k, v in alias_to_canonical.items() if v in valid_ids}
+
+    return selected, alias_to_canonical
 
 
 def extract_project_features(
@@ -135,27 +164,30 @@ def extract_project_features(
     """Extract bounded, sanitised, evidence-backed features for one eligible project."""
     repos_by_id: dict[str, RepositoryRecord] = {r.id: r for r in snapshot.repositories}
     repos = [repos_by_id[rid] for rid in project.repo_ids if rid in repos_by_id]
-    evidence = _collect_project_evidence(
+    evidence, alias_map = _collect_project_evidence(
         project,
         snapshot,
         repos,
         max_evidence=max_evidence_per_project,
         evaluation_time=evaluation_time,
     )
+    ev_id_set = {e.id for e in evidence}
+
+    def _has_project_evidence(eids: list[str]) -> bool:
+        return any(alias_map.get(eid) in ev_id_set for eid in eids)
 
     skills_by_id: dict[str, SkillRecord] = {
         s.id: s
         for s in snapshot.skills
         if not s.archived and s.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
     }
-    ev_id_set = {e.id for e in evidence}
     skill_names: list[str] = []
     language_skills: list[str] = []
     for sid in sorted(set(project.skill_ids)):
         sk = skills_by_id.get(sid)
         if sk is None:
             continue
-        if any(eid in ev_id_set for eid in sk.evidence_ids):
+        if _has_project_evidence(sk.evidence_ids):
             skill_names.append(sk.name)
             if sk.category in {"language", "framework"}:
                 language_skills.append(sk.name.strip().lower())
@@ -188,15 +220,14 @@ def extract_project_features(
             and not f.archived
             and f.verified
             and f.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
-            and any(eid in ev_id_set for eid in f.evidence_ids)
+            and _has_project_evidence(f.evidence_ids)
         )
     ]
 
     structural: set[str] = set()
     for feat in verified_features:
         if feat.complexity_signal:
-            for tok in _parse_csv_tokens(feat.complexity_signal, _ALLOWED_STRUCTURAL):
-                structural.add(tok)
+            structural.update(_parse_csv_tokens(feat.complexity_signal, _ALLOWED_STRUCTURAL))
 
     quality_cfg: set[str] = set()
     quality_verified = False
@@ -206,12 +237,16 @@ def extract_project_features(
     has_readme = False
     has_tests = False
     has_ci = False
-    original_diff_pct: int | None = None
     commit_span_days: int | None = None
     has_releases = False
     maintained = False
-    indiv_share: int | None = None
-    has_indiv_attr = False
+
+    fork_node_ids = {r.github_node_id for r in repos if r.fork}
+    fork_diffs_by_node: dict[str, int] = {}
+    non_fork_diffs: list[int] = []
+
+    repo_commit_counts: dict[str, tuple[int, int]] = {}
+    single_repo_share: int | None = None
 
     for ev in evidence:
         mf = ev.manifest_facts
@@ -233,14 +268,29 @@ def extract_project_features(
         readme_sections.update(
             _parse_csv_tokens(mf.get("readme_sections"), _ALLOWED_README_SECTIONS)
         )
-        raw_readme = mf.get("readme_text") or ev.excerpt or ""
-        if raw_readme:
-            readme_tokens.update(_TOKEN_RE.findall(raw_readme.lower())[:200])
+
+        # Only trusted README-specific evidence may populate readme_tokens
+        trusted_readme_text = mf.get("readme_text")
+        if (
+            not trusted_readme_text
+            and ev.source_type == EvidenceSourceType.REPOSITORY_FILE
+            and (ev.source_path or "").strip().lower().endswith("readme.md")
+        ):
+            trusted_readme_text = ev.excerpt
+        if trusted_readme_text:
+            bounded_readme = trusted_readme_text[:_MAX_README_CHARS].lower()
+            readme_tokens.update(_TOKEN_RE.findall(bounded_readme)[:200])
+
         diff_val = _parse_int(mf.get("original_diff_pct"), min_val=0, max_val=100)
         if diff_val is not None:
-            original_diff_pct = (
-                diff_val if original_diff_pct is None else max(original_diff_pct, diff_val)
-            )
+            if ev.stable_source_id in fork_node_ids:
+                prev_diff = fork_diffs_by_node.get(ev.stable_source_id)
+                fork_diffs_by_node[ev.stable_source_id] = (
+                    diff_val if prev_diff is None else min(prev_diff, diff_val)
+                )
+            else:
+                non_fork_diffs.append(diff_val)
+
         span_val = _parse_int(mf.get("commit_span_days"), min_val=0, max_val=36_500)
         if span_val is not None:
             commit_span_days = (
@@ -248,17 +298,40 @@ def extract_project_features(
             )
 
         if ev.contribution_scope == ContributionScope.INDIVIDUAL_CONTRIBUTION:
-            share_val = _parse_int(mf.get("owner_commit_share_pct"), min_val=0, max_val=100)
-            if share_val is not None:
+            owner_c = _parse_int(mf.get("owner_commits"), min_val=0)
+            total_c = _parse_int(mf.get("total_commits"), min_val=1)
+            if owner_c is not None and total_c is not None and owner_c <= total_c:
+                repo_commit_counts[ev.stable_source_id] = (owner_c, total_c)
+            elif len(repos) <= 1:
+                share_val = _parse_int(mf.get("owner_commit_share_pct"), min_val=0, max_val=100)
+                if share_val is not None:
+                    single_repo_share = share_val
+
+    original_diff_pct: int | None = None
+    if fork_node_ids:
+        if len(fork_diffs_by_node) == len(fork_node_ids):
+            original_diff_pct = min(fork_diffs_by_node.values())
+    elif non_fork_diffs:
+        original_diff_pct = min(non_fork_diffs)
+
+    has_indiv_attr = False
+    indiv_share: int | None = None
+    if len(repos) > 1:
+        if len(repo_commit_counts) == len(repos):
+            sum_owner = sum(o for o, _ in repo_commit_counts.values())
+            sum_total = sum(t for _, t in repo_commit_counts.values())
+            if sum_total > 0:
                 has_indiv_attr = True
-                indiv_share = share_val if indiv_share is None else max(indiv_share, share_val)
-            else:
-                owner_c = _parse_int(mf.get("owner_commits"), min_val=0)
-                total_c = _parse_int(mf.get("total_commits"), min_val=1)
-                if owner_c is not None and total_c is not None and owner_c <= total_c:
-                    has_indiv_attr = True
-                    pct = (owner_c * 100) // total_c
-                    indiv_share = pct if indiv_share is None else max(indiv_share, pct)
+                indiv_share = (sum_owner * 100) // sum_total
+    elif repo_commit_counts:
+        sum_owner = sum(o for o, _ in repo_commit_counts.values())
+        sum_total = sum(t for _, t in repo_commit_counts.values())
+        if sum_total > 0:
+            has_indiv_attr = True
+            indiv_share = (sum_owner * 100) // sum_total
+    elif single_repo_share is not None:
+        has_indiv_attr = True
+        indiv_share = single_repo_share
 
     missing_signals: list[str] = []
     observed_dimensions = 0
@@ -312,7 +385,7 @@ def extract_project_features(
         readme_sections=sorted(readme_sections),
         has_tests=has_tests,
         has_ci=has_ci,
-        is_fork=any(r.fork for r in repos),
+        is_fork=bool(fork_node_ids),
         original_diff_pct=original_diff_pct,
         commit_span_days=commit_span_days,
         has_releases=has_releases,

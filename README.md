@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), and Phase 5 `MOD-04` `T-501`/`T-502` (`CI #39` at `8afd4f4`: `234 passed`, `94.74%` protected coverage) are **Cloud Verified**. `Prompt 009` (`T-503` `src/careeros/ranking/` + `careeros ranking demo`) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION**. Live `career-vault`, real GitHub/Gemini credentials, `T-504`, CV/Portfolio generation, and production scheduling are **not** connected yet.
+> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), and Phase 5 `MOD-04` `T-501`/`T-502` (`CI #39` at `8afd4f4`: `234 passed`, `94.74%` protected coverage) are **Cloud Verified**. `Prompt 009-A` (`T-503` hardened `src/careeros/ranking/` + `careeros ranking demo`) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION**. Live `career-vault`, real GitHub/Gemini credentials, `T-504`, CV/Portfolio generation, and production scheduling are **not** connected yet.
 
 ---
 

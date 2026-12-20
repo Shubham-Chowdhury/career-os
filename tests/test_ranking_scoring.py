@@ -77,3 +77,59 @@ def test_group_c_d_unknown_evidence_and_all_nine_dimensions() -> None:
     assert cap_map[ScoringDimension.DOCUMENTATION].normalised_score == 50
     assert cap_map[ScoringDimension.CAREER_RELEVANCE].normalised_score == 100
     assert cap_map[ScoringDimension.INDIVIDUAL_CONTRIBUTION].normalised_score == 80
+
+
+def test_scoring_all_remaining_verified_and_partial_branches() -> None:
+    pol = RankingPolicy()
+    fv_full = ProjectFeatureVector(
+        project_id="proj_full01",
+        updated_at=datetime(2026, 12, 20, 0, 0, 0, tzinfo=UTC),
+        skills=["Python"],
+        career_goals=["Distributed Systems"],
+        evidence_ids=["ev_full01"],
+        has_readme=True,
+        readme_sections=["overview", "setup", "usage", "architecture"],
+        has_tests=True,
+        has_ci=True,
+        is_fork=False,
+        commit_span_days=120,
+        has_releases=True,
+        maintained=True,
+        verified_feature_count=2,
+        structural_signals=["distributed", "algorithmic"],
+        quality_config_signals=["linter", "type_checker"],
+        quality_checks_verified=True,
+        usefulness_signals=["cli_entrypoint"],
+        has_demo_url=True,
+        has_individual_attribution=True,
+        individual_commit_share_pct=100,
+        evidence_completeness=1.0,
+    )
+    sc_full = score_project(fv_full, pol)
+    dm = {d.dimension: d for d in sc_full.dimensions}
+    assert dm[ScoringDimension.TECHNICAL_COMPLEXITY].normalised_score >= 66
+    assert dm[ScoringDimension.CAREER_RELEVANCE].normalised_score == 0
+    assert dm[ScoringDimension.ENGINEERING_QUALITY].normalised_score >= 65
+    assert dm[ScoringDimension.USEFULNESS].normalised_score >= 80
+    assert dm[ScoringDimension.ORIGINALITY].normalised_score == 100
+    assert dm[ScoringDimension.MATURITY].normalised_score >= 80
+    assert dm[ScoringDimension.TESTING_AND_DEPLOYMENT].normalised_score == 100
+    assert dm[ScoringDimension.DOCUMENTATION].normalised_score == 100
+
+    fv_partial = fv_full.model_copy(
+        update={
+            "skills": [],
+            "structural_signals": [],
+            "verified_feature_count": 1,
+            "is_fork": True,
+            "original_diff_pct": 60,
+            "readme_sections": [],
+            "evidence_completeness": 0.4,
+        }
+    )
+    sc_part = score_project(fv_partial, pol)
+    pm = {d.dimension: d for d in sc_part.dimensions}
+    assert pm[ScoringDimension.TECHNICAL_COMPLEXITY].normalised_score == 20
+    assert pm[ScoringDimension.CAREER_RELEVANCE].normalised_score == 0
+    assert pm[ScoringDimension.ORIGINALITY].normalised_score == 60
+    assert pm[ScoringDimension.DOCUMENTATION].normalised_score == 25

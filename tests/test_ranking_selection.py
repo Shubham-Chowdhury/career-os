@@ -7,6 +7,9 @@ import random
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
+from careeros.errors import RankingError
 from careeros.knowledge.entities import (
     ApprovalRecord,
     EvidenceRecord,
@@ -35,10 +38,12 @@ from careeros.ranking.models import (
     ProjectScore,
     RankingPolicy,
     RankingReasonCode,
-    ScoringDimension,
 )
 from careeros.ranking.selection import select_featured_projects
-from careeros.ranking.service import rank_and_select_projects
+from careeros.ranking.service import (
+    build_public_ranking_projection,
+    rank_and_select_projects,
+)
 
 
 def _make_score(pid: str, total_bp: int, rel_score: int = 50) -> ProjectScore:
@@ -103,7 +108,7 @@ def test_group_h_l_m_replacement_boundaries_tie_breaking_and_vacant_slots() -> N
     ]
     vecs = {"proj_inc01": _fv("proj_inc01"), "proj_ch01": _fv("proj_ch01")}
 
-    _, sel_retain, ret, _, _, _, _, _ = select_featured_projects(
+    _, sel_retain, ret, _, _, _, _, _, cb, inc_b = select_featured_projects(
         eligibility_decisions=eligs,
         vectors=vecs,
         scores={
@@ -115,11 +120,12 @@ def test_group_h_l_m_replacement_boundaries_tie_breaking_and_vacant_slots() -> N
         excluded_ids=set(),
         incumbent_featured_ids=["proj_inc01"],
     )
+    assert cb is False and inc_b is False
     assert sel_retain == ["proj_inc01"]
     assert ret == ["proj_inc01"]
 
     for ch_bp in [8500, 8501]:
-        _, sel_rep, _, added, removed, _, decs, _ = select_featured_projects(
+        _, sel_rep, _, added, removed, _, decs, _, _, _ = select_featured_projects(
             eligibility_decisions=eligs,
             vectors=vecs,
             scores={
@@ -138,7 +144,7 @@ def test_group_h_l_m_replacement_boundaries_tie_breaking_and_vacant_slots() -> N
         assert dec_map["proj_inc01"].role == "replaced_out"
 
     # Pinned incumbent is never displaced by higher challenger score
-    _, sel_pin, _, _, _, _, _, _ = select_featured_projects(
+    _, sel_pin, _, _, _, _, _, _, _, _ = select_featured_projects(
         eligibility_decisions=eligs,
         vectors=vecs,
         scores={
@@ -161,7 +167,7 @@ def test_group_h_l_m_replacement_boundaries_tie_breaking_and_vacant_slots() -> N
         ),
         EligibilityDecision(project_id="proj_ch01", eligible=True, public_title="Ch"),
     ]
-    _, sel_vac, _, added_vac, rem_vac, _, decs_vac, _ = select_featured_projects(
+    _, sel_vac, _, added_vac, rem_vac, _, decs_vac, _, _, _ = select_featured_projects(
         eligibility_decisions=eligs_vac,
         vectors={"proj_ch01": _fv("proj_ch01")},
         scores={"proj_ch01": _make_score("proj_ch01", 4000)},
@@ -195,7 +201,7 @@ def test_group_h_l_m_replacement_boundaries_tie_breaking_and_vacant_slots() -> N
         "proj_t02": _make_score("proj_t02", 7000, rel_score=60),
         "proj_t01": _make_score("proj_t01", 7000, rel_score=60),
     }
-    ranked_tie, _, _, _, _, _, _, _ = select_featured_projects(
+    ranked_tie, _, _, _, _, _, _, _, _, _ = select_featured_projects(
         eligibility_decisions=eligs_tie,
         vectors=vecs_tie,
         scores=scores_tie,
@@ -228,7 +234,8 @@ def test_group_i_j_k_diversity_duplicates_unknown_stack_and_conflicts() -> None:
         "proj_unk02": _make_score("proj_unk02", 6500),
         "proj_dup02": _make_score("proj_dup02", 7500),
     }
-    _, sel, _, _, _, _, decs, conflicts = select_featured_projects(
+    # R-003: Conflicts block selection explicitly rather than silently dropping pins
+    _, sel_conf, _, _, _, _, decs_conf, conflicts, c_blocked, _ = select_featured_projects(
         eligibility_decisions=eligs,
         vectors=vecs,
         scores=scores,
@@ -237,11 +244,64 @@ def test_group_i_j_k_diversity_duplicates_unknown_stack_and_conflicts() -> None:
         excluded_ids={"proj_excl01"},
         incumbent_featured_ids=[],
     )
-    assert sel == ["proj_py01", "proj_py02", "proj_unk01", "proj_unk02"]
+    assert c_blocked is True
+    assert sel_conf == []
     assert len(conflicts) == 2
+    assert any(
+        RankingReasonCode.CONFLICTING_PREFERENCE in d.reason_codes for d in decs_conf
+    )
+
+    # Without conflicts: diversity + duplicate suppression enforced cleanly
+    _, sel, _, _, _, _, decs, conflicts_ok, c_blocked_ok, _ = select_featured_projects(
+        eligibility_decisions=eligs,
+        vectors=vecs,
+        scores=scores,
+        policy=pol,
+        pinned_ids=["proj_py01"],
+        excluded_ids=set(),
+        incumbent_featured_ids=[],
+    )
+    assert c_blocked_ok is False
+    assert conflicts_ok == []
+    assert sel == ["proj_py01", "proj_py02", "proj_unk01", "proj_unk02"]
     dec_map = {d.project_id: d for d in decs}
     assert RankingReasonCode.DUPLICATE_SUPPRESSED in dec_map["proj_dup02"].reason_codes
     assert RankingReasonCode.DIVERSITY_LIMIT in dec_map["proj_py03"].reason_codes
+
+    # R-001 & R-002: 3 Python incumbents with max=2 reconciled BEFORE hysteresis;
+    # challenger blocked vs lowest-ranked victim (Go) allowed vs same-stack victim (Python)
+    eligs_inc = [
+        EligibilityDecision(project_id=pid, eligible=True, public_title=pid)
+        for pid in ["proj_pya01", "proj_pyb01", "proj_pyc01", "proj_go001", "proj_pych1"]
+    ]
+    vecs_inc = {
+        "proj_pya01": _fv("proj_pya01", stack="python"),
+        "proj_pyb01": _fv("proj_pyb01", stack="python"),
+        "proj_pyc01": _fv("proj_pyc01", stack="python"),
+        "proj_go001": _fv("proj_go001", stack="go"),
+        "proj_pych1": _fv("proj_pych1", stack="python"),
+    }
+    scores_inc = {
+        "proj_pya01": _make_score("proj_pya01", 8000),
+        "proj_pyb01": _make_score("proj_pyb01", 7500),
+        "proj_pyc01": _make_score("proj_pyc01", 7000),
+        "proj_go001": _make_score("proj_go001", 7200),
+        "proj_pych1": _make_score("proj_pych1", 9000),
+    }
+    _, sel_r1, _, _, _, _, decs_r1, _, _, _ = select_featured_projects(
+        eligibility_decisions=eligs_inc,
+        vectors=vecs_inc,
+        scores=scores_inc,
+        policy=RankingPolicy(featured_limit=3, diversity_max_per_stack=2),
+        pinned_ids=[],
+        excluded_ids=set(),
+        incumbent_featured_ids=["proj_pya01", "proj_pyb01", "proj_pyc01", "proj_go001"],
+    )
+    # pyc01 dropped for stack diversity (not replaced_higher_score); pych1 replaces pyb01 (90>=75+5)
+    assert sel_r1 == ["proj_pych1", "proj_pya01", "proj_go001"]
+    r1_map = {d.project_id: d for d in decs_r1}
+    assert RankingReasonCode.DIVERSITY_LIMIT in r1_map["proj_pyc01"].reason_codes
+    assert RankingReasonCode.REPLACED_HIGHER_SCORE not in r1_map["proj_pyc01"].reason_codes
 
 
 def test_group_n_o_s_shuffle_determinism_immutability_and_empty_snapshot() -> None:
@@ -349,9 +409,9 @@ def test_group_n_o_s_shuffle_determinism_immutability_and_empty_snapshot() -> No
         evidence=evs,
         approvals=approvals,
     )
-    before_digest = snap.content_digest()
+    before_digest = snap.compute_digest()
     baseline = rank_and_select_projects(snap, evaluation_time=ts)
-    assert snap.content_digest() == before_digest
+    assert snap.compute_digest() == before_digest
 
     rng = random.Random(42)
     for _ in range(5):
@@ -378,3 +438,28 @@ def test_group_n_o_s_shuffle_determinism_immutability_and_empty_snapshot() -> No
     )
     res_pref = rank_and_select_projects(snap, user_preference=pref, evaluation_time=ts)
     assert res_pref.selected_featured_ids == baseline.selected_featured_ids
+
+    # R-004 & R-009: PublicRankingProjection allowlist + sanitized RankingError
+    pub_proj = build_public_ranking_projection(res_pref, snap)
+    assert pub_proj.status == "ready"
+    assert [p.project_id for p in pub_proj.featured_projects] == res_pref.selected_featured_ids
+    assert "snapshot_digest" not in pub_proj.model_dump_json()
+
+    blocked_res = res_pref.model_copy(
+        update={"conflict_blocked": True, "selected_featured_ids": []}
+    )
+    pub_blocked = build_public_ranking_projection(blocked_res, snap)
+    assert pub_blocked.status == "blocked_conflict"
+    assert pub_blocked.featured_projects == []
+
+    inc_res = res_pref.model_copy(update={"incomplete": True, "selected_featured_ids": []})
+    assert build_public_ranking_projection(inc_res, snap).status == "blocked_incomplete"
+
+    bad_pref = pref.model_copy(
+        update={
+            "scoring_weights": {"CANARY_SECRET_PREF_999": 100},
+        }
+    )
+    with pytest.raises(RankingError) as exc_pref:
+        rank_and_select_projects(snap, user_preference=bad_pref, evaluation_time=ts)
+    assert "CANARY_SECRET_PREF_999" not in exc_pref.value.message
