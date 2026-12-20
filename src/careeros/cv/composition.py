@@ -20,8 +20,17 @@ from careeros.cv.models import (
     CVSection,
     CVSectionKind,
 )
-from careeros.intelligence.models import CandidateAssertion, GroundedInferenceResult
-from careeros.knowledge.enums import ContributionScope
+from careeros.intelligence.grounding import build_authoritative_fact_registry
+from careeros.intelligence.models import (
+    ApprovedEvidenceFact,
+    ApprovedProjectContext,
+    CandidateAssertion,
+    GroundedInferenceResult,
+    InferenceRequest,
+    IntelligenceTaskType,
+    ProviderKind,
+)
+from careeros.knowledge.enums import ContributionScope, PrivacyClassification
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.ranking.models import RankingResult
 
@@ -59,12 +68,12 @@ def compose_cv_sections(
     repos_by_id = {r.id: r for r in snapshot.repositories}
     evidence_by_id = {e.id: e for e in snapshot.evidence}
     skills_by_id = {s.id: s for s in snapshot.skills}
-    grounded_by_target: dict[str, list[CandidateAssertion]] = {}
+    grounded_by_target: dict[str, list[tuple[ProviderKind, CandidateAssertion]]] = {}
     for g in grounded_results or []:
         for claim_cand in g.validated_claims:
             tgt = claim_cand.target_project_id or claim_cand.subject_id
             if tgt:
-                grounded_by_target.setdefault(tgt, []).append(claim_cand)
+                grounded_by_target.setdefault(tgt, []).append((g.metadata.provider, claim_cand))
 
     excluded_reasons: list[str] = []
     blockers: list[str] = []
@@ -191,26 +200,115 @@ def compose_cv_sections(
             _check_lock(bul)
             bullets.append(bul)
 
-        # GroundedInferenceResult assertions (destination-eligible evidence & approved skills only)
-        eligible_skill_set = {s.lower() for s in eligible_skill_names}
-        for fact_idx, fact in enumerate(grounded_by_target.get(proj.id, [])):
+        # GroundedInferenceResult assertions validated against current-snapshot fact registry
+        proj_ev_ids = {
+            eid
+            for c in snapshot.claims
+            if c.entity_id == proj.id and not c.archived
+            for eid in c.evidence_ids
+            if (ev := evidence_by_id.get(eid)) is not None
+            and is_evidence_eligible_for_audience(ev, audience=request.audience)
+        } | {
+            eid
+            for f in snapshot.project_features
+            if f.project_id == proj.id and not f.archived and f.verified
+            for eid in f.evidence_ids
+            if (ev := evidence_by_id.get(eid)) is not None
+            and is_evidence_eligible_for_audience(ev, audience=request.audience)
+        }
+        eligible_ev_map = {
+            eid: ApprovedEvidenceFact(
+                evidence_id=eid,
+                source_type=evidence_by_id[eid].source_type.value,
+                stable_source_id=evidence_by_id[eid].stable_source_id,
+                source_digest=evidence_by_id[eid].source_digest,
+                contribution_scope=evidence_by_id[eid].contribution_scope,
+                technologies=eligible_skill_names,
+            )
+            for eid in sorted(proj_ev_ids)
+        }
+        if eligible_ev_map:
+            all_ind = all(
+                ev.contribution_scope == ContributionScope.INDIVIDUAL_CONTRIBUTION
+                for ev in eligible_ev_map.values()
+            )
+            proj_ctx = ApprovedProjectContext(
+                project_id=proj.id,
+                title=proj.title[:160],
+                summary=proj.summary[:400] if proj.summary else None,
+                contribution_scope=(
+                    ContributionScope.INDIVIDUAL_CONTRIBUTION
+                    if all_ind
+                    else ContributionScope.PROJECT_IMPLEMENTATION
+                ),
+                technologies=eligible_skill_names,
+                public_repo_urls=repo_urls,
+                evidence_ids=sorted(eligible_ev_map),
+            )
+            reg_bullets = build_authoritative_fact_registry(
+                InferenceRequest(
+                    task_type=IntelligenceTaskType.CAREER_BULLET_GENERATION,
+                    approved_evidence=list(eligible_ev_map.values()),
+                    approved_projects=[proj_ctx],
+                ),
+                eligible_ev_map,
+            )
+            reg_summary = build_authoritative_fact_registry(
+                InferenceRequest(
+                    task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
+                    approved_evidence=list(eligible_ev_map.values()),
+                    approved_projects=[proj_ctx],
+                ),
+                eligible_ev_map,
+            )
+            auth_registry = [*reg_bullets, *reg_summary]
+        else:
+            auth_registry = []
+
+        for fact_idx, (g_provider, fact) in enumerate(grounded_by_target.get(proj.id, [])):
+            if (
+                fact.subject_id is not None
+                and fact.target_project_id is not None
+                and fact.subject_id != fact.target_project_id
+            ):
+                excluded_reasons.append(f"conflicting_subject_assertion:{fact.assertion_id}")
+                continue
             if not fact.evidence_ids or not all(
-                (ev := evidence_by_id.get(eid)) is not None
-                and is_evidence_eligible_for_audience(ev, audience=request.audience)
-                for eid in fact.evidence_ids
+                eid in eligible_ev_map for eid in fact.evidence_ids
             ):
                 excluded_reasons.append(f"ineligible_grounded_assertion:{fact.assertion_id}")
                 continue
-            if (
-                fact.fact_type == "personal_contribution"
-                and fact.contribution_scope == ContributionScope.UNSPECIFIED
+            if g_provider == ProviderKind.GEMINI_FREE and not all(
+                evidence_by_id[eid].ai_disclosure_allowed
+                and evidence_by_id[eid].privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+                for eid in fact.evidence_ids
             ):
-                excluded_reasons.append(f"unspecified_scope_assertion:{fact.assertion_id}")
+                excluded_reasons.append(f"ai_disclosure_denied_assertion:{fact.assertion_id}")
                 continue
-            bullet_text = (fact.factual_value or fact.text).strip()
+            matched = next(
+                (
+                    af
+                    for af in auth_registry
+                    if af.subject_id == proj.id
+                    and af.fact_type == fact.fact_type
+                    and set(fact.evidence_ids).issubset(af.evidence_ids)
+                    and (fact.factual_value is None or fact.factual_value == af.factual_value)
+                    and fact.contribution_scope == af.contribution_scope
+                    and all(t.casefold() in af.technologies for t in fact.technologies)
+                    and fact.text == af.rendered_text
+                    and not (
+                        fact.fact_type == "personal_contribution"
+                        and af.contribution_scope != ContributionScope.INDIVIDUAL_CONTRIBUTION
+                    )
+                ),
+                None,
+            )
+            if matched is None:
+                excluded_reasons.append(f"ungrounded_or_stale_assertion:{fact.assertion_id}")
+                continue
+            bullet_text = fact.text.strip()
             if len(bullet_text) < 3 or any(bullet_text == b.text for b in bullets):
                 continue
-            filtered_techs = [t for t in fact.technologies if t.lower() in eligible_skill_set]
             bullets.append(
                 CVBullet(
                     bullet_id=f"bul_{proj.id}_g{fact_idx}",
@@ -220,7 +318,7 @@ def compose_cv_sections(
                     priority=65,
                     source_entity_id=proj.id,
                     evidence_ids=list(fact.evidence_ids),
-                    technologies=filtered_techs,
+                    technologies=list(fact.technologies),
                     selection_reason="grounded_inference_fact",
                 )
             )

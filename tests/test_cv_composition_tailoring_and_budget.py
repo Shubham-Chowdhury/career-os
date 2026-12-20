@@ -68,7 +68,7 @@ def test_group_c_d_composition_grounding_and_locked_content() -> None:
         created_at=ts,
         updated_at=ts,
     )
-    # Add a GroundedInferenceResult with one valid claim and one revoked-evidence claim
+    # Add a GroundedInferenceResult with one valid claim and one fabricated-text claim
     g_res = GroundedInferenceResult(
         validated_claims=[
             CandidateAssertion(
@@ -77,9 +77,9 @@ def test_group_c_d_composition_grounding_and_locked_content() -> None:
                 subject_id="proj_cvpub01",
                 target_project_id="proj_cvpub01",
                 fact_type="personal_contribution",
-                factual_value="Verified deterministic schema export for CareerOS.",
+                factual_value="Deterministic Career Pipeline",
                 contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
-                text="Verified deterministic schema export for CareerOS.",
+                text="Implemented Deterministic Career Pipeline using Python.",
                 evidence_ids=["ev_cvpub01"],
                 technologies=["Python"],
             ),
@@ -116,7 +116,7 @@ def test_group_c_d_composition_grounding_and_locked_content() -> None:
     assert res.status == "ready" and res.document is not None
     proj_sec = next(s for s in res.document.sections if s.section == CVSectionKind.PROJECTS)
     bullets_txt = [b.text for b in proj_sec.entries[0].bullets]
-    assert "Verified deterministic schema export for CareerOS." in bullets_txt
+    assert "Implemented Deterministic Career Pipeline using Python." in bullets_txt
     assert "Fabricated 10x speedup with nonexistent evidence." not in bullets_txt
     assert "ungrounded_skill:skill_fake99" in res.document.quarantined_or_excluded_reasons
     # Empty sections (e.g. Experience, Achievements) are omitted
@@ -234,15 +234,27 @@ def test_group_e_f_tailoring_untrusted_jd_and_deterministic_budget() -> None:
             updated_at=ts,
         ),
     ]
-    # Unlock first claim so proj_cvpub01 isn't mandatory-first in tailoring
+    # Unlock first claim and refresh its synthetic approval digest so both projects are eligible
     unlocked_claims = [c.model_copy(update={"locked": False}) for c in snap.claims]
+    refreshed_approvals = [
+        a.model_copy(
+            update={
+                "target_digest": record_content_digest(
+                    next(c for c in unlocked_claims if c.id == a.target_id)
+                )
+            }
+        )
+        if a.target_id in {c.id for c in unlocked_claims}
+        else a
+        for a in snap.approvals
+    ]
     snap2 = snap.model_copy(
         update={
             "skills": [*snap.skills, sk_go],
             "projects": [*snap.projects, proj2],
             "project_features": [feat2],
             "claims": [*unlocked_claims, claim2],
-            "approvals": [*snap.approvals, *extra_approvals],
+            "approvals": [*refreshed_approvals, *extra_approvals],
         }
     )
 

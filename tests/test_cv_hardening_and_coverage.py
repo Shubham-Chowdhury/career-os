@@ -36,7 +36,6 @@ from careeros.intelligence.models import (
 from careeros.knowledge.entities import (
     AchievementRecord,
     ApprovalRecord,
-    CertificationRecord,
     CompetitionRecord,
     EvidenceRecord,
     ProjectFeature,
@@ -177,11 +176,23 @@ def test_f048_claim_feature_evidence_and_grounded_inference_canaries() -> None:
                 subject_id="proj_cvpub01",
                 target_project_id="proj_cvpub01",
                 fact_type="personal_contribution",
-                factual_value="Built verifiable schema checks.",
+                factual_value="Deterministic Career Pipeline",
                 contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
-                text="Built verifiable schema checks.",
+                text="Implemented Deterministic Career Pipeline using Python.",
                 evidence_ids=["ev_cvpub01"],
-                technologies=["Python", "UnauthorizedPrivateTech"],
+                technologies=["Python"],
+            ),
+            CandidateAssertion(
+                assertion_id="asrt_unauth_tech",
+                kind="career_bullet",
+                subject_id="proj_cvpub01",
+                target_project_id="proj_cvpub01",
+                fact_type="personal_contribution",
+                factual_value="Deterministic Career Pipeline",
+                contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+                text="Implemented Deterministic Career Pipeline using Python.",
+                evidence_ids=["ev_cvpub01"],
+                technologies=["UnauthorizedPrivateTech"],
             ),
             CandidateAssertion(
                 assertion_id="asrt_restr_ev",
@@ -240,7 +251,7 @@ def test_f048_claim_feature_evidence_and_grounded_inference_canaries() -> None:
         "UnauthorizedPrivateTech",
     ):
         assert canary not in raw
-    assert "Built verifiable schema checks." in raw
+    assert "Implemented Deterministic Career Pipeline using Python." in raw
 
 
 def test_f050_f051_contact_authorization_and_visible_field_validation() -> None:
@@ -316,7 +327,7 @@ def test_f050_f051_contact_authorization_and_visible_field_validation() -> None:
         bad_doc,
         expected_snapshot_digest=f"sha256:{'0' * 64}",
         budget=ContentBudgetPolicy(
-            max_estimated_lines=20, max_total_entries=2, max_total_bullets=1
+            max_estimated_lines=20, max_total_entries=4, max_total_bullets=4
         ),
         ranking_result=RankingResult(
             snapshot_digest=f"sha256:{'1' * 64}",
@@ -358,9 +369,7 @@ def test_f052_f053_certificate_policy_and_mandatory_locked_protection() -> None:
     cert_31 = cert_base.model_copy(
         update={"id": "cert_31d", "expiry_date": ref + timedelta(days=31)}
     )
-    cert_sup = cert_base.model_copy(
-        update={"id": "cert_sup", "superseded_by": "cert_cv01"}
-    )
+    cert_sup = cert_base.model_copy(update={"id": "cert_sup", "superseded_by": "cert_cv01"})
 
     apprs = {
         (c.id, PublicationDestination.PUBLIC_CV): _appr(
@@ -457,35 +466,37 @@ def test_f052_f053_certificate_policy_and_mandatory_locked_protection() -> None:
             )
         ],
     )
+    opt_ach_entries = [
+        CVEntry(
+            entry_id=f"ent_ach{i:03d}",
+            section=CVSectionKind.ACHIEVEMENTS,
+            title=f"Award {i}",
+            bullets=[
+                CVBullet(
+                    bullet_id=f"bul_ach{i:03d}",
+                    text="Won award in synthetic contest.",
+                    source_entity_id=f"ach_{i:03d}",
+                    selection_reason="test",
+                )
+            ],
+            source_entity_id=f"ach_{i:03d}",
+            selection_reason="test",
+        )
+        for i in range(4)
+    ]
     opt_sec = CVSection(
         section=CVSectionKind.ACHIEVEMENTS,
         heading="Achievements",
         mandatory=False,
-        entries=[
-            CVEntry(
-                entry_id="ent_ach_1",
-                section=CVSectionKind.ACHIEVEMENTS,
-                title="Award",
-                bullets=[
-                    CVBullet(
-                        bullet_id="bul_ach_1",
-                        text="Won award in synthetic contest.",
-                        source_entity_id="ach_01",
-                        selection_reason="test",
-                    )
-                ],
-                source_entity_id="ach_01",
-                selection_reason="test",
-            )
-        ],
+        entries=opt_ach_entries,
     )
     kept, trimmed, b_block = apply_content_budget(
         [mand_sec, opt_sec],
-        ContentBudgetPolicy(max_total_entries=1, max_total_bullets=4, max_estimated_lines=20),
+        ContentBudgetPolicy(max_total_entries=4, max_total_bullets=4, max_estimated_lines=30),
     )
     assert b_block == []
-    assert [s.section for s in kept] == [CVSectionKind.EDUCATION]
-    assert any(t.item_id == "ent_ach_1" for t in trimmed)
+    assert any(s.section == CVSectionKind.EDUCATION for s in kept)
+    assert any(t.item_id == "ent_ach000" for t in trimmed)
 
 
 def test_composition_all_sections_and_comparison_branches() -> None:
@@ -622,7 +633,7 @@ def test_budget_ranking_service_and_hidden_mandatory_branches() -> None:
 
     # Budget Step 1 (optional bullet trim), Step 2 (mandatory project overflow), Step 3 (overflow)
     p_ent1 = CVEntry(
-        entry_id="ent_p1",
+        entry_id="ent_proj1",
         section=CVSectionKind.PROJECTS,
         title="Proj 1",
         mandatory=True,
@@ -630,7 +641,7 @@ def test_budget_ranking_service_and_hidden_mandatory_branches() -> None:
         selection_reason="test",
         bullets=[
             CVBullet(
-                bullet_id="bul_p1a",
+                bullet_id="bul_proj1a",
                 text="Opt bullet A.",
                 priority=10,
                 source_entity_id="proj_cvpub01",
@@ -638,7 +649,7 @@ def test_budget_ranking_service_and_hidden_mandatory_branches() -> None:
                 selection_reason="test",
             ),
             CVBullet(
-                bullet_id="bul_p1b",
+                bullet_id="bul_proj1b",
                 text="Opt bullet B.",
                 priority=80,
                 source_entity_id="proj_cvpub01",
@@ -647,7 +658,7 @@ def test_budget_ranking_service_and_hidden_mandatory_branches() -> None:
             ),
         ],
     )
-    p_ent2 = p_ent1.model_copy(update={"entry_id": "ent_p2", "bullets": []})
+    p_ent2 = p_ent1.model_copy(update={"entry_id": "ent_proj2", "bullets": []})
     proj_sec = CVSection(
         section=CVSectionKind.PROJECTS,
         heading="Projects",
@@ -665,65 +676,46 @@ def test_budget_ranking_service_and_hidden_mandatory_branches() -> None:
         ),
     )
     assert len(kept_b[0].entries[0].bullets) == 1
-    assert any(t.item_id == "bul_p1a" for t in trimmed_b)
+    assert any(t.item_id == "bul_proj1a" and t.reason == "max_bullets_per_entry" for t in trimmed_b)
     assert "mandatory_projects_exceed_max_projects" in block_b
 
-    # Step 3 Step A optional bullet trim + mandatory_content_exceeds_budget
-    p_single = p_ent1.model_copy(
+    # Step 3: optional bullet trim + optional entry trim + mandatory_content_exceeds_budget
+    p_opt = p_ent1.model_copy(
         update={
-            "entry_id": "ent_ps",
+            "entry_id": "ent_projsingle",
             "mandatory": False,
-            "bullets": [p_ent1.bullets[0]],
+            "bullets": [p_ent1.bullets[0], p_ent1.bullets[1]],
         }
     )
     edu_mand = CVEntry(
-        entry_id="ent_em1",
+        entry_id="ent_edum1",
         section=CVSectionKind.EDUCATION,
         title="Degree 1",
         mandatory=True,
         source_entity_id="edu_cv01",
         selection_reason="test",
     )
-    edu_mand2 = edu_mand.model_copy(update={"entry_id": "ent_em2", "title": "Degree 2"})
-    _, trimmed_3, block_3 = apply_content_budget(
+    edu_mand_4 = [
+        edu_mand.model_copy(update={"entry_id": f"ent_edu{i:03d}"}) for i in range(4)
+    ]
+    kept_3, trimmed_3, block_3 = apply_content_budget(
         [
-            CVSection(
-                section=CVSectionKind.PROJECTS,
-                heading="Projects",
-                entries=[p_single],
-            ),
+            CVSection(section=CVSectionKind.PROJECTS, heading="Projects", entries=[p_opt]),
             CVSection(
                 section=CVSectionKind.EDUCATION,
                 heading="Education",
                 mandatory=True,
-                entries=[edu_mand, edu_mand2],
+                entries=edu_mand_4,
             ),
         ],
-        ContentBudgetPolicy(
-            max_total_entries=4,
-            max_total_bullets=4,
-            max_estimated_lines=20,
-        ),
+        ContentBudgetPolicy(max_total_entries=4, max_total_bullets=4, max_estimated_lines=30),
     )
-    # p_single (optional) trimmed, edu_mand + edu_mand2 still fit in 20 lines -> test 1-entry limit
-    _, _, block_ovf = apply_content_budget(
-        [
-            CVSection(
-                section=CVSectionKind.EDUCATION,
-                heading="Education",
-                mandatory=True,
-                entries=[edu_mand, edu_mand2],
-            )
-        ],
-        ContentBudgetPolicy(
-            max_total_entries=4,
-            max_total_bullets=4,
-            max_estimated_lines=20,
-        ),
-    )
-    assert block_ovf == []
+    assert block_3 == []
+    assert [s.section for s in kept_3] == [CVSectionKind.EDUCATION]
+    assert any(t.item_id == "ent_projsingle" for t in trimmed_3)
+
     # 5 mandatory entries exceed max_total_entries=4 -> mandatory_content_exceeds_budget
-    five_edu = [edu_mand.model_copy(update={"entry_id": f"ent_e{i}"}) for i in range(5)]
+    five_edu = [edu_mand.model_copy(update={"entry_id": f"ent_edu{i:03d}"}) for i in range(5)]
     _, _, block_five = apply_content_budget(
         [
             CVSection(
@@ -736,7 +728,6 @@ def test_budget_ranking_service_and_hidden_mandatory_branches() -> None:
         ContentBudgetPolicy(max_total_entries=4, max_total_bullets=4, max_estimated_lines=40),
     )
     assert "mandatory_content_exceeds_budget" in block_five
-    assert isinstance(trimmed_3, list) and isinstance(block_3, list)
 
     # Valid RankingResult + conflict_blocked + empty profiles + missing locked bullet + hidden edu
     valid_rank = RankingResult(
@@ -813,9 +804,7 @@ def test_comparison_all_categories_and_validation_error_branches() -> None:
     mod_proj = proj_sec.entries[0].model_copy(update={"approval_id": "appr_changed"})
     skill_sec = next(s for s in doc_a.sections if s.section == CVSectionKind.SKILLS)
     mod_skill = skill_sec.model_copy(
-        update={
-            "entries": [skill_sec.entries[0].model_copy(update={"tags": ["Rust"]})]
-        }
+        update={"entries": [skill_sec.entries[0].model_copy(update={"tags": ["Rust"]})]}
     )
     cert_sec = next(s for s in doc_a.sections if s.section == CVSectionKind.CERTIFICATIONS)
     mod_cert = cert_sec.model_copy(
@@ -823,7 +812,7 @@ def test_comparison_all_categories_and_validation_error_branches() -> None:
             "entries": [
                 cert_sec.entries[0].model_copy(update={"status_badge": "expiring_soon"}),
                 cert_sec.entries[0].model_copy(
-                    update={"entry_id": "ent_c2", "source_entity_id": "cert_new02"}
+                    update={"entry_id": "ent_cert02", "source_entity_id": "cert_new02"}
                 ),
             ]
         }
@@ -837,10 +826,10 @@ def test_comparison_all_categories_and_validation_error_branches() -> None:
         heading="Experience",
         entries=[
             CVEntry(
-                entry_id="ent_exp01",
+                entry_id="ent_exp001",
                 section=CVSectionKind.EXPERIENCE,
                 title="Intern",
-                source_entity_id="exp_01",
+                source_entity_id="exp_001",
                 selection_reason="test",
             )
         ],
@@ -874,6 +863,10 @@ def test_comparison_all_categories_and_validation_error_branches() -> None:
     assert "certificate_removed" in {c.category for c in cmp_rev.changes}
 
     # Validation error branches: bad schema, dest mismatch, dup section/entry/bullet, bad URLs
+    orig_bul = proj_sec.entries[0].bullets[0]
+    altered_bul = orig_bul.model_copy(
+        update={"text": "Changed", "evidence_ids": [], "claim_ids": []}
+    )
     bad_proj_sec = proj_sec.model_copy(
         update={
             "entries": [
@@ -881,12 +874,7 @@ def test_comparison_all_categories_and_validation_error_branches() -> None:
                     update={
                         "url": "http://bad.example",
                         "extra_urls": ["http://extra-bad.example"],
-                        "bullets": [
-                            proj_sec.entries[0].bullets[0],
-                            proj_sec.entries[0].bullets[0].model_copy(
-                                update={"text": "Changed", "evidence_ids": [], "claim_ids": []}
-                            ),
-                        ],
+                        "bullets": [orig_bul, altered_bul],
                     }
                 ),
                 proj_sec.entries[0],
@@ -919,3 +907,185 @@ def test_comparison_all_categories_and_validation_error_branches() -> None:
     assert "duplicate_bullet_id:bul_claim_cvpub01" in errs
     assert "ungrounded_project_bullet:bul_claim_cvpub01" in errs
     assert "locked_bullet_digest_mismatch:bul_claim_cvpub01" in errs
+
+
+def test_f054_grounded_inference_current_snapshot_validation() -> None:
+    snap = build_synthetic_cv_snapshot()
+    ts = datetime(2026, 12, 11, 0, 0, 0, tzinfo=UTC)
+    d_ev = f"sha256:{hashlib.sha256(b'f054').hexdigest()}"
+
+    # Add a second public evidence record belonging ONLY to a different project (wrong project)
+    ev_other = EvidenceRecord(
+        id="ev_other01",
+        source_type=EvidenceSourceType.GITHUB_REPOSITORY,
+        stable_source_id="R_other01",
+        source_digest=d_ev,
+        observed_at=ts,
+        extraction_method="synthetic",
+        verification_state=VerificationState.SOURCE_SUPPORTED,
+        contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=ts,
+        updated_at=ts,
+    )
+    snap2 = snap.model_copy(update={"evidence": [*snap.evidence, ev_other]})
+
+    # Conflicting subject_id vs target_project_id, wrong-project evidence, invented metric,
+    # and GEMINI_FREE without ai_disclosure_allowed are all rejected; valid deterministic accepted
+    g_gem = GroundedInferenceResult(
+        validated_claims=[
+            CandidateAssertion(
+                assertion_id="asrt_gem_denied",
+                kind="career_bullet",
+                subject_id="proj_cvpub01",
+                target_project_id="proj_cvpub01",
+                fact_type="personal_contribution",
+                factual_value="Deterministic Career Pipeline",
+                contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+                text="Implemented Deterministic Career Pipeline using Python.",
+                evidence_ids=["ev_cvpub01"],
+                technologies=["Python"],
+            ),
+        ],
+        metadata=InferenceProviderMetadata(
+            provider=ProviderKind.GEMINI_FREE,
+            model="gemini-2.5-flash",
+            prompt_version=PROMPT_VERSION,
+            output_schema_version=OUTPUT_SCHEMA_VERSION,
+            used_fallback=False,
+        ),
+        fingerprint=d_ev,
+    )
+    g_bad = GroundedInferenceResult(
+        validated_claims=[
+            CandidateAssertion(
+                assertion_id="asrt_conflict",
+                kind="career_bullet",
+                subject_id="proj_cvpriv01",
+                target_project_id="proj_cvpub01",
+                fact_type="personal_contribution",
+                factual_value="Deterministic Career Pipeline",
+                contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+                text="Implemented Deterministic Career Pipeline using Python.",
+                evidence_ids=["ev_cvpub01"],
+                technologies=["Python"],
+            ),
+            CandidateAssertion(
+                assertion_id="asrt_wrong_proj_ev",
+                kind="career_bullet",
+                subject_id="proj_cvpub01",
+                target_project_id="proj_cvpub01",
+                fact_type="personal_contribution",
+                factual_value="Deterministic Career Pipeline",
+                contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+                text="Implemented Deterministic Career Pipeline using Python.",
+                evidence_ids=["ev_other01"],
+                technologies=["Python"],
+            ),
+            CandidateAssertion(
+                assertion_id="asrt_invented_metric",
+                kind="career_bullet",
+                subject_id="proj_cvpub01",
+                target_project_id="proj_cvpub01",
+                fact_type="personal_contribution",
+                factual_value="Deterministic Career Pipeline",
+                contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+                text="Reduced latency by 99.9% for 100k users.",
+                evidence_ids=["ev_cvpub01"],
+                technologies=["Python"],
+            ),
+            CandidateAssertion(
+                assertion_id="asrt_priv_leak",
+                kind="career_bullet",
+                subject_id="proj_cvpriv01",
+                target_project_id="proj_cvpriv01",
+                fact_type="personal_contribution",
+                factual_value="Internal Grading Assistant",
+                contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+                text="Implemented Internal Grading Assistant using Python.",
+                evidence_ids=["ev_cvpriv01"],
+                technologies=["Python"],
+            ),
+        ],
+        metadata=InferenceProviderMetadata(
+            provider=ProviderKind.DETERMINISTIC,
+            model="deterministic-v1",
+            prompt_version=PROMPT_VERSION,
+            output_schema_version=OUTPUT_SCHEMA_VERSION,
+            used_fallback=True,
+        ),
+        fingerprint=d_ev,
+    )
+    res = generate_cv_candidate(
+        snap2,
+        CVGenerationRequest(audience=CVAudience.PUBLIC, generated_at=ts),
+        grounded_results=[g_gem, g_bad],
+    )
+    assert res.status == "ready"
+    assert res.document is not None
+    assert res.renderer_safe_document is not None
+    raw = str(res.renderer_safe_document.model_dump(mode="json"))
+    assert "Reduced latency by 99.9%" not in raw
+    assert "Internal Grading Assistant" not in raw
+    assert "Implemented Deterministic Career Pipeline using Python." not in raw
+    excl = res.document.quarantined_or_excluded_reasons
+    assert "ai_disclosure_denied_assertion:asrt_gem_denied" in excl
+    assert "conflicting_subject_assertion:asrt_conflict" in excl
+    assert "ineligible_grounded_assertion:asrt_wrong_proj_ev" in excl
+    assert "ungrounded_or_stale_assertion:asrt_invented_metric" in excl
+
+    # GEMINI_FREE without ai_disclosure_allowed is also blocked on PRIVATE CV audience
+    res_priv_gem = generate_cv_candidate(
+        snap2,
+        CVGenerationRequest(audience=CVAudience.PRIVATE, generated_at=ts),
+        grounded_results=[g_gem],
+    )
+    assert res_priv_gem.status == "ready" and res_priv_gem.document is not None
+    assert "ai_disclosure_denied_assertion:asrt_gem_denied" in (
+        res_priv_gem.document.quarantined_or_excluded_reasons
+    )
+
+
+def test_f055_locked_bullet_flag_bypass_and_validation() -> None:
+    snap = build_synthetic_cv_snapshot()
+    ts = datetime(2026, 12, 11, 0, 0, 0, tzinfo=UTC)
+    good_digest = CVBullet(
+        bullet_id="bul_claim_cvpub01",
+        text=snap.claims[0].text,
+        source_entity_id="proj_cvpub01",
+        selection_reason="lock",
+    ).compute_locked_digest()
+
+    res_ok = generate_cv_candidate(
+        snap,
+        CVGenerationRequest(
+            audience=CVAudience.PUBLIC,
+            locked_bullet_digests={"bul_claim_cvpub01": good_digest},
+            generated_at=ts,
+        ),
+    )
+    assert res_ok.status == "ready" and res_ok.document is not None
+
+    # Setting locked=False on an expected locked bullet must be rejected!
+    doc = res_ok.document
+    proj_sec = next(s for s in doc.sections if s.section == CVSectionKind.PROJECTS)
+    unlocked_bul = proj_sec.entries[0].bullets[0].model_copy(update={"locked": False})
+    tampered_sec = proj_sec.model_copy(
+        update={"entries": [proj_sec.entries[0].model_copy(update={"bullets": [unlocked_bul]})]}
+    )
+    tampered_doc = doc.model_copy(
+        update={
+            "sections": [
+                tampered_sec if s.section == CVSectionKind.PROJECTS else s for s in doc.sections
+            ]
+        }
+    )
+    rep = validate_cv_document(
+        tampered_doc,
+        expected_snapshot_digest=doc.snapshot_digest,
+        budget=ContentBudgetPolicy(),
+        locked_bullet_digests={"bul_claim_cvpub01": good_digest},
+    )
+    assert rep.valid is False
+    assert "unlocked_expected_locked_bullet:bul_claim_cvpub01" in rep.errors

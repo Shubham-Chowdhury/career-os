@@ -1,7 +1,7 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 011-A — CV CONTENT ENGINE REGRESSION, SECURITY AND PRODUCTION COVERAGE HARDENING`
+**Last Reviewed Prompt:** `PROMPT 011-B — CV ENGINE REGRESSION, GROUNDING INTEGRITY AND COVERAGE CLOSURE`
 **Current Phase:** `Phase 6A — T-601 Part 1 CV Content Generation` (**`T-504` & `CP-5` CLOUD VERIFIED (`CI #48`); `T-601 Part 1` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `T-601 Part 2` PENDING; `T-602` NOT STARTED; `CP-6` PENDING; `OQ-05` PENDING OWNER CV TEMPLATE INPUT**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
@@ -109,9 +109,11 @@
 
 - **Prompt 011 (`T-601` Part 1):** Implemented `src/careeros/cv/` (`models.py`, `eligibility.py`, `composition.py`, `tailoring.py`, `budget.py`, `comparison.py`, `validation.py`, `service.py`, `synthetic.py`), `careeros cv demo`, and Groups A–I tests.
 - **Hosted CI #49 (`030ac4878d62e9bc585f6c92496fe8c7b77a39f4`, FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50635269938` (Job `156242979182`) — Docker worker build, hash-verified install (`29` packages), `pip check`, and CLI smoke passed. Failed: Ruff lint (`F401` unused `CVAudience`), Ruff format (`comparison.py`, `composition.py`, `eligibility.py`, `tailoring.py`), mypy strict (`CVEntry.title` frozen mutation), pytest (`262 passed, 3 failed` in `37.03s`: frozen model mutation, `snap_less` cross-ref failure, and `tailoring` vs `budget` priority conflict), aggregate coverage (`94.90%` omitted `src/careeros/cv/*`), and `< 90%` CV module coverage (`budget.py` `45.59%`, `comparison.py` `70.53%`, `composition.py` `64.02%`, `eligibility.py` `82.38%`, `service.py` `77.97%`, `validation.py` `59.84%`).
-- **Prompt 011-A Hardening (`FIX-001`–`FIX-004`, `F-047`–`F-053`, `T-601` Part 1 `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION`):**
-  - Resolved Ruff lint/format (`FIX-001`, `FIX-002`), frozen `model_copy` test (`FIX-003`), and archived-project comparison fixture (`FIX-004`).
-  - Fixed `F-047` (effective priority reassignment after tailoring so budget preserves role-relevant projects), `F-048` (destination-aware `evaluate_claim_eligibility()`, `is_evidence_eligible_for_audience()`, `ProjectFeature` auth, grounded-inference skill/scope/evidence checks), `F-049` (added `src/careeros/cv/*` to `aggregate_coverage` in `.github/workflows/ci.yml`), `F-050` (trusted `owner_contact_policy` + profile `ApprovalRecord` default-deny contact disclosure), `F-051` (all renderer-visible string scanning & hardened `is_safe_https_url()`), `F-052` (unified `CertificateProcessingPolicy` 0.85/30d & `assess_certificate_lifecycle()`), `F-053` (hidden mandatory/locked section blocking, last-entry mandatory preservation, missing expected lock detection), and added `tests/test_cv_hardening_and_coverage.py`. Static review completed; hosted CI verification pending.
+- **Prompt 011-A Hardening (`FIX-001`–`FIX-004`, `F-047`–`F-053`):** Implemented effective priority tailoring/budgeting, destination-aware claim/feature/evidence checks, `src/careeros/cv/*` in `aggregate_coverage`, `owner_contact_policy`, visible-field scanning, `CertificateProcessingPolicy` unification, and mandatory/locked section protection.
+- **Hosted CI #50 (`acaff30246c994b23ad150b39408e291696c77a5`, FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50641643612` (Job `156262945787`) — Docker worker build, locked install (`29` packages), parity, strict mypy (`114` source files), CLI smoke, and `92.84%` aggregate protected coverage (`93%` overall) passed. Failed: Ruff lint (`2` errors: unused `CertificationRecord` `F401`, `setattr` `B010`), Ruff format (`2` files), pytest (`266 passed, 5 failed` in `25.65s`: stale claim approval after unlocking `claim_cvpub01`, invalid `ContentBudgetPolicy` `< 4` minimums, short `ach_01`/`ent_p1`/`exp_01` IDs), and `< 90%` CV module coverage (`budget.py` `40.60%`, `comparison.py` `78.95%`, `composition.py` `75.14%`, `eligibility.py` `89.32%`, `service.py` `85.00%`, `validation.py` `66.04%`).
+- **Prompt 011-B Closure (`FIX-001`–`FIX-008`, `F-054`, `F-055`, `T-601` Part 1 `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION`):**
+  - Resolved all Ruff lint/format errors (`FIX-001`, `FIX-002`) and all 5 pytest fixture failures (`FIX-003`–`FIX-008`: refreshed unlocked claim approvals, valid `>= 4` budget bounds, valid `StableId`/`CVEntry` IDs, and expanded branch coverage tests).
+  - Implemented `F-054` (current-snapshot grounding verification via `build_authoritative_fact_registry()` in `composition.py`, rejecting wrong-project evidence, conflicting `subject_id`/`target_project_id`, arbitrary/fabricated text, wrong `ContributionScope`, unauthorized tech, and `GEMINI_FREE` without `ai_disclosure_allowed`) and `F-055` (`validation.py` checks expected locked bullet presence, `locked=True`, and digest independently of the `locked` flag). Static review completed; hosted CI verification pending.
   - `T-601 Part 2` (Typst PDF & `python-docx` rendering) remains **PENDING**; `T-602` is **NOT STARTED**; `CP-6` is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**.
 
 ---
@@ -127,4 +129,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: Run `CareerOS Foundation CI` on `main` for `Prompt 011-A` (`T-601` Part 1 verification); await explicit owner authorisation for `Prompt 012` (`T-601` Part 2 PDF/DOCX rendering). `OQ-05` (owner CV template) and `T-801` (live `career-vault` & credentials) remain pending.**
+**Next: Run `CareerOS Foundation CI` on `main` for `Prompt 011-B` (`T-601` Part 1 verification); await explicit owner authorisation for `Prompt 012` (`T-601` Part 2 PDF/DOCX rendering). `OQ-05` (owner CV template) and `T-801` (live `career-vault` & credentials) remain pending.**

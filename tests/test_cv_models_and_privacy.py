@@ -28,6 +28,10 @@ from careeros.knowledge.enums import (
 from careeros.knowledge.privacy import record_content_digest
 
 
+def _attempt_frozen_mutation(target: object, field_name: str, value: object) -> None:
+    setattr(target, field_name, value)
+
+
 def test_group_a_models_validation_and_timestamp_independent_digest() -> None:
     ts1 = datetime(2026, 12, 11, 0, 0, 0, tzinfo=UTC)
     ts2 = ts1 + timedelta(hours=6)
@@ -67,14 +71,12 @@ def test_group_a_models_validation_and_timestamp_independent_digest() -> None:
     bad_sec = res1.document.sections[0].model_copy(
         update={"entries": [bad_entry, *res1.document.sections[0].entries[1:]]}
     )
-    mutated = res1.document.model_copy(
-        update={"sections": [bad_sec, *res1.document.sections[1:]]}
-    )
+    mutated = res1.document.model_copy(update={"sections": [bad_sec, *res1.document.sections[1:]]})
     assert res1.document.verify_semantic_digest() is True
     assert mutated.verify_semantic_digest() is False
     assert res1.document.sections[0].entries[0].title != "Tampered Title"
     with pytest.raises(ValidationError):
-        setattr(res1.document.sections[0].entries[0], "title", "Cannot Mutate")
+        _attempt_frozen_mutation(res1.document.sections[0].entries[0], "title", "Cannot Mutate")
 
     # Renderer-safe projection strips internal IDs and audit fields
     assert res1.renderer_safe_document is not None

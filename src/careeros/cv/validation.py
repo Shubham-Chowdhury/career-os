@@ -10,6 +10,7 @@ from careeros.cv.models import (
     CV_SCHEMA_VERSION,
     ContentBudgetPolicy,
     CVAudience,
+    CVBullet,
     CVBulletView,
     CVContentDocument,
     CVEntryView,
@@ -108,6 +109,7 @@ def validate_cv_document(
 
     seen_entries: set[str] = set()
     seen_bullets: set[str] = set()
+    bullets_by_id: dict[str, CVBullet] = {}
     seen_sections: set[CVSectionKind] = set()
     lock_map = locked_bullet_digests or {}
 
@@ -143,7 +145,8 @@ def validate_cv_document(
                 if bul.bullet_id in seen_bullets:
                     errors.append(f"duplicate_bullet_id:{bul.bullet_id}")
                 seen_bullets.add(bul.bullet_id)
-                if bul.locked and bul.bullet_id in lock_map:
+                bullets_by_id.setdefault(bul.bullet_id, bul)
+                if bul.bullet_id in lock_map:
                     if bul.compute_locked_digest() != lock_map[bul.bullet_id]:
                         errors.append(f"locked_bullet_digest_mismatch:{bul.bullet_id}")
                 if sec.section == CVSectionKind.PROJECTS and not bul.evidence_ids:
@@ -151,9 +154,15 @@ def validate_cv_document(
                         errors.append(f"ungrounded_project_bullet:{bul.bullet_id}")
                 _scan_visible_text(bul.text, label=f"bullet:{bul.bullet_id}", errors=errors)
 
-    for expected_bid in lock_map:
-        if expected_bid not in seen_bullets:
+    for expected_bid, expected_digest in lock_map.items():
+        matched_bul = bullets_by_id.get(expected_bid)
+        if matched_bul is None:
             errors.append(f"missing_expected_locked_bullet:{expected_bid}")
+        else:
+            if not matched_bul.locked:
+                errors.append(f"unlocked_expected_locked_bullet:{expected_bid}")
+            if matched_bul.compute_locked_digest() != expected_digest:
+                errors.append(f"locked_bullet_digest_mismatch:{expected_bid}")
 
     if estimate_content_lines(doc.sections) > budget.max_estimated_lines:
         errors.append("content_exceeds_estimated_line_budget")
