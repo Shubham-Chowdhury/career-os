@@ -54,7 +54,7 @@ def select_featured_projects(
     bool,
     bool,
 ]:
-    """Select featured projects deterministically with strict constraint & conflict handling."""
+    """Select featured projects deterministically with pins-first reconciliation & 5-pp policy."""
     conflicts: list[str] = []
     elig_by_id = {d.project_id: d for d in eligibility_decisions}
     eligible_ids = [d.project_id for d in eligibility_decisions if d.eligible]
@@ -116,9 +116,7 @@ def select_featured_projects(
             reasons = list(dec.reason_codes)
             if pid in conflicted_pin_ids:
                 reasons.append(RankingReasonCode.CONFLICTING_PREFERENCE)
-            elif not dec.eligible:
-                pass
-            else:
+            elif dec.eligible:
                 reasons.extend(scores[pid].reason_codes)
             blocked_decisions.append(
                 SelectionDecision(
@@ -158,17 +156,19 @@ def select_featured_projects(
             eligible_incumbents.append(inc)
     eligible_incumbents.sort(key=lambda pid: rank_pos[pid])
 
-    # Reconcile mandatory capacity & stack diversity on incumbents BEFORE hysteresis
-    active: list[str] = []
-    incumbent_constraint_dropped: set[str] = set()
-    for inc in eligible_incumbents:
-        if inc in pin_set and len(active) < policy.featured_limit:
-            active.append(inc)
+    # R-010: Resolve all eligible owner pins FIRST (they count toward stack occupancy).
+    active: list[str] = list(ordered_pins)
+    incumbent_set = set(dedup_incumbents)
+    added_pins: set[str] = {pid for pid in ordered_pins if pid not in incumbent_set}
+
+    # Reconcile non-pinned eligible incumbents against remaining capacity and stack diversity.
+    capacity_dropped_incumbents: set[str] = set()
+    diversity_dropped_incumbents: set[str] = set()
     for inc in eligible_incumbents:
         if inc in pin_set:
             continue
         if len(active) >= policy.featured_limit:
-            incumbent_constraint_dropped.add(inc)
+            capacity_dropped_incumbents.add(inc)
             continue
         if _stack_allows(
             inc,
@@ -179,20 +179,20 @@ def select_featured_projects(
         ):
             active.append(inc)
         else:
-            incumbent_constraint_dropped.add(inc)
+            diversity_dropped_incumbents.add(inc)
 
     active_set = set(active)
     challengers = [
         pid for pid in eligible_ranked if pid not in suppressed_ids and pid not in active_set
     ]
 
-    diversity_rejected: set[str] = set(incumbent_constraint_dropped)
+    diversity_rejected: set[str] = set(diversity_dropped_incumbents)
     added_vacant: set[str] = set()
     added_replaced: set[str] = set()
     replaced_out: set[str] = set()
     retained_below_margin: set[str] = set()
 
-    # 1. Fill vacant slots first (no 5-pp margin required)
+    # 1. Fill remaining vacant slots (no 5-pp margin required)
     remaining_challengers: list[str] = []
     for cand in challengers:
         if len(active) < policy.featured_limit:
@@ -211,7 +211,7 @@ def select_featured_projects(
         else:
             remaining_challengers.append(cand)
 
-    # 2. Evaluate all feasible non-pinned victims for each challenger (lowest-ranked feasible first)
+    # 2. Apply 5-pp hysteresis only after mandatory pin & diversity constraints are satisfied
     for cand in remaining_challengers:
         non_pinned_active = sorted(
             [pid for pid in active if pid not in pin_set],
@@ -234,7 +234,7 @@ def select_featured_projects(
             ):
                 continue
             margin_bp = scores[cand].total_score_bp - scores[victim].total_score_bp
-            if cand in pin_set or margin_bp >= policy.replacement_threshold_bp:
+            if margin_bp >= policy.replacement_threshold_bp:
                 chosen_victim = victim
                 break
             saw_margin_block = True
@@ -252,7 +252,6 @@ def select_featured_projects(
 
     selected_featured = sorted(active, key=lambda pid: rank_pos[pid])
     selected_set = set(selected_featured)
-    incumbent_set = set(dedup_incumbents)
 
     retained_incumbents = [pid for pid in selected_featured if pid in incumbent_set]
     added_ids = [pid for pid in selected_featured if pid not in incumbent_set]
@@ -282,7 +281,9 @@ def select_featured_projects(
             if pid in pin_set:
                 reasons.append(RankingReasonCode.PINNED_BY_OWNER)
             role_val: Literal["featured", "retained_incumbent", "replacement_added"]
-            if pid in added_vacant:
+            if pid in added_pins:
+                role_val = "replacement_added" if incumbent_set else "featured"
+            elif pid in added_vacant:
                 role_val = "replacement_added" if incumbent_set else "featured"
                 reasons.append(
                     RankingReasonCode.VACANT_SLOT_FILLED
@@ -310,6 +311,18 @@ def select_featured_projects(
             )
         elif pid in replaced_out:
             reasons.append(RankingReasonCode.REPLACED_HIGHER_SCORE)
+            decisions.append(
+                SelectionDecision(
+                    project_id=pid,
+                    selected=False,
+                    role="replaced_out",
+                    reason_codes=reasons,
+                    score=sc,
+                )
+            )
+        elif pid in capacity_dropped_incumbents:
+            # Displaced by owner-forced pin capacity without falsely claiming REPLACED_HIGHER_SCORE
+            reasons.append(RankingReasonCode.PINNED_BY_OWNER)
             decisions.append(
                 SelectionDecision(
                     project_id=pid,

@@ -64,7 +64,9 @@ def test_group_a_b_default_and_custom_weights_validation() -> None:
     with pytest.raises(ValidationError):
         ScoringWeights.model_validate({"weights": bad_extra})
 
-    bad_bool: dict[object, object] = dict(DEFAULT_SCORING_WEIGHTS)
+    bad_bool: dict[ScoringDimension, object] = {
+        key: value for key, value in DEFAULT_SCORING_WEIGHTS.items()
+    }
     bad_bool[ScoringDimension.DOCUMENTATION] = True
     with pytest.raises(ValidationError):
         ScoringWeights.model_validate({"weights": bad_bool})

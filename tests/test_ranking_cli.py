@@ -17,10 +17,15 @@ def test_group_r_cli_ranking_demo_and_error() -> None:
     assert payload["status"] == "ok"
     assert payload["synthetic_demo"] is True
     assert payload["advisory_only"] is True
-    assert "proj_priv_pin" in payload["privacy_blocked_ids"]
+    assert "proj_priv_nopin" in payload["privacy_blocked_ids"]
     assert "proj_dup_b" in payload["duplicate_suppressed_ids"]
     assert "proj_inc_keep" in payload["retained_incumbent_ids"]
     assert "proj_inc_drop" in payload["removed_project_ids"]
+    assert payload["conflict_scenario"]["conflict_blocked"] is True
+    assert payload["conflict_scenario"]["selected_featured_ids"] == []
+    pub_conf = payload["conflict_scenario"]["public_projection"]
+    assert pub_conf["status"] == "blocked_conflict"
+    assert pub_conf["featured_projects"] == []
     assert "Secret Private Repo" not in out.getvalue()
 
     out_bad = StringIO()

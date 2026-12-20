@@ -159,7 +159,11 @@ def build_public_ranking_projection(
     blocked_repository_node_ids: frozenset[str] = frozenset(),
 ) -> PublicRankingProjection:
     """Build strict allowlisted public projection from approved projects only."""
-    if result.conflict_blocked:
+    public_destinations = {
+        PublicationDestination.PUBLIC_PORTFOLIO,
+        PublicationDestination.PUBLIC_CV,
+    }
+    if result.destination not in public_destinations or result.conflict_blocked:
         return PublicRankingProjection(
             destination=result.destination,
             evaluated_at=result.evaluated_at,
@@ -167,7 +171,15 @@ def build_public_ranking_projection(
             status="blocked_conflict",
             featured_projects=[],
         )
-    if result.incomplete:
+    if result.incomplete or result.snapshot_digest != snapshot.compute_digest():
+        return PublicRankingProjection(
+            destination=result.destination,
+            evaluated_at=result.evaluated_at,
+            policy_version=policy_version,
+            status="blocked_incomplete",
+            featured_projects=[],
+        )
+    if len(set(result.selected_featured_ids)) != len(result.selected_featured_ids):
         return PublicRankingProjection(
             destination=result.destination,
             evaluated_at=result.evaluated_at,
@@ -199,14 +211,20 @@ def build_public_ranking_projection(
         title = approved_titles.get(pid)
         score = result.scores.get(pid)
         dec = sel_by_id.get(pid)
-        if title is None or score is None:
-            continue
+        if title is None or score is None or dec is None or not dec.selected:
+            return PublicRankingProjection(
+                destination=result.destination,
+                evaluated_at=result.evaluated_at,
+                policy_version=policy_version,
+                status="blocked_incomplete",
+                featured_projects=[],
+            )
         featured.append(
             PublicFeaturedProject(
                 project_id=pid,
                 public_title=title,
                 total_score=score.total_score,
-                reason_codes=list(dec.reason_codes) if dec is not None else [],
+                reason_codes=list(dec.reason_codes),
             )
         )
 
@@ -388,10 +406,10 @@ def run_synthetic_ranking_demo() -> dict[str, object]:
             updated_at=ts,
         ),
         ProjectRecord(
-            id="proj_priv_pin",
+            id="proj_priv_nopin",
             title="Secret Private Repo",
             repo_ids=["repo_d06"],
-            pinned=True,
+            pinned=False,
             privacy_tier=PrivacyClassification.PRIVATE,
             provenance=ProvenanceSource.OWNER_MANUAL,
             created_at=ts,
@@ -445,6 +463,24 @@ def run_synthetic_ranking_demo() -> dict[str, object]:
         incumbent_featured_ids=["proj_inc_keep", "proj_inc_drop"],
         evaluation_time=ts,
     )
+
+    # Scenario B: separate synthetic snapshot demonstrating private-pin conflict blocking
+    conflict_snap = snap.model_copy(
+        update={
+            "projects": [
+                p.model_copy(update={"pinned": True}) if p.id == "proj_priv_nopin" else p
+                for p in projects
+            ]
+        }
+    )
+    res_conflict = rank_and_select_projects(
+        conflict_snap,
+        policy=policy,
+        incumbent_featured_ids=["proj_inc_keep", "proj_inc_drop"],
+        evaluation_time=ts,
+    )
+    pub_conflict = build_public_ranking_projection(res_conflict, conflict_snap)
+
     return {
         "status": "ok",
         "synthetic_demo": True,
@@ -461,4 +497,9 @@ def run_synthetic_ranking_demo() -> dict[str, object]:
             for s in res.similarity_assessments
             if s.is_duplicate and s.suppressed_project_id is not None
         ],
+        "conflict_scenario": {
+            "conflict_blocked": res_conflict.conflict_blocked,
+            "selected_featured_ids": res_conflict.selected_featured_ids,
+            "public_projection": pub_conflict.model_dump(mode="json"),
+        },
     }

@@ -85,6 +85,37 @@ def test_group_j_readme_similarity_and_stack_non_equivalence() -> None:
     )
     assert ex_budget is True
 
+    # R-014: A (no group), B (group_x, similar to A), C (group_x, NOT similar to A)
+    # B is group_x rep -> C suppressed by group_id; A suppresses B by README -> C stays suppressed
+    vecs_grp = {
+        "proj_ga01": ProjectFeatureVector(
+            project_id="proj_ga01",
+            updated_at=ts,
+            group_id=None,
+            readme_tokens=["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10"],
+            evidence_completeness=1.0,
+        ),
+        "proj_gb01": ProjectFeatureVector(
+            project_id="proj_gb01",
+            updated_at=ts,
+            group_id="grp_x",
+            readme_tokens=["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t11"],
+            evidence_completeness=1.0,
+        ),
+        "proj_gc01": ProjectFeatureVector(
+            project_id="proj_gc01",
+            updated_at=ts,
+            group_id="grp_x",
+            readme_tokens=["unrelated", "tokens", "completely", "different"],
+            evidence_completeness=1.0,
+        ),
+    }
+    _, sup_grp, ex_grp = assess_project_duplicates(
+        ["proj_ga01", "proj_gb01", "proj_gc01"], vecs_grp, similarity_threshold=0.80
+    )
+    assert ex_grp is False
+    assert sup_grp == {"proj_gb01", "proj_gc01"}
+
 
 def test_group_q_ndcg_at_4_and_replacement_churn() -> None:
     assert compute_ndcg_at_k([], {"proj_a001": 3.0}) == 0.0

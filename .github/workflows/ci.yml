@@ -212,7 +212,8 @@ jobs:
           assert len(rank_data["selected_featured_ids"]) == 2, rank_data
           assert "proj_inc_keep" in rank_data["retained_incumbent_ids"], rank_data
           assert "proj_dup_b" in rank_data["duplicate_suppressed_ids"], rank_data
-          assert "proj_priv_pin" in rank_data["privacy_blocked_ids"], rank_data
+          assert "proj_priv_nopin" in rank_data["privacy_blocked_ids"], rank_data
+          assert rank_data["conflict_scenario"]["conflict_blocked"] is True, rank_data
           '
           careeros check-due \
             --now "2026-12-17T02:00:00Z" \

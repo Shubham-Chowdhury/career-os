@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-20
-**Last Reviewed Prompt:** `PROMPT 009-A — PROJECT RANKING ENGINE: PRODUCTION HARDENING AND CI RECOVERY`
-**Current Phase:** `Phase 5 — MOD-05 Project Ranking & Decision Engine (T-503)` (**`CI #40` FAILED on Ruff Lint, 6 Mypy Errors, 4 Pytest Failures & Per-Module Coverage; `009-A` `FIX-001`–`FIX-004` & `R-001`–`R-009` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `T-504` & `CP-5` PENDING**)
+**Last Reviewed Prompt:** `PROMPT 009-B — RANKING ENGINE FINAL CORRECTNESS AND CLOUD QUALITY GATES`
+**Current Phase:** `Phase 5 — MOD-05 Project Ranking & Decision Engine (T-503)` (**`CI #41` FAILED on 1 Ruff Format, 1 Mypy, 1 Pytest, CLI Smoke & `features.py` Coverage; `009-B` `FIX-001`–`FIX-004` & `R-010`–`R-014` IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION; `T-504` & `CP-5` PENDING**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -84,12 +84,14 @@
 
 ## 2E. Project Ranking & Decision Engine (`T-503`, `MOD-05`)
 
-- **Hosted CI #40 (`e221baaebbeb76956133803938018a8213089e56`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50601784325 (Job `156138182262`) — `23` hash-locked packages verified, Docker worker build passed, Ruff format passed (`87` files), `94%` overall coverage, `94.03%` aggregate protected coverage. Failed on: `1` Ruff lint error (`ScoringDimension`), `6` strict mypy errors (`features.py:113`, `test_ranking_models.py:68,95`, `test_ranking_eligibility.py:187`, `service.py:131`, `test_ranking_selection.py:352,354`), `4` pytest failures (`241 passed, 4 failed` in `17.05s`), per-module coverage `< 90%` (`features.py` `82.75%`, `scoring.py` `86.93%`, `service.py` `85.37%`), and `careeros ranking demo` CLI smoke failure.
-- **Prompt 009-A (`FIX-001`–`FIX-004` & `R-001`–`R-009`, IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION):**
-  - `FIX-001`–`FIX-002` & `FIX-004`: Removed unused `ScoringDimension`, fixed `features.py` variable narrowing, removed unused `type: ignore`s in `test_ranking_models.py`, replaced `CV_PDF` with `PUBLIC_CV`, and replaced `snapshot.content_digest()` with `snapshot.compute_digest()` in `service.py` and `test_ranking_selection.py`.
-  - `FIX-003` & `R-005` & `R-008`: Implemented scoped canonical evidence deduplication with `alias_to_canonical`, strict project-owned & commit-SHA-matched provenance (preventing shared-skill cross-project leakage), trusted README-only tokenization, and conservative multi-repo commit/fork aggregation (`features.py`).
-  - `R-001`, `R-002`, `R-003` & `R-007`: Reconciled incumbent diversity/capacity BEFORE hysteresis, evaluated all feasible non-pinned replacement victims, blocked conflicting pinned configurations (`conflict_blocked=True`), and enforced non-transitive duplicate suppression with bounded comparison budgets (`selection.py`, `similarity.py`).
-  - `R-004` & `R-009`: Classified `RankingResult` as `internal_only=True`, added allowlisted `PublicRankingProjection` (`build_public_ranking_projection()`), and sanitized `RankingError` in `_effective_policy`. Added regression/coverage tests across `tests/test_ranking_*.py`. `T-504` and `CP-5` remain pending.
+- **Hosted CI #41 (`2a43b9d915869c965a99480ba4eb95bfccd2b788`, FAILED):** https://github.com/Shubham-Chowdhury/career-os/actions/runs/50604236805 (Job `156145844057`) — Docker worker build, hash-verified install, parity (`23` packages), Ruff lint, `94%` overall coverage, and `94.43%` aggregate protected coverage passed; `7/8` ranking modules `>= 90%` (`eligibility.py` `91.76%`, `metrics.py` `100.00%`, `models.py` `95.47%`, `scoring.py` `92.16%`, `selection.py` `93.63%`, `service.py` `94.55%`, `similarity.py` `100.00%`). Failed on: `1` Ruff format (`test_ranking_selection.py`), `1` strict mypy (`test_ranking_models.py:67`), `1` pytest (`246 passed, 1 failed` in `25.19s`: `test_group_r_cli_ranking_demo_and_error`), installed CLI smoke (`proj_priv_pin` conflict), and `features.py` coverage (`87.47%`).
+- **Prompt 009-B (`FIX-001`–`FIX-004` & `R-010`–`R-014`, IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION):**
+  - `FIX-001`–`FIX-002`: Applied single-line Ruff assertion format in `tests/test_ranking_selection.py` and typed `bad_bool: dict[ScoringDimension, object]` in `tests/test_ranking_models.py`.
+  - `FIX-003`: Separated `run_synthetic_ranking_demo()` into Scenario A (valid ranking with non-pinned private project `proj_priv_nopin`) and Scenario B (private-pin conflict returning `conflict_blocked=True`, empty `selected_featured_ids`, and `status="blocked_conflict"`).
+  - `R-010` (`selection.py`): Resolved eligible owner pins BEFORE ordinary incumbent reconciliation, counting pins toward stack occupancy and preventing non-pinned additions when pinned occupancy fills the stack.
+  - `R-011` (`service.py`): Hardened `build_public_ranking_projection()` to reject stale `snapshot_digest`, non-public destinations, duplicate selected IDs, missing scores, and inconsistent decisions (`blocked_incomplete` / `blocked_conflict`).
+  - `R-012`–`R-013` & `FIX-004` (`features.py`): Enforced full semantic-equivalence aliasing with pre-cap conflict detection, exact linked repository node-ID set comparison for multi-repo contribution aggregation, explicit `_KNOWN_TEST_STATUSES` checks, and added branch coverage tests for `features.py`.
+  - `R-014` (`similarity.py`): Separated explicit `group_id` representative selection globally before non-transitive pairwise README similarity. `T-504` and `CP-5` remain pending.
 
 ---
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
 
@@ -37,7 +38,21 @@ _ALLOWED_QUALITY_CFG = frozenset({"linter", "type_checker", "formatter", "error_
 _ALLOWED_USEFULNESS = frozenset({"cli_entrypoint", "library_utility", "web_app", "documented_use"})
 _ALLOWED_README_SECTIONS = frozenset({"overview", "setup", "usage", "architecture"})
 _MAX_README_CHARS = 8_000
-_AliasKey = tuple[str, ProvenanceSource, str, VerificationState]
+_KNOWN_TEST_STATUSES = frozenset(
+    {"pass", "passed", "passing", "success", "fail", "failed", "failing", "error"}
+)
+_SemanticKey = tuple[
+    str,
+    ProvenanceSource,
+    str,
+    VerificationState,
+    ContributionScope,
+    EvidenceSourceType,
+    str,
+    str,
+    str,
+    str,
+]
 
 
 def _parse_int(raw: str | None, *, min_val: int = 0, max_val: int = 1_000_000) -> int | None:
@@ -98,6 +113,22 @@ def _matches_commit_provenance(
     return ev.source_commit_sha.lower() == repo.last_commit_sha.lower()
 
 
+def _semantic_alias_key(ev: EvidenceRecord) -> _SemanticKey:
+    mf_json = json.dumps(ev.manifest_facts, sort_keys=True, separators=(",", ":"))
+    return (
+        ev.source_digest,
+        ev.provenance,
+        ev.stable_source_id,
+        ev.verification_state,
+        ev.contribution_scope,
+        ev.source_type,
+        (ev.source_path or "").strip(),
+        (ev.source_commit_sha or "").lower(),
+        ev.source_file_digest or "",
+        mf_json,
+    )
+
+
 def _collect_project_evidence(
     project: ProjectRecord,
     snapshot: KnowledgeSnapshot,
@@ -106,7 +137,7 @@ def _collect_project_evidence(
     max_evidence: int,
     evaluation_time: datetime | None,
 ) -> tuple[list[EvidenceRecord], dict[str, str]]:
-    """Collect project-owned eligible evidence with deterministic scoped alias mapping."""
+    """Collect project-owned eligible evidence with conservative semantic aliasing."""
     repos_by_node = {r.github_node_id: r for r in repos}
     owned_records: list[EvidenceRecord] = []
     for raw_ev in sorted(snapshot.evidence, key=lambda e: e.id):
@@ -118,38 +149,29 @@ def _collect_project_evidence(
             continue
         owned_records.append(raw_ev)
 
-    canonical_by_key: dict[_AliasKey, EvidenceRecord] = {}
-    seen_digests: set[str] = set()
-    conflicting_digests: set[str] = set()
+    # Detect semantic conflicts across ALL owned records BEFORE applying max_evidence cap
+    digest_keys: dict[str, set[_SemanticKey]] = {}
+    for ev in owned_records:
+        digest_keys.setdefault(ev.source_digest, set()).add(_semantic_alias_key(ev))
+    conflicting_digests = {d for d, keys in digest_keys.items() if len(keys) > 1}
+
+    canonical_by_key: dict[_SemanticKey, EvidenceRecord] = {}
     selected: list[EvidenceRecord] = []
     alias_to_canonical: dict[str, str] = {}
 
     for ev in owned_records:
-        key: _AliasKey = (
-            ev.source_digest,
-            ev.provenance,
-            ev.stable_source_id,
-            ev.verification_state,
-        )
+        if ev.source_digest in conflicting_digests:
+            continue
+        key = _semantic_alias_key(ev)
         if key in canonical_by_key:
             canon = canonical_by_key[key]
             alias_to_canonical[ev.id] = canon.id
             continue
-        if ev.source_digest in seen_digests:
-            # Conflicting provenance/ownership/verification for same digest -> conservative skip
-            conflicting_digests.add(ev.source_digest)
-            continue
         if len(selected) >= max_evidence:
             continue
-        seen_digests.add(ev.source_digest)
         canonical_by_key[key] = ev
         alias_to_canonical[ev.id] = ev.id
         selected.append(ev)
-
-    if conflicting_digests:
-        selected = [e for e in selected if e.source_digest not in conflicting_digests]
-        valid_ids = {e.id for e in selected}
-        alias_to_canonical = {k: v for k, v in alias_to_canonical.items() if v in valid_ids}
 
     return selected, alias_to_canonical
 
@@ -245,8 +267,11 @@ def extract_project_features(
     fork_diffs_by_node: dict[str, int] = {}
     non_fork_diffs: list[int] = []
 
+    expected_repo_nodes = {r.github_node_id for r in repos}
     repo_commit_counts: dict[str, tuple[int, int]] = {}
+    conflicting_commit_repos: set[str] = set()
     single_repo_share: int | None = None
+    conflicting_single_share = False
 
     for ev in evidence:
         mf = ev.manifest_facts
@@ -255,7 +280,8 @@ def extract_project_features(
         if mf.get("quality_checks_passed", "").lower() == "true":
             quality_verified = True
         usefulness.update(_parse_csv_tokens(mf.get("usefulness_signals"), _ALLOWED_USEFULNESS))
-        if mf.get("has_tests", "").lower() == "true" or "test_status" in mf:
+        test_st = mf.get("test_status", "").strip().lower()
+        if mf.get("has_tests", "").lower() == "true" or test_st in _KNOWN_TEST_STATUSES:
             has_tests = True
         if mf.get("has_ci", "").lower() == "true":
             has_ci = True
@@ -297,15 +323,25 @@ def extract_project_features(
                 span_val if commit_span_days is None else max(commit_span_days, span_val)
             )
 
-        if ev.contribution_scope == ContributionScope.INDIVIDUAL_CONTRIBUTION:
+        if (
+            ev.contribution_scope == ContributionScope.INDIVIDUAL_CONTRIBUTION
+            and ev.stable_source_id in expected_repo_nodes
+        ):
             owner_c = _parse_int(mf.get("owner_commits"), min_val=0)
             total_c = _parse_int(mf.get("total_commits"), min_val=1)
             if owner_c is not None and total_c is not None and owner_c <= total_c:
-                repo_commit_counts[ev.stable_source_id] = (owner_c, total_c)
-            elif len(repos) <= 1:
+                prev_pair = repo_commit_counts.get(ev.stable_source_id)
+                if prev_pair is not None and prev_pair != (owner_c, total_c):
+                    conflicting_commit_repos.add(ev.stable_source_id)
+                else:
+                    repo_commit_counts[ev.stable_source_id] = (owner_c, total_c)
+            elif len(expected_repo_nodes) == 1:
                 share_val = _parse_int(mf.get("owner_commit_share_pct"), min_val=0, max_val=100)
                 if share_val is not None:
-                    single_repo_share = share_val
+                    if single_repo_share is not None and single_repo_share != share_val:
+                        conflicting_single_share = True
+                    else:
+                        single_repo_share = share_val
 
     original_diff_pct: int | None = None
     if fork_node_ids:
@@ -316,22 +352,20 @@ def extract_project_features(
 
     has_indiv_attr = False
     indiv_share: int | None = None
-    if len(repos) > 1:
-        if len(repo_commit_counts) == len(repos):
+    if not conflicting_commit_repos and expected_repo_nodes:
+        if set(repo_commit_counts.keys()) == expected_repo_nodes:
             sum_owner = sum(o for o, _ in repo_commit_counts.values())
             sum_total = sum(t for _, t in repo_commit_counts.values())
             if sum_total > 0:
                 has_indiv_attr = True
                 indiv_share = (sum_owner * 100) // sum_total
-    elif repo_commit_counts:
-        sum_owner = sum(o for o, _ in repo_commit_counts.values())
-        sum_total = sum(t for _, t in repo_commit_counts.values())
-        if sum_total > 0:
+        elif (
+            len(expected_repo_nodes) == 1
+            and single_repo_share is not None
+            and not conflicting_single_share
+        ):
             has_indiv_attr = True
-            indiv_share = (sum_owner * 100) // sum_total
-    elif single_repo_share is not None:
-        has_indiv_attr = True
-        indiv_share = single_repo_share
+            indiv_share = single_repo_share
 
     missing_signals: list[str] = []
     observed_dimensions = 0

@@ -286,3 +286,152 @@ def test_r005_r008_provenance_readme_multirepo_and_invalid_metadata() -> None:
     assert fv_inc.has_individual_attribution is False
     assert fv_inc.individual_commit_share_pct is None
     assert fv_inc.original_diff_pct is None
+
+
+def test_r012_r013_and_features_coverage_branches() -> None:
+    ts = datetime(2026, 12, 20, 0, 0, 0, tzinfo=UTC)
+    repo = RepositoryRecord(
+        id="repo_cov01",
+        github_node_id="R_kgDOCov01",
+        name="cov-repo",
+        visibility="public",
+        default_branch="main",
+        last_commit_sha="aaaa1111bbbb2222cccc",
+        languages={},
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=ts,
+        updated_at=ts,
+    )
+    proj = ProjectRecord(
+        id="proj_cov01",
+        title="Coverage Project",
+        repo_ids=["repo_cov01"],
+        skill_ids=["skill_cov01"],
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=ts,
+        updated_at=ts,
+    )
+    # Contradictory duplicate digest beyond max_evidence_per_project=1 must still be excluded
+    ev_01 = EvidenceRecord(
+        id="ev_cov01",
+        source_type=EvidenceSourceType.GITHUB_REPOSITORY,
+        stable_source_id="R_kgDOCov01",
+        source_digest=_dig("cov01"),
+        observed_at=ts,
+        extraction_method="static_ast",
+        verification_state=VerificationState.SOURCE_SUPPORTED,
+        contribution_scope=ContributionScope.INDIVIDUAL_CONTRIBUTION,
+        release_tag="v1.0.0",
+        manifest_facts={
+            "test_status": "failed",
+            "original_diff_pct": "90",
+            "owner_commits": "10",
+            "total_commits": "20",
+        },
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=ts,
+        updated_at=ts,
+    )
+    ev_02_ok = ev_01.model_copy(
+        update={
+            "id": "ev_cov02",
+            "source_digest": _dig("cov02"),
+            "release_tag": None,
+            "manifest_facts": {
+                "test_status": "unknown_status",
+                "owner_commits": "10",
+                "total_commits": "20",
+            },
+        }
+    )
+    ev_03_conflict_beyond_cap = ev_01.model_copy(
+        update={
+            "id": "ev_cov03",
+            "contribution_scope": ContributionScope.PROJECT_IMPLEMENTATION,
+        }
+    )
+    ev_archived = ev_01.model_copy(
+        update={"id": "ev_arch01", "source_digest": _dig("arch"), "archived": True}
+    )
+    ev_private = ev_01.model_copy(
+        update={
+            "id": "ev_priv01",
+            "source_digest": _dig("priv"),
+            "privacy_tier": PrivacyClassification.PRIVATE,
+        }
+    )
+    ev_proj_level = ev_02_ok.model_copy(
+        update={
+            "id": "ev_proj01",
+            "stable_source_id": "proj_cov01",
+            "source_digest": _dig("projlvl"),
+            "manifest_facts": {"owner_commits": "50", "total_commits": "100"},
+        }
+    )
+    skill = SkillRecord(
+        id="skill_cov01",
+        name="Go",
+        category="language",
+        evidence_ids=["ev_cov02"],
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=ts,
+        updated_at=ts,
+    )
+    snap_conflict = KnowledgeSnapshot(
+        repositories=[repo],
+        projects=[proj],
+        skills=[skill],
+        evidence=[ev_01, ev_02_ok, ev_03_conflict_beyond_cap, ev_archived, ev_private],
+    )
+    # Conflict between ev_cov01 and ev_cov03 excludes ev_cov01 even with max_evidence=1
+    fv_c = extract_project_features(
+        proj, snap_conflict, max_evidence_per_project=1, evaluation_time=ts
+    )
+    assert "ev_cov01" not in fv_c.evidence_ids
+    assert fv_c.primary_stack == "go"
+    assert fv_c.has_tests is False  # unknown_status does not establish tests
+
+    # test_status="failed" sets has_tests=True without quality_checks_verified=True;
+    # non-fork original_diff_pct and release_tag are captured
+    snap_ok = KnowledgeSnapshot(
+        repositories=[repo],
+        projects=[proj],
+        skills=[skill],
+        evidence=[ev_01],
+    )
+    fv_ok = extract_project_features(proj, snap_ok, evaluation_time=ts)
+    assert fv_ok.has_tests is True
+    assert fv_ok.quality_checks_verified is False
+    assert fv_ok.has_releases is True
+    assert fv_ok.original_diff_pct == 90
+    assert fv_ok.individual_commit_share_pct == 50
+
+    # Conflicting commit counts for same repo -> unknown attribution
+    ev_conf_commits = ev_02_ok.model_copy(
+        update={
+            "id": "ev_cov04",
+            "source_digest": _dig("cov04"),
+            "manifest_facts": {"owner_commits": "15", "total_commits": "20"},
+        }
+    )
+    snap_conf_c = KnowledgeSnapshot(
+        repositories=[repo],
+        projects=[proj],
+        evidence=[ev_01, ev_conf_commits],
+    )
+    fv_cc = extract_project_features(proj, snap_conf_c, evaluation_time=ts)
+    assert fv_cc.has_individual_attribution is False
+    assert fv_cc.individual_commit_share_pct is None
+
+    # Project-level source cannot substitute for missing repo-level commit count
+    snap_proj_only = KnowledgeSnapshot(
+        repositories=[repo],
+        projects=[proj],
+        evidence=[ev_proj_level],
+    )
+    fv_po = extract_project_features(proj, snap_proj_only, evaluation_time=ts)
+    assert fv_po.has_individual_attribution is False

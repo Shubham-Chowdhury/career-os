@@ -247,9 +247,7 @@ def test_group_i_j_k_diversity_duplicates_unknown_stack_and_conflicts() -> None:
     assert c_blocked is True
     assert sel_conf == []
     assert len(conflicts) == 2
-    assert any(
-        RankingReasonCode.CONFLICTING_PREFERENCE in d.reason_codes for d in decs_conf
-    )
+    assert any(RankingReasonCode.CONFLICTING_PREFERENCE in d.reason_codes for d in decs_conf)
 
     # Without conflicts: diversity + duplicate suppression enforced cleanly
     _, sel, _, _, _, _, decs, conflicts_ok, c_blocked_ok, _ = select_featured_projects(
@@ -463,3 +461,104 @@ def test_group_n_o_s_shuffle_determinism_immutability_and_empty_snapshot() -> No
     with pytest.raises(RankingError) as exc_pref:
         rank_and_select_projects(snap, user_preference=bad_pref, evaluation_time=ts)
     assert "CANARY_SECRET_PREF_999" not in exc_pref.value.message
+
+
+def test_r010_pins_before_incumbents_and_r011_stale_projection_rejection() -> None:
+    # R-010: Python A, Python B, Go A incumbents + new pinned Python C (weaker score)
+    # with featured_limit=3, diversity_max_per_stack=2 -> Python C enters, Python A stays,
+    # Python B dropped by DIVERSITY_LIMIT (not REPLACED_HIGHER_SCORE).
+    eligs = [
+        EligibilityDecision(project_id=pid, eligible=True, public_title=pid)
+        for pid in ["proj_pya01", "proj_pyb01", "proj_goa01", "proj_pyc01"]
+    ]
+    vecs = {
+        "proj_pya01": _fv("proj_pya01", stack="python"),
+        "proj_pyb01": _fv("proj_pyb01", stack="python"),
+        "proj_goa01": _fv("proj_goa01", stack="go"),
+        "proj_pyc01": _fv("proj_pyc01", stack="python"),
+    }
+    scores = {
+        "proj_pya01": _make_score("proj_pya01", 9000),
+        "proj_pyb01": _make_score("proj_pyb01", 8500),
+        "proj_goa01": _make_score("proj_goa01", 8000),
+        "proj_pyc01": _make_score("proj_pyc01", 4000),
+    }
+    _, sel, _, _, _, _, decs, _, c_blocked, _ = select_featured_projects(
+        eligibility_decisions=eligs,
+        vectors=vecs,
+        scores=scores,
+        policy=RankingPolicy(featured_limit=3, diversity_max_per_stack=2),
+        pinned_ids=["proj_pyc01"],
+        excluded_ids=set(),
+        incumbent_featured_ids=["proj_pya01", "proj_pyb01", "proj_goa01"],
+    )
+    assert c_blocked is False
+    assert sel == ["proj_pyc01", "proj_pya01", "proj_goa01"]
+    dmap = {d.project_id: d for d in decs}
+    assert RankingReasonCode.DIVERSITY_LIMIT in dmap["proj_pyb01"].reason_codes
+    assert RankingReasonCode.REPLACED_HIGHER_SCORE not in dmap["proj_pyc01"].reason_codes
+
+    # R-011: Stale snapshot, private destination, duplicate IDs, missing score, bad decision
+    ts = datetime(2026, 12, 20, 0, 0, 0, tzinfo=UTC)
+    repo = RepositoryRecord(
+        id="repo_r1101",
+        github_node_id="R_kgDOR1101",
+        name="r11-repo",
+        visibility="public",
+        default_branch="main",
+        last_commit_sha="a" * 40,
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=ts,
+        updated_at=ts,
+    )
+    proj = ProjectRecord(
+        id="proj_r1101",
+        title="R11 Public App",
+        repo_ids=["repo_r1101"],
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=ts,
+        updated_at=ts,
+    )
+    appr = ApprovalRecord(
+        id="appr_r1101",
+        destination=PublicationDestination.PUBLIC_PORTFOLIO,
+        target_id="proj_r1101",
+        target_digest=record_content_digest(proj),
+        decision="approved",
+        approved_at=ts,
+        approver="owner",
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=ts,
+        updated_at=ts,
+    )
+    snap = KnowledgeSnapshot(repositories=[repo], projects=[proj], approvals=[appr])
+    res = rank_and_select_projects(snap, evaluation_time=ts)
+    assert build_public_ranking_projection(res, snap).status == "ready"
+
+    # Modified snapshot after ranking -> rejected as blocked_incomplete
+    mutated = snap.model_copy(
+        update={"projects": [proj.model_copy(update={"summary": "Changed after ranking"})]}
+    )
+    assert build_public_ranking_projection(res, mutated).status == "blocked_incomplete"
+
+    # Private destination -> blocked_conflict
+    priv_res = res.model_copy(update={"destination": PublicationDestination.PRIVATE_CV})
+    assert build_public_ranking_projection(priv_res, snap).status == "blocked_conflict"
+
+    # Duplicate selected IDs -> blocked_incomplete
+    dup_res = res.model_copy(update={"selected_featured_ids": ["proj_r1101", "proj_r1101"]})
+    assert build_public_ranking_projection(dup_res, snap).status == "blocked_incomplete"
+
+    # Missing score -> blocked_incomplete
+    noscore_res = res.model_copy(update={"scores": {}})
+    assert build_public_ranking_projection(noscore_res, snap).status == "blocked_incomplete"
+
+    # Newly blocked repository -> blocked_conflict
+    blocked_proj = build_public_ranking_projection(
+        res, snap, blocked_repository_node_ids=frozenset({"R_kgDOR1101"})
+    )
+    assert blocked_proj.status == "blocked_conflict"
+    assert blocked_proj.featured_projects == []

@@ -1,4 +1,4 @@
-"""Deterministic non-transitive duplicate suppression & README similarity (`MOD-05`)."""
+"""Deterministic non-transitive duplicate suppression & explicit group handling (`MOD-05`)."""
 
 from __future__ import annotations
 
@@ -21,17 +21,44 @@ def assess_project_duplicates(
     similarity_threshold: float = 0.85,
     max_comparisons: int = 2_000,
 ) -> tuple[list[SimilarityAssessment], set[str], bool]:
-    """Identify duplicates strictly against active (non-suppressed) representatives.
+    """Separate explicit duplicate groups from non-transitive pairwise README similarity.
 
-    Prevents transitive suppression chains (A suppresses B, B suppresses C when A !~ C).
-    Returns (assessments, suppressed_ids, budget_exhausted).
+    1. Explicit `group_id`: highest-ranked member in ordered_eligible_ids is the sole
+       representative for that group; all other members are suppressed unconditionally
+       so a suppressed group member can never be promoted if its representative is later
+       suppressed by README similarity.
+    2. Pairwise README similarity (> similarity_threshold): remaining projects are compared
+       strictly against active (non-suppressed) representatives.
     """
     assessments: list[SimilarityAssessment] = []
     suppressed: set[str] = set()
+    group_reps: dict[str, str] = {}
+
+    for pid in ordered_eligible_ids:
+        gid = vectors[pid].group_id
+        if not gid:
+            continue
+        if gid not in group_reps:
+            group_reps[gid] = pid
+        else:
+            suppressed.add(pid)
+            assessments.append(
+                SimilarityAssessment(
+                    project_a_id=group_reps[gid],
+                    project_b_id=pid,
+                    similarity=1.0,
+                    basis="group_id",
+                    is_duplicate=True,
+                    suppressed_project_id=pid,
+                )
+            )
+
     active_representatives: list[str] = []
     comparisons = 0
 
     for id_b in ordered_eligible_ids:
+        if id_b in suppressed:
+            continue
         fv_b = vectors[id_b]
         is_suppressed = False
         for id_a in active_representatives:
@@ -39,21 +66,6 @@ def assess_project_duplicates(
                 return assessments, suppressed, True
             comparisons += 1
             fv_a = vectors[id_a]
-
-            if fv_a.group_id and fv_b.group_id and fv_a.group_id == fv_b.group_id:
-                suppressed.add(id_b)
-                assessments.append(
-                    SimilarityAssessment(
-                        project_a_id=id_a,
-                        project_b_id=id_b,
-                        similarity=1.0,
-                        basis="group_id",
-                        is_duplicate=True,
-                        suppressed_project_id=id_b,
-                    )
-                )
-                is_suppressed = True
-                break
 
             sim = compute_readme_jaccard(fv_a.readme_tokens, fv_b.readme_tokens)
             is_dup = sim > similarity_threshold
