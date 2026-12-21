@@ -106,13 +106,27 @@ def test_surface_count_and_total_size_limits_fail_closed() -> None:
 
 
 def test_group_d_derive_authorized_contacts_trusted_boundary() -> None:
+    from datetime import UTC, datetime
+
     from careeros.cv.models import ContactDisclosurePolicy
     from careeros.cv.synthetic import build_synthetic_cv_snapshot
-    from careeros.knowledge.enums import PublicationDestination
+    from careeros.knowledge.entities import ApprovalRecord, PersonalProfile
+    from careeros.knowledge.enums import (
+        PrivacyClassification,
+        ProvenanceSource,
+        PublicationDestination,
+    )
+    from careeros.knowledge.privacy import record_content_digest
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
     from careeros.qa.privacy import derive_authorized_contacts
 
+    ts = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
     snap = build_synthetic_cv_snapshot()
     policy = ContactDisclosurePolicy(include_public_emails=["public@example.dev"])
+    full_policy = ContactDisclosurePolicy(
+        include_public_emails=["public@example.dev"],
+        include_phone=True,
+    )
 
     # Missing trusted policy on PUBLIC_CV fails closed (empty set)
     em_none, ph_none = derive_authorized_contacts(
@@ -135,6 +149,27 @@ def test_group_d_derive_authorized_contacts_trusted_boundary() -> None:
     assert em_ok == {"public@example.dev"}
     assert ph_ok == set()
 
+    # caller_emails=None means no extra narrowing; caller_emails=set() authorizes none
+    em_no_narrow, ph_no_narrow = derive_authorized_contacts(
+        snap,
+        destination=PublicationDestination.PUBLIC_CV,
+        owner_contact_policy=full_policy,
+        caller_emails=None,
+        caller_phones=None,
+    )
+    assert em_no_narrow == {"public@example.dev"}
+    assert ph_no_narrow == {"+1-555-0199-CANARY"}
+
+    em_empty, ph_empty = derive_authorized_contacts(
+        snap,
+        destination=PublicationDestination.PUBLIC_CV,
+        owner_contact_policy=full_policy,
+        caller_emails=set(),
+        caller_phones=set(),
+    )
+    assert em_empty == set()
+    assert ph_empty == set()
+
     # Caller-only narrowing to non-approved email yields empty set
     em_narrow, _ = derive_authorized_contacts(
         snap,
@@ -144,11 +179,85 @@ def test_group_d_derive_authorized_contacts_trusted_boundary() -> None:
     )
     assert em_narrow == set()
 
-    # Missing profile fails closed
-    no_prof = snap.model_copy(update={"profile": None})
+    # Empty profiles list (validated KnowledgeSnapshot) fails closed
+    no_prof_data = snap.model_dump(mode="python")
+    no_prof_data["profiles"] = []
+    no_prof_data["approvals"] = [
+        a for a in no_prof_data["approvals"] if a["target_id"] != snap.profiles[0].id
+    ]
+    no_prof = KnowledgeSnapshot.model_validate(no_prof_data)
     assert derive_authorized_contacts(
         no_prof,
         destination=PublicationDestination.PUBLIC_CV,
+        owner_contact_policy=policy,
+    ) == (set(), set())
+
+    # Archived profile fails closed
+    arch_prof = snap.profiles[0].model_copy(update={"archived": True})
+    arch_data = snap.model_dump(mode="python")
+    arch_data["profiles"] = [arch_prof.model_dump(mode="python")]
+    arch_snap = KnowledgeSnapshot.model_validate(arch_data)
+    assert derive_authorized_contacts(
+        arch_snap,
+        destination=PublicationDestination.PUBLIC_CV,
+        owner_contact_policy=policy,
+    ) == (set(), set())
+
+    # Ambiguous multiple active profiles fail closed (never union permissions)
+    second_prof = PersonalProfile(
+        id="prof_cvsynth02",
+        full_name="Second Profile",
+        headline="Alternate",
+        emails=["second@example.dev"],
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=ts,
+        updated_at=ts,
+    )
+    multi_data = snap.model_dump(mode="python")
+    multi_data["profiles"] = [
+        snap.profiles[0].model_dump(mode="python"),
+        second_prof.model_dump(mode="python"),
+    ]
+    multi_snap = KnowledgeSnapshot.model_validate(multi_data)
+    assert derive_authorized_contacts(
+        multi_snap,
+        destination=PublicationDestination.PUBLIC_CV,
+        owner_contact_policy=ContactDisclosurePolicy(
+            include_public_emails=["public@example.dev", "second@example.dev"]
+        ),
+    ) == (set(), set())
+
+    # Unapproved / revoked profile approval fails closed
+    rev_appr = ApprovalRecord(
+        id="appr_profrev1",
+        target_id=snap.profiles[0].id,
+        target_digest=record_content_digest(snap.profiles[0]),
+        destination=PublicationDestination.PUBLIC_CV,
+        decision="rejected",
+        approved_at=ts,
+        approver="owner",
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=ts,
+        updated_at=ts,
+    )
+    rev_snap = snap.model_copy(update={"approvals": [*snap.approvals, rev_appr]})
+    assert derive_authorized_contacts(
+        rev_snap,
+        destination=PublicationDestination.PUBLIC_CV,
+        owner_contact_policy=policy,
+    ) == (set(), set())
+
+    # Unsupported privacy tier fails closed
+    priv_tier_prof = snap.profiles[0].model_copy(
+        update={"privacy_tier": PrivacyClassification.CONFIDENTIAL}
+    )
+    conf_data = snap.model_dump(mode="python")
+    conf_data["profiles"] = [priv_tier_prof.model_dump(mode="python")]
+    conf_snap = KnowledgeSnapshot.model_validate(conf_data)
+    assert derive_authorized_contacts(
+        conf_snap,
+        destination=PublicationDestination.PRIVATE_CV,
         owner_contact_policy=policy,
     ) == (set(), set())
 
@@ -165,14 +274,10 @@ def test_group_d_derive_authorized_contacts_trusted_boundary() -> None:
         destination=PublicationDestination.PRIVATE_CV,
         owner_contact_policy=None,
     ) == (set(), set())
-    priv_policy = ContactDisclosurePolicy(
-        include_public_emails=["public@example.dev"],
-        include_phone=True,
-    )
     em_priv, ph_priv = derive_authorized_contacts(
         snap,
         destination=PublicationDestination.PRIVATE_CV,
-        owner_contact_policy=priv_policy,
+        owner_contact_policy=full_policy,
         caller_phones={"+1-555-0000"},
     )
     assert em_priv == {"public@example.dev"}

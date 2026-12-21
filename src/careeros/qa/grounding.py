@@ -386,11 +386,18 @@ def _validate_portfolio_grounding(
                     "Portfolio highlight does not match any current approved claim.",
                 )
         allowed_techs = {
-            _norm(sk.name)
+            _norm(linked_skill.name)
             for sid in src_proj.skill_ids
-            if (sk := skills_by_id.get(sid)) is not None
-            and _pub_port_ok(sk, sk.id, sk.privacy_tier, sk.archived)
-            and _is_skill_evidence_eligible(sk, evidence_by_id, audience=CVAudience.PUBLIC)
+            if (linked_skill := skills_by_id.get(sid)) is not None
+            and _pub_port_ok(
+                linked_skill,
+                linked_skill.id,
+                linked_skill.privacy_tier,
+                linked_skill.archived,
+            )
+            and _is_skill_evidence_eligible(
+                linked_skill, evidence_by_id, audience=CVAudience.PUBLIC
+            )
         }
         if any(_norm(t) not in allowed_techs for t in proj.technologies):
             _add(
@@ -415,23 +422,27 @@ def _validate_portfolio_grounding(
                 "Portfolio project demo URL does not match snapshot.",
             )
 
-    for sk in portfolio_content.skills:
-        loc = f"portfolio.skills.{sk.id}"
-        src_sk = skills_by_id.get(sk.id)
-        if src_sk is None or src_sk.archived:
+    for portfolio_skill in portfolio_content.skills:
+        loc = f"portfolio.skills.{portfolio_skill.id}"
+        source_skill = skills_by_id.get(portfolio_skill.id)
+        if source_skill is None or source_skill.archived:
             _add(
                 "retained_skill_missing_in_snapshot",
                 loc,
                 "Retained portfolio skill is missing or archived in snapshot.",
             )
             continue
-        if _norm(sk.name) != _norm(src_sk.name) or _norm(sk.category) != _norm(src_sk.category):
+        if _norm(portfolio_skill.name) != _norm(source_skill.name) or _norm(
+            portfolio_skill.category
+        ) != _norm(source_skill.category):
             _add(
                 "portfolio_skill_field_mismatch",
                 loc,
                 "Portfolio skill fields do not match snapshot.",
             )
-        if not _is_skill_evidence_eligible(src_sk, evidence_by_id, audience=CVAudience.PUBLIC):
+        if not _is_skill_evidence_eligible(
+            source_skill, evidence_by_id, audience=CVAudience.PUBLIC
+        ):
             _add(
                 "unsupported_portfolio_skill",
                 loc,
@@ -570,6 +581,20 @@ def run_claim_grounding_gate(
                     )
                 )
                 for bul in ent.bullets:
+                    if (
+                        bul.source_entity_id
+                        and ent.source_entity_id
+                        and bul.source_entity_id != ent.source_entity_id
+                    ):
+                        findings.append(
+                            QAFinding(
+                                code="wrong_claim_subject",
+                                severity=QASeverity.CRITICAL,
+                                location=f"cv.{ent.entry_id}.{bul.bullet_id}",
+                                requirement_id="REQ-DEC-001",
+                                detail="Bullet source_entity_id does not match CV entry subject.",
+                            )
+                        )
                     if sec.section == CVSectionKind.EXPERIENCE and not bul.claim_ids:
                         continue
                     if not bul.claim_ids:

@@ -563,3 +563,481 @@ def test_group_c_portfolio_full_entity_grounding_blocked() -> None:
         "retained_education_missing_in_snapshot",
     ):
         assert code in res.finding_codes
+
+
+def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
+    from careeros.cv.models import CVBullet, CVContentDocument, CVEntry, CVSection, CVSectionKind
+    from careeros.knowledge.entities import (
+        AchievementRecord,
+        CertificationRecord,
+        CompetitionRecord,
+        ExperienceRecord,
+        RepositoryRecord,
+        ResearchPublication,
+    )
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+    from careeros.portfolio.models import (
+        PortfolioAchievement,
+        PortfolioCertification,
+        PortfolioEducation,
+    )
+
+    snap, doc = _build_valid_public_cv()
+    assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+
+    exp = ExperienceRecord(
+        id="exp_qa01",
+        organization="Acme Labs",
+        role="ML Intern",
+        start_date=date(2025, 6, 1),
+        end_date=date(2025, 8, 31),
+        employment_type="internship",
+        bullets=["Built reproducible eval suite."],
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    cert = CertificationRecord(
+        id="cert_qa01",
+        title="Cloud Security Cert",
+        issuer="Cloud Org",
+        issue_date=date(2026, 1, 15),
+        verification_url="https://certs.example.org/qa01",
+        verification_state=VerificationState.ISSUER_VERIFIED,
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    ach = AchievementRecord(
+        id="ach_qa01",
+        title="Dean List Award",
+        achieved_date=date(2026, 5, 1),
+        issuer="SIT",
+        description="Top 5% academic standing.",
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    comp = CompetitionRecord(
+        id="comp_qa01",
+        event_name="Global Hack",
+        event_date=date(2026, 3, 10),
+        placement="1st Place",
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    pub = ResearchPublication(
+        id="pub_qa01",
+        title="Deterministic QA Pipelines",
+        venue="Systems Workshop",
+        year=2026,
+        authors=["Alex Mercer"],
+        doi_or_url="https://doi.example.org/10.1000/qa01",
+        status="published",
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    edu = snap.educations[0]
+    priv_repo = RepositoryRecord(
+        id="repo_qapriv1",
+        github_node_id="R_qapriv1",
+        name="private-repo",
+        visibility="private",
+        default_branch="main",
+        url="https://github.com/example-synth/private-repo",
+        privacy_tier=PrivacyClassification.PRIVATE,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    arch_repo = RepositoryRecord(
+        id="repo_qaarch1",
+        github_node_id="R_qaarch1",
+        name="archived-repo",
+        visibility="public",
+        default_branch="main",
+        url="https://github.com/example-synth/archived-repo",
+        availability_status="archived",
+        archived=True,
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    proj_pub = next(p for p in snap.projects if p.id == "proj_cvpub01")
+    proj_multi = proj_pub.model_copy(
+        update={"repo_ids": [*proj_pub.repo_ids, priv_repo.id, arch_repo.id]}
+    )
+
+    def _appr(aid: str, rec: object, tid: str, dest: PublicationDestination) -> ApprovalRecord:
+        from careeros.models.common import StrictBaseModel
+
+        assert isinstance(rec, StrictBaseModel)
+        return ApprovalRecord(
+            id=aid,
+            target_id=tid,
+            target_digest=record_content_digest(rec),
+            destination=dest,
+            decision="approved",
+            approved_at=_TS,
+            approver="owner",
+            provenance=ProvenanceSource.OWNER_MANUAL,
+            created_at=_TS,
+            updated_at=_TS,
+        )
+
+    rich_snap = snap.model_copy(
+        update={
+            "repositories": [*snap.repositories, priv_repo, arch_repo],
+            "projects": [proj_multi, *[p for p in snap.projects if p.id != proj_pub.id]],
+            "experiences": [exp],
+            "certifications": [cert],
+            "achievements": [ach],
+            "competitions": [comp],
+            "publications": [pub],
+            "approvals": [
+                *snap.approvals,
+                _appr("appr_qacvct1", cert, cert.id, PublicationDestination.PUBLIC_CV),
+                _appr("appr_qaptct1", cert, cert.id, PublicationDestination.PUBLIC_PORTFOLIO),
+                _appr("appr_qaptac1", ach, ach.id, PublicationDestination.PUBLIC_PORTFOLIO),
+                _appr("appr_qapted1", edu, edu.id, PublicationDestination.PUBLIC_PORTFOLIO),
+            ],
+        }
+    )
+
+    extra_sections = [
+        CVSection(
+            section=CVSectionKind.EXPERIENCE,
+            heading="Experience",
+            entries=[
+                CVEntry(
+                    entry_id="ent_expok1",
+                    section=CVSectionKind.EXPERIENCE,
+                    title=exp.role,
+                    subtitle=exp.organization,
+                    date_range="2025-06-01 - 2025-08-31",
+                    source_entity_id=exp.id,
+                    bullets=[
+                        CVBullet(
+                            bullet_id="bul_expok1",
+                            text="Built reproducible eval suite.",
+                            source_entity_id=exp.id,
+                            selection_reason="verified_experience",
+                        )
+                    ],
+                    selection_reason="verified_experience",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.CERTIFICATIONS,
+            heading="Certifications",
+            entries=[
+                CVEntry(
+                    entry_id="ent_crtok1",
+                    section=CVSectionKind.CERTIFICATIONS,
+                    title=cert.title,
+                    subtitle=cert.issuer,
+                    date_range="2026-01-15",
+                    url=cert.verification_url,
+                    source_entity_id=cert.id,
+                    selection_reason="verified_certificate",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.ACHIEVEMENTS,
+            heading="Achievements",
+            entries=[
+                CVEntry(
+                    entry_id="ent_achok1",
+                    section=CVSectionKind.ACHIEVEMENTS,
+                    title=ach.title,
+                    subtitle=ach.issuer,
+                    date_range="2026-05-01",
+                    description=ach.description,
+                    source_entity_id=ach.id,
+                    selection_reason="verified_achievement",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.COMPETITIONS,
+            heading="Competitions",
+            entries=[
+                CVEntry(
+                    entry_id="ent_cmpok1",
+                    section=CVSectionKind.COMPETITIONS,
+                    title=comp.event_name,
+                    subtitle=comp.placement,
+                    date_range="2026-03-10",
+                    source_entity_id=comp.id,
+                    selection_reason="verified_competition",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.PUBLICATIONS,
+            heading="Publications",
+            entries=[
+                CVEntry(
+                    entry_id="ent_pubok1",
+                    section=CVSectionKind.PUBLICATIONS,
+                    title=pub.title,
+                    subtitle=pub.venue,
+                    date_range="2026",
+                    url=pub.doi_or_url,
+                    source_entity_id=pub.id,
+                    selection_reason="verified_publication",
+                )
+            ],
+        ),
+    ]
+    rich_doc = doc.model_copy(update={"sections": [*doc.sections, *extra_sections]})
+    ok_cv = run_claim_grounding_gate(rich_snap, cv_document=rich_doc)
+    assert ok_cv.status == QAGateStatus.PASS
+
+    # Positive portfolio controls for certifications, achievements, and educations
+    ok_port = run_claim_grounding_gate(
+        rich_snap,
+        portfolio_content=PortfolioContent(
+            certifications=[
+                PortfolioCertification(
+                    id=cert.id,
+                    title=cert.title,
+                    issuer=cert.issuer,
+                    issue_date=cert.issue_date.isoformat(),
+                    verification_url=cert.verification_url,
+                )
+            ],
+            achievements=[
+                PortfolioAchievement(id=ach.id, title=ach.title, year=ach.achieved_date.year)
+            ],
+            educations=[
+                PortfolioEducation(
+                    id=edu.id,
+                    institution=edu.institution,
+                    program=edu.degree,
+                    date_range=f"{edu.start_date.year}–{edu.end_date.year}"
+                    if edu.end_date
+                    else f"{edu.start_date.year}–Present",
+                )
+            ],
+        ),
+    )
+    assert ok_port.status == QAGateStatus.PASS
+
+    # Tampered fields & wrong bullet source_entity_id fail closed
+    bad_sections = [
+        CVSection(
+            section=CVSectionKind.PROJECTS,
+            heading="Projects",
+            entries=[
+                CVEntry(
+                    entry_id="ent_prjbad",
+                    section=CVSectionKind.PROJECTS,
+                    title="Missing Project",
+                    source_entity_id="proj_missing",
+                    bullets=[
+                        CVBullet(
+                            bullet_id="bul_wrongsub",
+                            text="Some claim",
+                            source_entity_id="proj_other01",
+                            selection_reason="test",
+                        )
+                    ],
+                    selection_reason="test",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.SKILLS,
+            heading="Skills",
+            entries=[
+                CVEntry(
+                    entry_id="ent_skbad",
+                    section=CVSectionKind.SKILLS,
+                    title="Missing Cat",
+                    source_entity_id="bad_source",
+                    selection_reason="test",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.EDUCATION,
+            heading="Education",
+            entries=[
+                CVEntry(
+                    entry_id="ent_edubad",
+                    section=CVSectionKind.EDUCATION,
+                    title="Missing Edu",
+                    source_entity_id="edu_missing",
+                    selection_reason="test",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.EXPERIENCE,
+            heading="Experience",
+            entries=[
+                CVEntry(
+                    entry_id="ent_expbad",
+                    section=CVSectionKind.EXPERIENCE,
+                    title="Wrong Role",
+                    subtitle="Wrong Org",
+                    date_range="2020-01-01 - 2021-01-01",
+                    source_entity_id=exp.id,
+                    bullets=[
+                        CVBullet(
+                            bullet_id="bul_expbad",
+                            text="Fabricated experience bullet.",
+                            source_entity_id=exp.id,
+                            selection_reason="test",
+                        )
+                    ],
+                    selection_reason="test",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.CERTIFICATIONS,
+            heading="Certifications",
+            entries=[
+                CVEntry(
+                    entry_id="ent_crtbad",
+                    section=CVSectionKind.CERTIFICATIONS,
+                    title="Wrong Cert",
+                    subtitle="Wrong Issuer",
+                    date_range="2020-01-01",
+                    url="https://evil.example/cert",
+                    source_entity_id=cert.id,
+                    selection_reason="test",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.ACHIEVEMENTS,
+            heading="Achievements",
+            entries=[
+                CVEntry(
+                    entry_id="ent_achbad",
+                    section=CVSectionKind.ACHIEVEMENTS,
+                    title="Wrong Ach",
+                    subtitle="Wrong Issuer",
+                    date_range="2020-01-01",
+                    description="Wrong desc",
+                    source_entity_id=ach.id,
+                    selection_reason="test",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.COMPETITIONS,
+            heading="Competitions",
+            entries=[
+                CVEntry(
+                    entry_id="ent_cmpbad",
+                    section=CVSectionKind.COMPETITIONS,
+                    title="Wrong Comp",
+                    subtitle="Last Place",
+                    date_range="2020-01-01",
+                    source_entity_id=comp.id,
+                    selection_reason="test",
+                )
+            ],
+        ),
+        CVSection(
+            section=CVSectionKind.PUBLICATIONS,
+            heading="Publications",
+            entries=[
+                CVEntry(
+                    entry_id="ent_pubbad",
+                    section=CVSectionKind.PUBLICATIONS,
+                    title="Wrong Pub",
+                    subtitle="Wrong Venue",
+                    date_range="1999",
+                    url="https://evil.example/paper",
+                    source_entity_id=pub.id,
+                    selection_reason="test",
+                )
+            ],
+        ),
+    ]
+    bad_res = run_claim_grounding_gate(
+        rich_snap,
+        cv_document=doc.model_copy(update={"sections": bad_sections}),
+    )
+    assert bad_res.status == QAGateStatus.FAIL
+    for code in (
+        "cv_entry_source_missing",
+        "cv_entry_field_mismatch",
+        "cv_entry_url_ungrounded",
+        "cv_bullet_text_ungrounded",
+        "wrong_claim_subject",
+    ):
+        assert code in bad_res.finding_codes
+
+    # Tampered portfolio cert/achievement/education fields and missing approvals
+    bad_port = run_claim_grounding_gate(
+        snap,
+        portfolio_content=PortfolioContent(
+            certifications=[
+                PortfolioCertification(
+                    id=cert.id,
+                    title="Wrong Cert",
+                    issuer="Wrong Issuer",
+                    issue_date="2020-01-01",
+                    verification_url="https://evil.example/cert",
+                )
+            ],
+            achievements=[PortfolioAchievement(id=ach.id, title="Wrong Ach", year=2020)],
+            educations=[
+                PortfolioEducation(
+                    id=edu.id,
+                    institution="Wrong U",
+                    program="Wrong Degree",
+                    date_range="2000–2004",
+                )
+            ],
+        ),
+    )
+    assert bad_port.status == QAGateStatus.FAIL
+    for code in (
+        "retained_certification_missing_in_snapshot",
+        "retained_achievement_missing_in_snapshot",
+        "portfolio_education_field_mismatch",
+        "unsupported_portfolio_education",
+    ):
+        assert code in bad_port.finding_codes
+
+    # Also test unapproved cert/achievement field mismatch when present in snapshot
+    bad_port_present = run_claim_grounding_gate(
+        rich_snap.model_copy(update={"approvals": snap.approvals}),
+        portfolio_content=PortfolioContent(
+            certifications=[
+                PortfolioCertification(
+                    id=cert.id,
+                    title="Wrong Cert",
+                    issuer="Wrong Issuer",
+                    issue_date="2020-01-01",
+                    verification_url="https://evil.example/cert",
+                )
+            ],
+            achievements=[PortfolioAchievement(id=ach.id, title="Wrong Ach", year=2020)],
+        ),
+    )
+    assert bad_port_present.status == QAGateStatus.FAIL
+    for code in (
+        "portfolio_certification_field_mismatch",
+        "unsupported_portfolio_certification",
+        "portfolio_achievement_field_mismatch",
+        "unsupported_portfolio_achievement",
+    ):
+        assert code in bad_port_present.finding_codes

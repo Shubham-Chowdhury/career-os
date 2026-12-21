@@ -78,8 +78,8 @@ class QACandidateInput(StrictBaseModel):
     portfolio_patch_plan: CandidatePatchPlan | None = None
     public_cv_pdf_bytes: bytes | None = None
     inventory_proof: InventoryCompletenessProof | None = None
-    allowed_public_emails: set[str] = Field(default_factory=set)
-    allowed_public_phones: set[str] = Field(default_factory=set)
+    allowed_public_emails: set[str] | None = None
+    allowed_public_phones: set[str] | None = None
     restricted_canaries: set[str] = Field(default_factory=set)
     extra_public_surfaces: dict[str, str] = Field(default_factory=dict)
 
@@ -266,56 +266,71 @@ def run_core_qa(
     g_schema = _safe_execute("qa_schema_integrity", lambda: _run_schema_gate(candidate))
     g_art = _safe_execute("qa_artifact_byte_integrity", _run_art)
 
-    collision_findings: list[QAFinding] = []
-    surfaces: dict[str, str] = dict(artifact_surfaces)
-    if reconstructed_view is not None:
-        surfaces["cv.renderer_safe"] = reconstructed_view.model_dump_json()
-    elif candidate.cv_view is not None:
-        surfaces["cv.renderer_safe"] = candidate.cv_view.model_dump_json()
-    if candidate.portfolio_content is not None:
-        surfaces["portfolio.content"] = candidate.portfolio_content.canonical_json()
-    for surf_key, surf_val in sorted(candidate.extra_public_surfaces.items()):
-        if surf_key in RESERVED_PUBLIC_SURFACES:
+    def _run_priv() -> QAGateResult:
+        collision_findings: list[QAFinding] = []
+        surfaces: dict[str, str] = dict(artifact_surfaces)
+        if reconstructed_view is not None:
+            surfaces["cv.renderer_safe"] = reconstructed_view.model_dump_json()
+        elif candidate.cv_view is not None:
+            surfaces["cv.renderer_safe"] = candidate.cv_view.model_dump_json()
+        if candidate.portfolio_content is not None:
+            surfaces["portfolio.content"] = candidate.portfolio_content.canonical_json()
+
+        extra_surfaces = candidate.extra_public_surfaces
+        if len(surfaces) + len(extra_surfaces) > 32:
             collision_findings.append(
                 QAFinding(
-                    code="scan_surface_collision",
+                    code="scan_surface_count_exceeded",
                     severity=QASeverity.CRITICAL,
-                    location=f"extra_public_surfaces.{surf_key}",
+                    location="privacy.surfaces",
                     requirement_id="REQ-SEC-001",
-                    detail="Extra surface attempted to overwrite a reserved mandatory QA surface.",
+                    detail="Public candidate surface count exceeded bounded limit.",
                 )
             )
-            continue
-        surfaces[surf_key] = surf_val
-
-    cv_contact_dest = (
-        eff_doc.destination if eff_doc is not None else PublicationDestination.PUBLIC_CV
-    )
-    cv_emails, cv_phones = derive_authorized_contacts(
-        candidate.snapshot,
-        destination=cv_contact_dest,
-        owner_contact_policy=owner_contact_policy,
-        caller_emails=candidate.allowed_public_emails,
-        caller_phones=candidate.allowed_public_phones,
-    )
-    public_emails, public_phones = derive_authorized_contacts(
-        candidate.snapshot,
-        destination=PublicationDestination.PUBLIC_PORTFOLIO,
-        owner_contact_policy=owner_contact_policy,
-        caller_emails=candidate.allowed_public_emails,
-        caller_phones=candidate.allowed_public_phones,
-    )
-    # Prevent PRIVATE_CV contact authorization from bleeding onto public surfaces
-    per_surface_allowlists: dict[str, tuple[set[str], set[str]]] = {}
-    for surf_name in surfaces:
-        if surf_name in ("cv.pdf.text", "cv.docx.text", "cv.renderer_safe"):
-            per_surface_allowlists[surf_name] = (cv_emails, cv_phones)
         else:
-            per_surface_allowlists[surf_name] = (public_emails, public_phones)
+            for surf_key, surf_val in sorted(extra_surfaces.items()):
+                if surf_key in RESERVED_PUBLIC_SURFACES:
+                    collision_findings.append(
+                        QAFinding(
+                            code="scan_surface_collision",
+                            severity=QASeverity.CRITICAL,
+                            location="extra_public_surfaces.reserved_collision",
+                            requirement_id="REQ-SEC-001",
+                            detail=(
+                                "Extra surface attempted to overwrite a reserved mandatory "
+                                "QA surface."
+                            ),
+                        )
+                    )
+                    continue
+                surfaces[surf_key] = surf_val
 
-    g_priv = _safe_execute(
-        "qa_privacy_secret_scan",
-        lambda: run_privacy_secret_gate(
+        cv_contact_dest = (
+            eff_doc.destination if eff_doc is not None else PublicationDestination.PUBLIC_CV
+        )
+        cv_emails, cv_phones = derive_authorized_contacts(
+            candidate.snapshot,
+            destination=cv_contact_dest,
+            owner_contact_policy=owner_contact_policy,
+            caller_emails=candidate.allowed_public_emails,
+            caller_phones=candidate.allowed_public_phones,
+        )
+        public_emails, public_phones = derive_authorized_contacts(
+            candidate.snapshot,
+            destination=PublicationDestination.PUBLIC_PORTFOLIO,
+            owner_contact_policy=owner_contact_policy,
+            caller_emails=candidate.allowed_public_emails,
+            caller_phones=candidate.allowed_public_phones,
+        )
+        # Prevent PRIVATE_CV contact authorization from bleeding onto public surfaces
+        per_surface_allowlists: dict[str, tuple[set[str], set[str]]] = {}
+        for surf_name in surfaces:
+            if surf_name in ("cv.pdf.text", "cv.docx.text", "cv.renderer_safe"):
+                per_surface_allowlists[surf_name] = (cv_emails, cv_phones)
+            else:
+                per_surface_allowlists[surf_name] = (public_emails, public_phones)
+
+        return run_privacy_secret_gate(
             surfaces=surfaces,
             allowed_emails=public_emails,
             allowed_phones=public_phones,
@@ -323,8 +338,9 @@ def run_core_qa(
             candidate_digest=snap_digest,
             extra_findings=collision_findings,
             per_surface_allowlists=per_surface_allowlists,
-        ),
-    )
+        )
+
+    g_priv = _safe_execute("qa_privacy_secret_scan", _run_priv)
     g_ground = _safe_execute(
         "qa_claim_evidence_grounding",
         lambda: run_claim_grounding_gate(

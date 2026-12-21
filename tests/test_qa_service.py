@@ -186,7 +186,9 @@ def test_fix002_intent_schema_combinations() -> None:
     assert "cv_document_template_mismatch" in schema_tm_bad.finding_codes
 
 
-def test_group_d_and_e_untrusted_allowlist_and_surface_collision() -> None:
+def test_group_d_and_e_untrusted_allowlist_and_surface_collision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cand = build_synthetic_qa_candidate()
 
     # Caller allowlist cannot authorize an email without trusted owner_contact_policy
@@ -202,8 +204,22 @@ def test_group_d_and_e_untrusted_allowlist_and_surface_collision() -> None:
         priv_coll = next(g for g in r_coll.gates if g.gate_id == "qa_privacy_secret_scan")
         assert priv_coll.status == QAGateStatus.FAIL
         assert "scan_surface_collision" in priv_coll.finding_codes
+        assert all(
+            f.location == "extra_public_surfaces.reserved_collision"
+            for f in priv_coll.findings
+            if f.code == "scan_surface_collision"
+        )
         assert r_coll.core_qa_passed is False
         assert r_coll.release_ready is False
+
+    # Oversized extra_public_surfaces fails closed early before scanning
+    many_cand = cand.model_copy(
+        update={"extra_public_surfaces": {f"extra_{i:02d}.txt": "ok" for i in range(40)}}
+    )
+    r_many = run_core_qa(many_cand, owner_contact_policy=_POLICY, evaluated_at=_TS)
+    priv_many = next(g for g in r_many.gates if g.gate_id == "qa_privacy_secret_scan")
+    assert priv_many.status == QAGateStatus.FAIL
+    assert "scan_surface_count_exceeded" in priv_many.finding_codes
 
     # Public extra surface cannot reuse CV contact allowance without PUBLIC_PORTFOLIO approval
     bleed_cand = cand.model_copy(
@@ -213,3 +229,16 @@ def test_group_d_and_e_untrusted_allowlist_and_surface_collision() -> None:
     priv_bleed = next(g for g in r_bleed.gates if g.gate_id == "qa_privacy_secret_scan")
     assert priv_bleed.status == QAGateStatus.FAIL
     assert "unapproved_email_disclosure" in priv_bleed.finding_codes
+
+    # Exception inside derive_authorized_contacts fails closed inside _safe_execute
+    import careeros.qa.service as qa_svc
+
+    def _boom_contacts(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("boom sensitive contact leak")
+
+    monkeypatch.setattr(qa_svc, "derive_authorized_contacts", _boom_contacts)
+    r_c_exc = run_core_qa(cand, owner_contact_policy=_POLICY, evaluated_at=_TS)
+    priv_exc = next(g for g in r_c_exc.gates if g.gate_id == "qa_privacy_secret_scan")
+    assert priv_exc.status == QAGateStatus.FAIL
+    assert priv_exc.finding_codes == ["gate_execution_exception"]
+    assert "boom sensitive contact leak" not in r_c_exc.model_dump_json()

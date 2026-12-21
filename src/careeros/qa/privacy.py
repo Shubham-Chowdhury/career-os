@@ -6,6 +6,7 @@ import re
 
 from careeros.cv.eligibility import index_approvals_by_target, verify_destination_approval
 from careeros.cv.models import ContactDisclosurePolicy
+from careeros.knowledge.entities import PersonalProfile
 from careeros.knowledge.enums import PrivacyClassification, PublicationDestination
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.qa.models import QAFinding, QAGateResult, QAGateStatus, QASeverity
@@ -35,6 +36,14 @@ _MAX_SCAN_SURFACES = 32
 _MAX_TOTAL_SCAN_CHARS = 1_500_000
 
 
+def _resolve_authoritative_profile(snapshot: KnowledgeSnapshot) -> PersonalProfile | None:
+    """Resolve the single active PersonalProfile; fail closed if empty or ambiguous."""
+    active_profiles = [p for p in snapshot.profiles if not p.archived]
+    if len(active_profiles) != 1:
+        return None
+    return active_profiles[0]
+
+
 def derive_authorized_contacts(
     snapshot: KnowledgeSnapshot,
     *,
@@ -46,9 +55,10 @@ def derive_authorized_contacts(
     """Derive authorized public emails/phones strictly from snapshot approvals & trusted policy.
 
     Caller-supplied email/phone sets may only narrow the trusted set, never expand it.
+    `None` means no additional caller narrowing; an empty set explicitly authorizes none.
     """
-    profile = snapshot.profile
-    if profile is None or profile.archived:
+    profile = _resolve_authoritative_profile(snapshot)
+    if profile is None:
         return set(), set()
 
     approvals = index_approvals_by_target(snapshot.approvals)
@@ -102,10 +112,10 @@ def derive_authorized_contacts(
             else set()
         )
 
-    if caller_emails:
+    if caller_emails is not None:
         norm_caller_emails = {e.strip().lower() for e in caller_emails if e.strip()}
         trusted_emails &= norm_caller_emails
-    if caller_phones:
+    if caller_phones is not None:
         norm_caller_phones = {re.sub(r"\s+", "", p) for p in caller_phones if p.strip()}
         trusted_phones &= norm_caller_phones
     return trusted_emails, trusted_phones
