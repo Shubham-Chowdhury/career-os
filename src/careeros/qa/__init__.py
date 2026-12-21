@@ -31,6 +31,7 @@ __all__ = [
     "REQUIRED_CORE_GATE_IDS",
     "InventoryCompletenessProof",
     "QACandidateInput",
+    "QACandidateIntent",
     "QAFinding",
     "QAGateResult",
     "QAGateStatus",

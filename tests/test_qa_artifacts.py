@@ -269,3 +269,140 @@ def test_group_b_converter_unavailable_and_tampered_bytes(
     )
     assert inv_res.status == QAGateStatus.FAIL
     assert "docx_converted_pdf_invalid" in inv_res.finding_codes
+
+
+def test_fix007_fix008_modified_docx_unicode_ordering_and_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from io import BytesIO
+
+    from docx import Document
+
+    import careeros.qa.artifacts as qa_art
+
+    snap = build_synthetic_cv_snapshot()
+    tmpl = CVTemplateConfig()
+    req = CVGenerationRequest(
+        audience=CVAudience.PUBLIC,
+        template=tmpl,
+        contact_policy=ContactDisclosurePolicy(include_public_emails=["public@example.dev"]),
+        generated_at=_TS,
+    )
+    cv_res = generate_cv_candidate(snap, req, owner_contact_policy=req.contact_policy)
+    assert cv_res.status == "ready" and cv_res.renderer_safe_document is not None
+    view = cv_res.renderer_safe_document
+
+    # Unicode & single-character unexpected tokens are NOT ignored (FIX-006 / FIX-007E)
+    assert "é" in _find_unexpected_visible_tokens("Alex Mercer é", view, tmpl)
+    assert "z" in _find_unexpected_visible_tokens("Alex Mercer z", view, tmpl)
+
+    # Test A: genuine DOCX modified with extra fabricated statement + recomputed hash/size
+    pdf_bytes, pdf_ver, pdf_font, _ = render_pdf_bytes(view, tmpl)
+    docx_bytes, docx_ver, docx_font, _ = render_docx_bytes(view, tmpl)
+    mod_doc = Document(BytesIO(docx_bytes))
+    mod_doc.add_paragraph("Fabricated 99x revenue growth")
+    buf = BytesIO()
+    mod_doc.save(buf)
+    tampered_docx = buf.getvalue()
+
+    pdf_rep = RenderArtifactReport(
+        format=RenderFormat.PDF,
+        filename="cv_public.pdf",
+        sha256=f"sha256:{hashlib.sha256(pdf_bytes).hexdigest()}",
+        byte_size=len(pdf_bytes),
+        page_count=2,  # Deliberate PDF declared vs actual mismatch
+        page_count_method="pypdf",
+        page_count_verified=True,
+        tool_name="typst",
+        tool_version=pdf_ver,
+        font_family_used=pdf_font,
+    )
+    docx_rep = RenderArtifactReport(
+        format=RenderFormat.DOCX,
+        filename="cv_public.docx",
+        sha256=f"sha256:{hashlib.sha256(tampered_docx).hexdigest()}",
+        byte_size=len(tampered_docx),
+        page_count=1,
+        page_count_method="libreoffice_pdf",
+        page_count_verified=True,
+        tool_name="python-docx",
+        tool_version=docx_ver,
+        font_family_used=docx_font,
+    )
+    rr = CVRenderResult(
+        status="rendered",
+        audience=CVAudience.PUBLIC,
+        destination=PublicationDestination.PUBLIC_CV,
+        template_id=tmpl.template_id,
+        template_version=tmpl.template_version,
+        template_digest=tmpl.template_digest(),
+        artifacts=[pdf_rep, docx_rep],
+        parity_ok=True,
+        rendered_at=_TS,
+    )
+
+    monkeypatch.setattr(
+        qa_art,
+        "convert_docx_to_pdf_for_page_check",
+        lambda *_a, **_kw: (pdf_bytes, "7.6", []),
+    )
+    res, _, _ = run_artifact_integrity_gate(
+        view=view,
+        template=tmpl,
+        render_result=rr,
+        pdf_bytes=pdf_bytes,
+        docx_bytes=tampered_docx,
+        intent=QACandidateIntent.CV_RELEASE,
+    )
+    assert res.status == QAGateStatus.FAIL
+    assert "pdf_page_count_mismatch" in res.finding_codes
+    assert "docx_unexpected_visible_content" in res.finding_codes
+
+    # Structural validation failure prevents LibreOffice invocation (FIX-005)
+    called = False
+
+    def _should_not_call(*_a: object, **_kw: object) -> tuple[bytes | None, str | None, list[str]]:
+        nonlocal called
+        called = True
+        return None, None, []
+
+    monkeypatch.setattr(qa_art, "convert_docx_to_pdf_for_page_check", _should_not_call)
+    bad_docx_rep = docx_rep.model_copy(
+        update={
+            "sha256": f"sha256:{hashlib.sha256(b'corrupt').hexdigest()}",
+            "byte_size": len(b"corrupt"),
+        }
+    )
+    bad_rr = rr.model_copy(update={"artifacts": [pdf_rep, bad_docx_rep]})
+    run_artifact_integrity_gate(
+        view=view,
+        template=tmpl,
+        render_result=bad_rr,
+        pdf_bytes=pdf_bytes,
+        docx_bytes=b"corrupt",
+        intent=QACandidateIntent.CV_RELEASE,
+    )
+    assert called is False
+
+    # Unexpected DOCX table rejected (FIX-006)
+    tbl_doc = Document(BytesIO(docx_bytes))
+    tbl_doc.add_table(rows=1, cols=1)
+    tbuf = BytesIO()
+    tbl_doc.save(tbuf)
+    tbl_docx = tbuf.getvalue()
+    tbl_rep = docx_rep.model_copy(
+        update={
+            "sha256": f"sha256:{hashlib.sha256(tbl_docx).hexdigest()}",
+            "byte_size": len(tbl_docx),
+        }
+    )
+    tbl_rr = rr.model_copy(update={"artifacts": [pdf_rep, tbl_rep]})
+    tbl_res, _, _ = run_artifact_integrity_gate(
+        view=view,
+        template=tmpl,
+        render_result=tbl_rr,
+        pdf_bytes=pdf_bytes,
+        docx_bytes=tbl_docx,
+        intent=QACandidateIntent.CV_RELEASE,
+    )
+    assert "docx_unexpected_table" in tbl_res.finding_codes

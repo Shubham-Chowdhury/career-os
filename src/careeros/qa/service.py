@@ -98,29 +98,92 @@ def _safe_execute(gate_id: str, fn: Callable[[], QAGateResult]) -> QAGateResult:
 
 def _run_schema_gate(candidate: QACandidateInput) -> QAGateResult:
     snap_digest = candidate.snapshot.compute_digest()
-    has_any = candidate.cv_document is not None or candidate.portfolio_content is not None
-    if not has_any:
-        return QAGateResult(
-            gate_id="qa_schema_integrity",
-            status=QAGateStatus.FAIL,
-            severity=QASeverity.CRITICAL,
-            finding_codes=["no_candidate_provided"],
-            findings=[
+    eff_doc = candidate.cv_document or (
+        candidate.cv_render_result.final_document
+        if candidate.cv_render_result is not None
+        else None
+    )
+    findings: list[QAFinding] = []
+
+    if candidate.intent == QACandidateIntent.PORTFOLIO_ONLY:
+        if candidate.portfolio_content is None:
+            findings.append(
                 QAFinding(
-                    code="no_candidate_provided",
+                    code="portfolio_content_missing",
                     severity=QASeverity.CRITICAL,
-                    location="candidate",
+                    location="candidate.portfolio_content",
                     requirement_id="REQ-DAT-001",
-                    detail="At least one CV or portfolio candidate is required for QA.",
+                    detail="PORTFOLIO_ONLY intent requires portfolio_content.",
                 )
-            ],
-            requirement_ids=["REQ-DAT-001"],
-            candidate_digest=snap_digest,
+            )
+        if any(
+            x is not None
+            for x in (
+                candidate.cv_document,
+                candidate.cv_view,
+                candidate.cv_render_result,
+                candidate.pdf_bytes,
+                candidate.docx_bytes,
+            )
+        ):
+            findings.append(
+                QAFinding(
+                    code="cv_context_unexpected_for_portfolio_only",
+                    severity=QASeverity.CRITICAL,
+                    location="candidate.intent",
+                    requirement_id="REQ-DAT-001",
+                    detail="PORTFOLIO_ONLY candidate must not include CV artifacts or documents.",
+                )
+            )
+    elif candidate.intent == QACandidateIntent.CV_RELEASE:
+        if eff_doc is None:
+            findings.append(
+                QAFinding(
+                    code="cv_document_missing_for_release",
+                    severity=QASeverity.CRITICAL,
+                    location="candidate.cv_document",
+                    requirement_id="REQ-CON-010",
+                    detail="CV_RELEASE requires authoritative final CVContentDocument.",
+                )
+            )
+        if candidate.cv_template is None:
+            findings.append(
+                QAFinding(
+                    code="cv_template_missing_for_release",
+                    severity=QASeverity.CRITICAL,
+                    location="candidate.cv_template",
+                    requirement_id="REQ-CON-010",
+                    detail="CV_RELEASE requires explicit CVTemplateConfig.",
+                )
+            )
+        if candidate.cv_render_result is None:
+            findings.append(
+                QAFinding(
+                    code="cv_render_result_missing_for_release",
+                    severity=QASeverity.CRITICAL,
+                    location="candidate.cv_render_result",
+                    requirement_id="REQ-CON-010",
+                    detail="CV_RELEASE requires complete CVRenderResult provenance.",
+                )
+            )
+    elif eff_doc is None and candidate.portfolio_content is None:
+        findings.append(
+            QAFinding(
+                code="no_candidate_provided",
+                severity=QASeverity.CRITICAL,
+                location="candidate",
+                requirement_id="REQ-DAT-001",
+                detail="At least one CV or portfolio candidate is required for QA.",
+            )
         )
+
+    findings.sort(key=lambda f: (f.location, f.code))
     return QAGateResult(
         gate_id="qa_schema_integrity",
-        status=QAGateStatus.PASS,
+        status=QAGateStatus.FAIL if findings else QAGateStatus.PASS,
         severity=QASeverity.CRITICAL,
+        finding_codes=sorted({f.code for f in findings}),
+        findings=findings,
         requirement_ids=["REQ-DAT-001"],
         candidate_digest=snap_digest,
     )
@@ -198,6 +261,7 @@ def run_core_qa(
             cv_view=candidate.cv_view,
             template=candidate.cv_template,
             render_result=candidate.cv_render_result,
+            intent=candidate.intent,
             expected_template_resource_digest=candidate.expected_template_resource_digest,
         ),
     )
@@ -238,9 +302,10 @@ def run_core_qa(
         key=lambda g: g.gate_id,
     )
     gate_map = {g.gate_id: g for g in all_gates}
-    core_passed = all(gate_map[gid].status == QAGateStatus.PASS for gid in REQUIRED_CORE_GATE_IDS)
+    all_core_pass = all(gate_map[gid].status == QAGateStatus.PASS for gid in REQUIRED_CORE_GATE_IDS)
     any_failed = any(gate_map[gid].status == QAGateStatus.FAIL for gid in REQUIRED_CORE_GATE_IDS)
-    # Prompt 014-A2a never authorizes release while mandatory browser QA gates are NOT_RUN.
+    # SEMANTIC_PREVIEW can never receive core_qa_passed=True (FIX-002).
+    core_passed = all_core_pass and candidate.intent != QACandidateIntent.SEMANTIC_PREVIEW
     release_ready = False
     if core_passed:
         status = QAStatus.CORE_PASSED

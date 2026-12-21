@@ -2,7 +2,7 @@
 
 **Module:** `MOD-07` (`src/careeros/qa/`)
 **Task:** `T-701 Part 1` (Core privacy, grounding, artifact, and portfolio QA)
-**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (CI #70; `QA-F01`/`F03`/`F09` implemented; `QA-F02`/`F04`–`F08`/`F10` OPEN)
+**Status:** `CORRECTED — AWAITING HOSTED CLOUD VERIFICATION` (CI #71; `QA-F01`/`F03`/`F09` corrected; `QA-F02`/`F04`–`F08`/`F10` OPEN)
 
 ---
 
@@ -52,7 +52,7 @@ It **must not**:
 
 ## 5. Security Findings Status (`Prompt 014-A2`)
 
-- **`QA-F01` (Missing required CV artifacts):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`QACandidateIntent` enforces PDF+DOCX presence, no duplicates, and report↔bytes correspondence for `cv_release`; `semantic_preview` returns `NOT_RUN`/`INCOMPLETE`).
-- **`QA-F03` (DOCX page-count provenance):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (structural validation runs first, then independent LibreOffice+`pypdf` physical pagination; bypass flag ignored in `cv_release`).
-- **`QA-F09` (Renderer-safe projection binding):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (independently reconstructs `strip_to_renderer_safe(final_document)` and verifies full equality + `compute_projection_digest()`; `template_config_digest` validated separately from Typst resource `template_digest`).
+- **`QA-F01` (Missing required CV artifacts):** `CORRECTED — AWAITING HOSTED CLOUD VERIFICATION` (strict intent-specific schema/gate enforcement; `SEMANTIC_PREVIEW` never gets `core_qa_passed=True`).
+- **`QA-F03` (DOCX page-count provenance):** `CORRECTED — AWAITING HOSTED CLOUD VERIFICATION` (structural validation runs first, LibreOffice skipped on failure, PDF & DOCX observed page counts compared against declared metadata).
+- **`QA-F09` (Renderer-safe projection binding):** `CORRECTED — AWAITING HOSTED CLOUD VERIFICATION` (`final_semantic_digest`, `final_content_digest`, and `final_projection_digest` all mandatory; authoritative packaged Typst resource digest always verified unconditionally).
 - **Remaining OPEN Release-Blocking Findings:** `QA-F02`, `QA-F04`, `QA-F05`, `QA-F06`, `QA-F07`, `QA-F08`, `QA-F10`.

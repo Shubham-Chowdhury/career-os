@@ -11,8 +11,10 @@ from careeros.cv.models import (
     CVTemplateConfig,
 )
 from careeros.cv.render_models import CVRenderResult
+from careeros.cv.render_pdf import load_packaged_typst_template
 from careeros.cv.service import generate_cv_candidate
 from careeros.cv.synthetic import build_synthetic_cv_snapshot
+from careeros.cv.validation import strip_to_renderer_safe
 from careeros.knowledge.entities import ApprovalRecord, EvidenceRecord, VerifiedClaim
 from careeros.knowledge.enums import (
     ContributionScope,
@@ -25,7 +27,7 @@ from careeros.knowledge.enums import (
 from careeros.knowledge.privacy import record_content_digest
 from careeros.portfolio.models import PortfolioContent, PortfolioProject, PortfolioSkill
 from careeros.qa.grounding import run_claim_grounding_gate, run_final_cv_gate
-from careeros.qa.models import QAGateStatus
+from careeros.qa.models import QACandidateIntent, QAGateStatus
 
 _TS = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
 _SHA_A = f"sha256:{'a' * 64}"
@@ -54,7 +56,15 @@ def test_grounded_public_cv_and_final_cv_gate_pass() -> None:
     assert g_ground.status == QAGateStatus.PASS
     g_cv = run_final_cv_gate(snap, cv_document=doc, template=CVTemplateConfig())
     assert g_cv.status == QAGateStatus.PASS
-    assert run_final_cv_gate(snap, cv_document=None).status == QAGateStatus.PASS
+    assert run_final_cv_gate(
+        snap, cv_document=None, intent=QACandidateIntent.PORTFOLIO_ONLY
+    ).status == QAGateStatus.PASS
+    assert (
+        "cv_document_missing_for_release"
+        in run_final_cv_gate(
+            snap, cv_document=None, intent=QACandidateIntent.CV_RELEASE
+        ).finding_codes
+    )
 
 
 def test_cv_grounding_blocks_missing_stale_disputed_and_unauthorized_claims() -> None:
@@ -239,7 +249,8 @@ def test_grounding_coverage_branches_and_matching_render() -> None:
     snap, doc = _build_valid_public_cv()
     assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
     tmpl = CVTemplateConfig()
-    res_sha = f"sha256:{'c' * 64}"
+    _, res_sha = load_packaged_typst_template()
+    orig_view = strip_to_renderer_safe(doc)
     matching_render = CVRenderResult(
         status="rendered",
         audience=doc.audience,
@@ -249,6 +260,8 @@ def test_grounding_coverage_branches_and_matching_render() -> None:
         template_digest=res_sha,
         template_config_digest=tmpl.template_digest(),
         final_semantic_digest=doc.compute_semantic_digest(),
+        final_content_digest=orig_view.content_digest,
+        final_projection_digest=orig_view.compute_projection_digest(),
         rendered_at=_TS,
     )
     assert (
@@ -262,11 +275,32 @@ def test_grounding_coverage_branches_and_matching_render() -> None:
         == QAGateStatus.PASS
     )
 
+    # Forged render digest AND matching forged expected digest MUST BOTH fail (FIX-004)
+    forged_sha = f"sha256:{'f' * 64}"
+    forged_render = matching_render.model_copy(
+        update={
+            "template_digest": forged_sha,
+            "final_content_digest": None,
+            "final_projection_digest": None,
+        }
+    )
+    forged_codes = run_final_cv_gate(
+        snap,
+        cv_document=doc,
+        template=tmpl,
+        render_result=forged_render,
+        expected_template_resource_digest=forged_sha,
+    ).finding_codes
+    assert "cv_template_resource_digest_mismatch" in forged_codes
+    assert "cv_template_resource_constraint_mismatch" in forged_codes
+    assert "cv_missing_final_content_digest" in forged_codes
+    assert "cv_missing_final_projection_digest" in forged_codes
+
     # Group D: config/resource digest substitution, identity mismatch & missing final digest
     sub_render = matching_render.model_copy(
         update={
             "template_digest": tmpl.template_digest(),
-            "template_config_digest": res_sha,
+            "template_config_digest": forged_sha,
             "template_version": "9.9.9",
             "final_semantic_digest": None,
         }
@@ -284,9 +318,6 @@ def test_grounding_coverage_branches_and_matching_render() -> None:
     assert "cv_missing_final_semantic_digest" in sub_codes
 
     # Group C: mutated cv_view bullet with unchanged content_digest MUST be rejected (QA-F09)
-    from careeros.cv.validation import strip_to_renderer_safe
-
-    orig_view = strip_to_renderer_safe(doc)
     mut_sections = list(orig_view.sections)
     first_sec = mut_sections[0]
     first_ent = first_sec.entries[0]

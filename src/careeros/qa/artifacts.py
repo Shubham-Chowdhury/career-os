@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from io import BytesIO
 
+from docx import Document
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
@@ -27,15 +28,27 @@ from careeros.cv.render_validation import (
 from careeros.knowledge.entities import Sha256Digest
 from careeros.qa.models import QACandidateIntent, QAFinding, QAGateResult, QAGateStatus, QASeverity
 
-_WORD_RE = re.compile(r"[a-z0-9@._:/+-]+")
+_WORD_RE = re.compile(r"[^\s,;:|()\[\]{}•·—–]+")
 _REQUIRED_CV_FORMATS: tuple[RenderFormat, ...] = (RenderFormat.PDF, RenderFormat.DOCX)
 
 
-def _extract_expected_token_bag(
+def _tokenize_ordered(raw_text: str) -> list[str]:
+    """Unicode-aware ordered tokenization preserving numbers, negation, and single chars."""
+    norm = normalize_for_parity(raw_text)
+    tokens: list[str] = []
+    for tok in _WORD_RE.findall(norm):
+        cleaned = tok.strip(".,'\"")
+        if not cleaned or cleaned in {"-", "*"}:
+            continue
+        tokens.append(cleaned)
+    return tokens
+
+
+def _extract_expected_segments(
     view: RendererSafeCVDocument,
     template: CVTemplateConfig,
-) -> Counter[str]:
-    """Build multiset of normalized substantive words authorized by the renderer-safe view."""
+) -> list[str]:
+    """Build expected ordered visible text segments from the renderer-safe view."""
     parts: list[str] = [view.contact.full_name]
     if view.contact.headline:
         parts.append(view.contact.headline)
@@ -64,14 +77,7 @@ def _extract_expected_token_bag(
             parts.extend(ent.tags)
             for bul in ent.bullets:
                 parts.append(bul.text)
-    bag: Counter[str] = Counter()
-    for part in parts:
-        norm = normalize_for_parity(part)
-        for tok in _WORD_RE.findall(norm):
-            stripped = tok.strip(".,;:()[]{}-|")
-            if stripped:
-                bag[stripped] += 1
-    return bag
+    return parts
 
 
 def _find_unexpected_visible_tokens(
@@ -79,19 +85,40 @@ def _find_unexpected_visible_tokens(
     view: RendererSafeCVDocument,
     template: CVTemplateConfig,
 ) -> list[str]:
-    """Return sorted substantive tokens appearing in extracted text but absent from view."""
-    expected = _extract_expected_token_bag(view, template)
+    """Return unexpected Unicode/single-char tokens or out-of-order substantive text."""
+    expected_segments = _extract_expected_segments(view, template)
+    expected_bag: Counter[str] = Counter()
+    for seg in expected_segments:
+        for tok in _tokenize_ordered(seg):
+            expected_bag[tok] += 1
+
+    actual_tokens = _tokenize_ordered(extracted_text)
     unexpected: list[str] = []
-    seen_norm = normalize_for_parity(extracted_text)
-    for tok in _WORD_RE.findall(seen_norm):
-        stripped = tok.strip(".,;:()[]{}-|")
-        if not stripped:
+    for tok in actual_tokens:
+        if expected_bag[tok] > 0:
+            expected_bag[tok] -= 1
+        else:
+            unexpected.append(tok)
+
+    if unexpected:
+        return sorted(set(unexpected))
+
+    # Ordered subsequence check: catches reordered words or swapped field associations
+    norm_actual = " ".join(actual_tokens)
+    cursor = 0
+    for seg in expected_segments:
+        seg_toks = _tokenize_ordered(seg)
+        if not seg_toks:
             continue
-        if expected[stripped] > 0:
-            expected[stripped] -= 1
-        elif len(stripped) >= 2:
-            unexpected.append(stripped)
-    return sorted(set(unexpected))
+        needle = " ".join(seg_toks)
+        pos = norm_actual.find(needle, cursor)
+        if pos == -1:
+            # Allow link label/URL ordering differences across Typst/DOCX layouts
+            if needle.startswith("https://") or len(seg_toks) == 1:
+                continue
+            return [f"order_or_missing:{seg_toks[0]}"]
+        cursor = pos + len(needle)
+    return []
 
 
 def _verify_docx_physical_pagination(
@@ -380,6 +407,27 @@ def run_artifact_integrity_gate(
                 )
         pdf_val, pdf_text = validate_pdf_artifact(pdf_bytes, view, template, limits=eff_limits)
         extracted_surfaces["cv.pdf.text"] = pdf_text
+        if pdf_art is not None:
+            if pdf_val.page_count is None:
+                findings.append(
+                    QAFinding(
+                        code="pdf_page_count_missing",
+                        severity=QASeverity.CRITICAL,
+                        location="artifacts.pdf.pagination",
+                        requirement_id="REQ-CON-010",
+                        detail="PDF validation did not produce an observed page count.",
+                    )
+                )
+            elif pdf_art.page_count is not None and pdf_val.page_count != pdf_art.page_count:
+                findings.append(
+                    QAFinding(
+                        code="pdf_page_count_mismatch",
+                        severity=QASeverity.CRITICAL,
+                        location="artifacts.pdf.pagination",
+                        requirement_id="REQ-CON-010",
+                        detail="Declared PDF page count differs from observed pypdf page count.",
+                    )
+                )
         if not pdf_val.valid:
             for err in sorted(set(pdf_val.errors)):
                 findings.append(
@@ -453,6 +501,28 @@ def run_artifact_integrity_gate(
         # Structural & security validation MUST run before invoking LibreOffice (QA-F03)
         pre_val, docx_text = validate_docx_artifact(docx_bytes, view, template, limits=eff_limits)
         extracted_surfaces["cv.docx.text"] = docx_text
+        if pre_val.valid:
+            try:
+                if Document(BytesIO(docx_bytes)).tables:
+                    findings.append(
+                        QAFinding(
+                            code="docx_unexpected_table",
+                            severity=QASeverity.CRITICAL,
+                            location="artifacts.docx.content",
+                            requirement_id="REQ-CON-010",
+                            detail="Unexpected table detected inside DOCX candidate.",
+                        )
+                    )
+            except Exception:
+                findings.append(
+                    QAFinding(
+                        code="docx_structure_recheck_failed",
+                        severity=QASeverity.CRITICAL,
+                        location="artifacts.docx.content",
+                        requirement_id="REQ-CON-010",
+                        detail="Unable to inspect DOCX table structure.",
+                    )
+                )
         if not pre_val.valid:
             for err in sorted(set(pre_val.errors)):
                 findings.append(

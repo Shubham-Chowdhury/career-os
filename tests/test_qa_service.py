@@ -84,3 +84,54 @@ def test_cli_qa_demo_and_synthetic_helper() -> None:
     assert payload["release_ready"] is False
     assert payload["live_deployment_performed"] is False
     assert len(payload["browser_gates_pending"]) == 3
+
+
+def test_fix002_intent_schema_combinations() -> None:
+    from careeros.qa.models import QACandidateIntent
+
+    cand = build_synthetic_qa_candidate()
+
+    # CV_RELEASE missing render_result & template fails closed
+    cv_rel = cand.model_copy(
+        update={
+            "intent": QACandidateIntent.CV_RELEASE,
+            "cv_render_result": None,
+            "cv_template": None,
+        }
+    )
+    r_cv = run_core_qa(cv_rel, evaluated_at=_TS)
+    schema_cv = next(g for g in r_cv.gates if g.gate_id == "qa_schema_integrity")
+    assert schema_cv.status == QAGateStatus.FAIL
+    assert "cv_render_result_missing_for_release" in schema_cv.finding_codes
+    assert "cv_template_missing_for_release" in schema_cv.finding_codes
+
+    # PORTFOLIO_ONLY with missing portfolio_content AND unexpected CV document fails
+    po_bad = cand.model_copy(
+        update={
+            "intent": QACandidateIntent.PORTFOLIO_ONLY,
+            "portfolio_content": None,
+        }
+    )
+    r_po = run_core_qa(po_bad, evaluated_at=_TS)
+    schema_po = next(g for g in r_po.gates if g.gate_id == "qa_schema_integrity")
+    assert schema_po.status == QAGateStatus.FAIL
+    assert "portfolio_content_missing" in schema_po.finding_codes
+    assert "cv_context_unexpected_for_portfolio_only" in schema_po.finding_codes
+
+    # Valid PORTFOLIO_ONLY (no CV context) passes schema & artifact gates
+    po_ok = cand.model_copy(
+        update={
+            "intent": QACandidateIntent.PORTFOLIO_ONLY,
+            "cv_document": None,
+            "cv_view": None,
+            "cv_template": None,
+            "cv_render_result": None,
+            "pdf_bytes": None,
+            "docx_bytes": None,
+        }
+    )
+    r_po_ok = run_core_qa(po_ok, evaluated_at=_TS)
+    schema_ok = next(g for g in r_po_ok.gates if g.gate_id == "qa_schema_integrity")
+    art_ok = next(g for g in r_po_ok.gates if g.gate_id == "qa_artifact_byte_integrity")
+    assert schema_ok.status == QAGateStatus.PASS
+    assert art_ok.status == QAGateStatus.PASS

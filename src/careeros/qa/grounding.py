@@ -28,7 +28,13 @@ from careeros.knowledge.enums import (
 )
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.portfolio.models import PortfolioContent
-from careeros.qa.models import QAFinding, QAGateResult, QAGateStatus, QASeverity
+from careeros.qa.models import (
+    QACandidateIntent,
+    QAFinding,
+    QAGateResult,
+    QAGateStatus,
+    QASeverity,
+)
 
 _DISALLOWED_STATES = frozenset(
     {VerificationState.DISPUTED, VerificationState.REVOKED, VerificationState.UNKNOWN}
@@ -255,10 +261,29 @@ def run_final_cv_gate(
     template: CVTemplateConfig | None = None,
     budget: ContentBudgetPolicy | None = None,
     render_result: CVRenderResult | None = None,
+    intent: QACandidateIntent = QACandidateIntent.CV_RELEASE,
     expected_template_resource_digest: str | None = None,
 ) -> QAGateResult:
     """Validate final post-trimming CV semantic identity, view, and template provenance."""
     if cv_document is None:
+        if intent == QACandidateIntent.CV_RELEASE:
+            return QAGateResult(
+                gate_id="qa_final_cv_integrity",
+                status=QAGateStatus.FAIL,
+                severity=QASeverity.CRITICAL,
+                finding_codes=["cv_document_missing_for_release"],
+                findings=[
+                    QAFinding(
+                        code="cv_document_missing_for_release",
+                        severity=QASeverity.CRITICAL,
+                        location="cv.document",
+                        requirement_id="REQ-CON-010",
+                        detail="Authoritative final CVContentDocument is required for CV_RELEASE.",
+                    )
+                ],
+                requirement_ids=["REQ-CON-010"],
+                details={"cv_present": "false"},
+            )
         return QAGateResult(
             gate_id="qa_final_cv_integrity",
             status=QAGateStatus.PASS,
@@ -420,13 +445,12 @@ def run_final_cv_gate(
                         detail="Rendered template_config_digest differs from authorized config.",
                     )
                 )
-        res_digest = expected_template_resource_digest
-        if res_digest is None:
-            try:
-                _, res_digest = load_packaged_typst_template()
-            except CVRenderingError:
-                res_digest = None
-        if res_digest is None or render_result.template_digest != res_digest:
+        # Always verify against authoritative packaged Typst resource digest (FIX-004)
+        try:
+            _, auth_res_digest = load_packaged_typst_template()
+        except CVRenderingError:
+            auth_res_digest = None
+        if auth_res_digest is None or render_result.template_digest != auth_res_digest:
             findings.append(
                 QAFinding(
                     code="cv_template_resource_digest_mismatch",
@@ -434,6 +458,19 @@ def run_final_cv_gate(
                     location="cv.render_result.template_digest",
                     requirement_id="REQ-CON-010",
                     detail="Rendered template resource digest does not match packaged template.",
+                )
+            )
+        if (
+            expected_template_resource_digest is not None
+            and expected_template_resource_digest != auth_res_digest
+        ):
+            findings.append(
+                QAFinding(
+                    code="cv_template_resource_constraint_mismatch",
+                    severity=QASeverity.CRITICAL,
+                    location="cv.expected_template_resource_digest",
+                    requirement_id="REQ-CON-010",
+                    detail="Caller template resource digest does not match packaged template.",
                 )
             )
         if render_result.final_semantic_digest is None:
@@ -456,10 +493,37 @@ def run_final_cv_gate(
                     detail="Post-trimming CVRenderResult semantic digest differs from CV document.",
                 )
             )
-        if (
-            render_result.final_projection_digest is not None
-            and render_result.final_projection_digest != reconstructed_proj_digest
-        ):
+        if render_result.final_content_digest is None:
+            findings.append(
+                QAFinding(
+                    code="cv_missing_final_content_digest",
+                    severity=QASeverity.CRITICAL,
+                    location="cv.render_result.final_content_digest",
+                    requirement_id="REQ-CON-010",
+                    detail="CVRenderResult is missing required final_content_digest.",
+                )
+            )
+        elif render_result.final_content_digest != reconstructed_view.content_digest:
+            findings.append(
+                QAFinding(
+                    code="cv_final_content_digest_mismatch",
+                    severity=QASeverity.CRITICAL,
+                    location="cv.render_result.final_content_digest",
+                    requirement_id="REQ-CON-010",
+                    detail="Rendered final_content_digest differs from reconstructed view.",
+                )
+            )
+        if render_result.final_projection_digest is None:
+            findings.append(
+                QAFinding(
+                    code="cv_missing_final_projection_digest",
+                    severity=QASeverity.CRITICAL,
+                    location="cv.render_result.final_projection_digest",
+                    requirement_id="REQ-CON-010",
+                    detail="CVRenderResult is missing required final_projection_digest.",
+                )
+            )
+        elif render_result.final_projection_digest != reconstructed_proj_digest:
             findings.append(
                 QAFinding(
                     code="cv_final_projection_digest_mismatch",
