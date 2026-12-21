@@ -32,9 +32,7 @@ def test_core_qa_fails_on_canary_no_candidate_and_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cand = build_synthetic_qa_candidate()
-    probe = cand.model_copy(
-        update={"extra_public_surfaces": {"leak.txt": "ghp_" + ("X" * 24)}}
-    )
+    probe = cand.model_copy(update={"extra_public_surfaces": {"leak.txt": "ghp_" + ("X" * 24)}})
     r_leak = run_core_qa(probe, evaluated_at=_TS)
     assert r_leak.status == QAStatus.FAILED
     assert r_leak.core_qa_passed is False

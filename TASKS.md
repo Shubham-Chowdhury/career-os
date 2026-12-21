@@ -53,8 +53,8 @@
 ## Phase 7 — Quality Assurance, Automation & Release Recovery (`MOD-07`, `MOD-08`)
 *Dependencies: `CP-4`, `CP-6`.*
 - [-] `T-701`: Implement `MOD-07` QA gates:
-  - **Part 1 (Core Privacy, Grounding, Artifact & Portfolio QA):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A`).
-  - **Part 2 (Hosted Playwright Visual, Mobile, A11y & Link QA):** `NOT STARTED` (`TEST-015`/`TEST-016`/`TEST-017`).
+  - **Part 1 (Core Privacy, Grounding, Artifact & Portfolio QA):** `CORRECTED — AWAITING HOSTED CLOUD VERIFICATION AND MANDATORY SECURITY HARDENING` (`Prompt 014-A1` resolved CI #67; `Prompt 014-A2` `PENDING` for `QA-F01`–`QA-F10`).
+  - **Part 2 (Hosted Playwright Visual, Mobile, A11y & Link QA):** `NOT STARTED` (`TEST-015`/`TEST-016`/`TEST-017` `PENDING`).
 - [ ] `T-702`: Implement `MOD-08` release manifests, candidate preview, atomic deploy, and rollback manager.
 - [ ] `T-703`: Implement daily lightweight GitHub Actions check + 240-hour reconciliation + `workflow_dispatch` controls.
 - **Checkpoint `CP-7`:** Full end-to-end dry run (`preview` + simulated `publish` + simulated `rollback`) passes in CI.

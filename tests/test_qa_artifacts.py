@@ -151,4 +151,4 @@ def test_real_rendered_pdf_and_docx_verify_and_detect_tampering() -> None:
     assert "artifact_render_not_succeeded" in e_res.finding_codes
     assert "pdf_missing_artifact_report" in e_res.finding_codes
     assert "docx_missing_artifact_report" in e_res.finding_codes
-    assert RenderFormat.PDF == "pdf"
+    assert RenderFormat.PDF.value == "pdf"

@@ -96,9 +96,10 @@ def test_cv_grounding_blocks_missing_stale_disputed_and_unauthorized_claims() ->
             ]
         }
     )
-    assert "ungrounded_cv_bullet" in run_claim_grounding_gate(
-        snap, cv_document=no_claim_doc
-    ).finding_codes
+    assert (
+        "ungrounded_cv_bullet"
+        in run_claim_grounding_gate(snap, cv_document=no_claim_doc).finding_codes
+    )
 
     # Disputed / wrong-subject / archived evidence / missing approval
     snap_bad_ev = snap.model_copy(
@@ -114,9 +115,10 @@ def test_cv_grounding_blocks_missing_stale_disputed_and_unauthorized_claims() ->
             ]
         }
     )
-    assert "invalid_claim_evidence" in run_claim_grounding_gate(
-        snap_bad_ev, cv_document=doc
-    ).finding_codes
+    assert (
+        "invalid_claim_evidence"
+        in run_claim_grounding_gate(snap_bad_ev, cv_document=doc).finding_codes
+    )
 
     claim_dis = VerifiedClaim(
         id=snap.claims[0].id,
@@ -136,9 +138,10 @@ def test_cv_grounding_blocks_missing_stale_disputed_and_unauthorized_claims() ->
 
     # Missing claim in snapshot
     snap_empty_cl = snap.model_copy(update={"claims": []})
-    assert "missing_or_archived_claim" in run_claim_grounding_gate(
-        snap_empty_cl, cv_document=doc
-    ).finding_codes
+    assert (
+        "missing_or_archived_claim"
+        in run_claim_grounding_gate(snap_empty_cl, cv_document=doc).finding_codes
+    )
 
 
 def test_portfolio_grounding_blocks_unsupported_highlights_and_skills() -> None:
@@ -200,7 +203,7 @@ def test_final_cv_gate_catches_stale_snapshot_and_render_mismatch() -> None:
     bad_render = CVRenderResult(
         status="rendered",
         audience=CVAudience.PRIVATE,
-        destination=PublicationDestination.PRIVATE_CV,
+        destination=PublicationDestination.PUBLIC_CV,
         template_id="tmpl_ats_neutral_v1",
         template_version="1.0.0",
         template_digest=_SHA_B,
@@ -224,5 +227,88 @@ def test_final_cv_gate_catches_stale_snapshot_and_render_mismatch() -> None:
     ):
         assert code in res.finding_codes
     assert date(2026, 12, 21).year == 2026
-    assert EvidenceSourceType.GITHUB_REPOSITORY == "github_repository"
-    assert ContributionScope.INDIVIDUAL_CONTRIBUTION == "individual_contribution"
+    assert EvidenceSourceType.GITHUB_REPOSITORY.value == "github_repository"
+    assert ContributionScope.INDIVIDUAL_CONTRIBUTION.value == "individual_contribution"
+
+
+def test_grounding_coverage_branches_and_matching_render() -> None:
+    from careeros.cv.models import CVContentDocument
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    snap, doc = _build_valid_public_cv()
+    assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+    tmpl = CVTemplateConfig()
+    matching_render = CVRenderResult(
+        status="rendered",
+        audience=doc.audience,
+        destination=doc.destination,
+        template_id=tmpl.template_id,
+        template_version=tmpl.template_version,
+        template_digest=tmpl.template_digest(),
+        final_semantic_digest=doc.compute_semantic_digest(),
+        rendered_at=_TS,
+    )
+    assert (
+        run_final_cv_gate(
+            snap, cv_document=doc, template=tmpl, render_result=matching_render
+        ).status
+        == QAGateStatus.PASS
+    )
+
+    # Claim with empty evidence and owner_confirmed=False via model_construct
+    c0 = snap.claims[0]
+    unconf_claim = VerifiedClaim.model_construct(
+        **{**c0.model_dump(mode="python"), "evidence_ids": [], "owner_confirmed": False}
+    )
+    snap_unconf = snap.model_copy(update={"claims": [unconf_claim, *snap.claims[1:]]})
+    assert (
+        "unconfirmed_claim_without_evidence"
+        in run_claim_grounding_gate(snap_unconf, cv_document=doc).finding_codes
+    )
+
+    # Portfolio grounding: disallowed claim, private claim, unapproved claim, stale evidence,
+    # and approved skill with valid public evidence vs skill without valid public evidence.
+    pub_proj = next(p for p in snap.projects if p.id == "proj_cvpub01")
+    pub_claim = next(c for c in snap.claims if c.entity_id == "proj_cvpub01")
+    ev_stale = EvidenceRecord(**{**snap.evidence[0].model_dump(), "is_current": False})
+    cl_dis = pub_claim.model_copy(
+        update={"id": "claim_qadis1", "verification_state": VerificationState.DISPUTED}
+    )
+    cl_priv = pub_claim.model_copy(
+        update={"id": "claim_qaprv1", "privacy_tier": PrivacyClassification.PRIVATE}
+    )
+    cl_noap = pub_claim.model_copy(update={"id": "claim_qanoa1"})
+    cl_stale = pub_claim.model_copy(
+        update={"id": "claim_qastl1", "evidence_ids": [ev_stale.id]}
+    )
+    snap_mix = snap.model_copy(
+        update={
+            "evidence": [ev_stale, *snap.evidence[1:]],
+            "claims": [cl_dis, cl_priv, cl_noap, cl_stale],
+        }
+    )
+    port_mix = PortfolioContent(
+        projects=[
+            PortfolioProject(
+                id=pub_proj.id,
+                title=pub_proj.title,
+                summary="Summary",
+                highlights=[pub_claim.text],
+            )
+        ],
+        skills=[PortfolioSkill(id="skill_cvpy01", name="Python", category="language")],
+    )
+    mix_res = run_claim_grounding_gate(snap_mix, portfolio_content=port_mix)
+    assert "unsupported_portfolio_highlight" in mix_res.finding_codes
+    assert "unsupported_portfolio_skill" in mix_res.finding_codes
+
+    # Valid approved skill with current public evidence passes grounding
+    assert (
+        run_claim_grounding_gate(
+            snap,
+            portfolio_content=PortfolioContent(
+                skills=[PortfolioSkill(id="skill_cvpy01", name="Python", category="language")]
+            ),
+        ).status
+        == QAGateStatus.PASS
+    )

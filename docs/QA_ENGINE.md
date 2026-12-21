@@ -1,8 +1,8 @@
 # Core Quality Assurance Engine (`docs/QA_ENGINE.md`)
 
-**Module:** `MOD-07` (`src/careeros/qa/`)  
-**Task:** `T-701 Part 1` (Core privacy, grounding, artifact, and portfolio QA)  
-**Status:** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (CI #67)
+**Module:** `MOD-07` (`src/careeros/qa/`)
+**Task:** `T-701 Part 1` (Core privacy, grounding, artifact, and portfolio QA)
+**Status:** `CORRECTED — AWAITING HOSTED CLOUD VERIFICATION AND MANDATORY SECURITY HARDENING` (CI #68; `Prompt 014-A2` `PENDING`)
 
 ---
 
@@ -47,3 +47,18 @@ It **must not**:
 - Synthetic fixtures verify logic and hosted toolchains (Typst/LibreOffice), not live production data (`TEST-032`).
 - Hosted Playwright visual, mobile, accessibility, and link verification (`TEST-015`/`TEST-016`/`TEST-017`) belong to `T-701 Part 2` (`Prompt 014-B`).
 - Release signing, real approval enforcement, atomic deployment, and rollback belong to `T-702`.
+
+---
+
+## 5. Open Release-Blocking Security Findings (`Prompt 014-A2` — `PENDING`)
+
+- **`QA-F01` (Missing required CV artifacts):** `run_artifact_integrity_gate()` passes when `pdf_bytes`, `docx_bytes`, and `render_result` are all `None` and lacks candidate-intent requirements distinguishing omitted mandatory artifacts.
+- **`QA-F02` (Incomplete textual grounding):** `run_claim_grounding_gate()` validates CV claim IDs/evidence and portfolio highlights, but needs full authoritative matching of `bul.text` and portfolio summaries/factual fields.
+- **`QA-F03` (DOCX page-count provenance):** `artifacts.py` trusts `page_count_verified`/`page_count_method` from `RenderArtifactReport` rather than independent physical pagination proof.
+- **`QA-F04` (Public CV provenance):** `run_portfolio_qa_gate()` checks `public_cv_pdf_bytes` against `PortfolioPublicCV.sha256` without binding to a freshly validated public CV document and render result.
+- **`QA-F05` (Inventory proof authenticity):** `InventoryCompletenessProof` validates shape and digest presence without binding to real collector/vault completion evidence.
+- **`QA-F06` (Caller-controlled contact disclosure):** `allowed_public_emails`/`allowed_public_phones` are accepted from `QACandidateInput` without independent destination-specific approval derivation.
+- **`QA-F07` (Scan-surface overwrite):** `surfaces.update(extra_public_surfaces)` in `run_core_qa()` can overwrite extracted artifact surfaces on duplicate keys.
+- **`QA-F08` (Optional presentation context):** `run_portfolio_qa_gate()` skips presentation/baseline checks when `manifest` or `baseline` is omitted.
+- **`QA-F09` (Renderer-safe projection binding):** Supplied `cv_view` is not compared to an independently reconstructed `strip_to_renderer_safe()` projection of the verified final semantic document.
+- **`QA-F10` (Report trust boundary):** `verify_report_binding()` checks canonical digest/binding consistency, not trusted execution provenance; a digest alone does not prove gates actually ran.

@@ -118,11 +118,14 @@ def test_reject_missing_duplicate_and_contradictory_gates() -> None:
     with pytest.raises(ValidationError, match="release_ready cannot be True"):
         _make_report(_passing_gates(include_browser_pass=False), release_ready=True)
 
-    # Tampered digest rejected
+    # Tampered digest rejected on explicit validation and in-memory binding check
     r_ok = _make_report(_passing_gates())
+    tampered_payload = r_ok.model_dump(mode="python")
+    tampered_payload["report_digest"] = _SHA_B
     with pytest.raises(ValidationError, match="report_digest"):
-        r_ok.model_copy(update={"report_digest": _SHA_B})
-    tampered = QAReport.model_construct(**{**r_ok.model_dump(), "report_digest": _SHA_B})
+        QAReport.model_validate(tampered_payload)
+
+    tampered = r_ok.model_copy(update={"report_digest": _SHA_B})
     ok_t, errs_t = verify_report_binding(tampered, r_ok.bindings)
     assert not ok_t and "report_digest_mismatch" in errs_t
 

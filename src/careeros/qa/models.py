@@ -84,9 +84,7 @@ class QAGateResult(StrictBaseModel):
     def _reject_contradictory_pass(self) -> QAGateResult:
         if self.status == QAGateStatus.PASS:
             blocking = [
-                f
-                for f in self.findings
-                if f.severity in (QASeverity.CRITICAL, QASeverity.HIGH)
+                f for f in self.findings if f.severity in (QASeverity.CRITICAL, QASeverity.HIGH)
             ]
             if blocking:
                 raise ValueError(
