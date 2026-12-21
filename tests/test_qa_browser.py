@@ -44,7 +44,7 @@ def _make_binding(
         fixture_id="synth_portfolio_v1",
         browser_version=browser_version,
         evaluated_at=_TS,
-        evidence_classification=classification,  # type: ignore[arg-type]
+        evidence_classification=classification,
     )
 
 

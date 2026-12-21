@@ -54,7 +54,7 @@
 *Dependencies: `CP-4`, `CP-6`.*
 - [-] `T-701`: Implement `MOD-07` QA gates:
   - **Part 1 (Core Privacy, Grounding, Artifact & Portfolio QA):** [x] `HOSTED CI #82 VERIFIED (SYNTHETIC)` (`df94382`, `runs/50869303544`, `387 passed`, `95.50%` aggregate; live `T-702` receipt signing/storage and remaining grounding notes pending).
-  - **Part 2 (Hosted Playwright Visual, Mobile, A11y & Link QA):** `NPM LOCKFILE VERIFIED — AWAITING HOSTED BROWSER QA EXECUTION` (`Prompt 014-B2`; Bootstrap #1 `runs/50875953610` verified: `playwright@1.66.1`, `playwright-core@1.66.1`, `axe-core@4.14.1`, SHA-256 `9AF143F5...E7F07D63`; `TEST-015`/`TEST-016`/`TEST-017` `PENDING` actual hosted Chromium execution).
+  - **Part 2 (Hosted Playwright Visual, Mobile, A11y & Link QA):** `HOSTED SYNTHETIC BROWSER QA #1 PASSED — AWAITING FOUNDATION CI #85` (`Prompt 014-B3`; Browser QA #1 `runs/50880945420` passed on Chromium `161.0.8219.4`: `TEST-015`/`TEST-016`/`TEST-017` **PASSED (hosted synthetic automated)**; CI #84 `runs/50880800126` failed solely on 1 unused `type: ignore` now removed; live production & manual review remain pending; `release_ready=False`).
 - [ ] `T-702`: Implement `MOD-08` release manifests, candidate preview, atomic deploy, and rollback manager.
 - [ ] `T-703`: Implement daily lightweight GitHub Actions check + 240-hour reconciliation + `workflow_dispatch` controls.
 - **Checkpoint `CP-7`:** Full end-to-end dry run (`preview` + simulated `publish` + simulated `rollback`) passes in CI.
