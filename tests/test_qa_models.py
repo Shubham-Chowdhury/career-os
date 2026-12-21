@@ -144,3 +144,68 @@ def test_reject_missing_duplicate_and_contradictory_gates() -> None:
     )
     ok_rel, errs_rel = verify_report_binding(r_rel, r_rel.bindings)
     assert ok_rel and errs_rel == []
+
+
+def test_qa_f10_trusted_execution_verification_boundary() -> None:
+    from careeros.qa.models import TrustedExecutionReceipt, verify_trusted_qa_report
+
+    r_rel = _make_report(
+        _passing_gates(include_browser_pass=True),
+        status=QAStatus.RELEASE_READY,
+        release_ready=True,
+    )
+    receipt = TrustedExecutionReceipt(
+        execution_id="exec_synth_001",
+        report_digest=r_rel.report_digest,
+        snapshot_digest=r_rel.bindings.snapshot_digest,
+        evidence_classification="synthetic",
+        verifier_kind="independent_reexecution",
+        verified_at=_TS,
+    )
+
+    # Matching digest alone WITHOUT receipt fails closed
+    ok_no_rec, errs_no_rec = verify_trusted_qa_report(
+        r_rel, expected_bindings=r_rel.bindings, execution_receipt=None, allow_synthetic=True
+    )
+    assert not ok_no_rec and "missing_trusted_execution_receipt" in errs_no_rec
+
+    # Synthetic receipt rejected when production is required
+    ok_prod, errs_prod = verify_trusted_qa_report(
+        r_rel, expected_bindings=r_rel.bindings, execution_receipt=receipt, allow_synthetic=False
+    )
+    assert not ok_prod and "synthetic_evidence_not_production_authorized" in errs_prod
+
+    # Synthetic receipt accepted only when allow_synthetic=True and bindings match
+    ok_syn, errs_syn = verify_trusted_qa_report(
+        r_rel, expected_bindings=r_rel.bindings, execution_receipt=receipt, allow_synthetic=True
+    )
+    assert ok_syn and errs_syn == []
+
+    # Receipt mismatch on report_digest or snapshot_digest fails closed
+    bad_rec = receipt.model_copy(update={"report_digest": _SHA_B, "snapshot_digest": _SHA_B})
+    ok_bad, errs_bad = verify_trusted_qa_report(
+        r_rel, expected_bindings=r_rel.bindings, execution_receipt=bad_rec, allow_synthetic=True
+    )
+    assert not ok_bad
+    assert "execution_receipt_digest_mismatch" in errs_bad
+    assert "execution_receipt_snapshot_mismatch" in errs_bad
+
+    # Malformed report via model_copy fails closed with zero leaked canary
+    bad_rep = r_rel.model_copy(update={"status": "CANARY_SECRET_STATUS"})
+    ok_inv, errs_inv = verify_trusted_qa_report(
+        bad_rep, expected_bindings=r_rel.bindings, execution_receipt=receipt, allow_synthetic=True
+    )
+    assert not ok_inv and errs_inv == ["report_schema_invalid"]
+
+    # Browser-pending report cannot authorize release even with valid receipt
+    r_pending = _make_report(_passing_gates(include_browser_pass=False))
+    pend_rec = receipt.model_copy(update={"report_digest": r_pending.report_digest})
+    ok_pend, errs_pend = verify_trusted_qa_report(
+        r_pending,
+        expected_bindings=r_pending.bindings,
+        execution_receipt=pend_rec,
+        allow_synthetic=True,
+    )
+    assert not ok_pend
+    assert "required_gate_not_passing" in errs_pend
+    assert "release_qa_incomplete" in errs_pend

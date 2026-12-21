@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 
 from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError
 
 from careeros.cv.eligibility import (
     index_approvals_by_target,
@@ -768,8 +769,10 @@ def run_final_cv_gate(
     findings: list[QAFinding] = []
     # Revalidate full nested structure to catch unvalidated model_copy(update=...) mutations
     try:
-        validated_doc = CVContentDocument.model_validate(cv_document.model_dump(mode="python"))
-    except ValidationError:
+        validated_doc = CVContentDocument.model_validate(
+            cv_document.model_dump(mode="python", warnings="error")
+        )
+    except (ValidationError, PydanticSerializationError):
         return QAGateResult(
             gate_id="qa_final_cv_integrity",
             status=QAGateStatus.FAIL,
@@ -837,9 +840,9 @@ def run_final_cv_gate(
     reconstructed_proj_digest = reconstructed_view.compute_projection_digest()
     if cv_view is not None:
         try:
-            view_payload = cv_view.model_dump(mode="python")
+            view_payload = cv_view.model_dump(mode="python", warnings="error")
             validated_view = RendererSafeCVDocument.model_validate(view_payload)
-        except ValidationError:
+        except (ValidationError, PydanticSerializationError):
             findings.append(
                 QAFinding(
                     code="cv_view_schema_invalid",

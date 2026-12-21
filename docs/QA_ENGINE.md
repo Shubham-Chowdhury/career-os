@@ -2,7 +2,7 @@
 
 **Module:** `MOD-07` (`src/careeros/qa/`)
 **Task:** `T-701 Part 1` (Core privacy, grounding, artifact, and portfolio QA)
-**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #76` PASSED at `72cdb49`: `380 passed, 1 warning`, `95.53%` aggregate; `Prompt 014-A2c1` implemented `QA-F04`/`F08` awaiting `CI #77`; `QA-F05`/`F10` OPEN)
+**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #77` PASSED at `ac7c518`: `382 passed, 1 warning`, `95.54%` aggregate; `Prompt 014-A2c2` implemented `QA-F05`/`F10`/residual `QA-F04`/`F08`/sanitized serialization awaiting `CI #78`)
 
 ---
 
@@ -58,6 +58,8 @@ It **must not**:
 - **`QA-F02` (Authoritative CV/portfolio factual grounding):** `PARTIALLY CORRECTED` (`CI #76`: `grounding.py` `97.73%`; unused optional fields and full semantic normalization remain tracked).
 - **`QA-F06` (Trusted contact disclosure boundary):** `CI #76 VERIFIED` (`privacy.py` `97.83%`, `service.py` `98.84%`, all privacy/contact tests passed).
 - **`QA-F07` (Privacy scan-surface collision & bounds):** `CI #76 VERIFIED` (all collision/bound tests passed).
-- **`QA-F04` (Public CV download provenance):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2c1`: `PublicCVProvenance` independently reruns grounding, final CV, artifact, and `PUBLIC_CV` privacy checks; rejects arbitrary/private/stale/unapproved PDFs even with matching SHA-256).
-- **`QA-F08` (Mandatory portfolio release context):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2c1`: non-preview candidates require `AdapterConfig`, `AdapterManifest`, `BaselineSnapshot`, `CandidatePatchPlan`, `source_revision`, non-empty presentation digests, adapter identity, ownership digest, and patch plan consistency).
-- **Remaining OPEN Release-Blocking Findings:** `QA-F05`, `QA-F10` (plus CI #76 Pydantic serialization warning for malformed audience fixture).
+- **`QA-F04` (Public CV download provenance):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`CI #77` verified core provenance; `Prompt 014-A2c2` adds separate `public_cv_*` bindings on `QAReportBindings`).
+- **`QA-F08` (Mandatory portfolio release context):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`CI #77` verified mandatory context; `Prompt 014-A2c2` adds `ChangePlan` digest/status/candidate ID, duplicate-op, `no_op` equality, and content-byte-length verification).
+- **`QA-F05` (Authentic inventory completeness):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2c2`: `AuthoritativeInventoryEvidence` over persisted `VaultStateBundle`/`VaultRevisionHandle`/`CollectionCycleSummary`; rejects uninitialized, manual preview, partial, pending continuation, inaccessible repos, stale evidence, and tampered manifests).
+- **`QA-F10` (Trusted QA execution boundary):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2c2`: `TrustedExecutionReceipt` & `verify_trusted_qa_report()` separating digest integrity from execution authenticity; production cryptographic signing remains pending `T-702`).
+- **Remaining:** `QA-F02` partially corrected (optional-field & semantic audit pending); CI #76/#77 Pydantic serializer warning addressed via `warnings="error"`.

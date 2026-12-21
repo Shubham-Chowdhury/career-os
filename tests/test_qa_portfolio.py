@@ -711,3 +711,257 @@ def test_qa_f08_mandatory_context_and_patch_consistency() -> None:
         require_release_context=True,
     )
     assert res_noop.status == QAGateStatus.PASS, res_noop.finding_codes
+
+
+def test_qa_f05_authoritative_inventory_evidence() -> None:
+    import json
+    from datetime import timedelta
+
+    from careeros.change_detection import SyncState
+    from careeros.models.checkpoint import SynchronisationCheckpoint
+    from careeros.models.run import ReasonCode, TriggerType
+    from careeros.qa.portfolio import AuthoritativeInventoryEvidence
+    from careeros.vault.models import ExecutionStateRecord, VaultRevisionHandle, VaultStateBundle
+    from careeros.vault.orchestrator import CollectionCycleSummary
+
+    def _make_handle(bundle: VaultStateBundle, rev: str) -> VaultRevisionHandle:
+        m_json = json.dumps(
+            bundle.manifest.model_dump(mode="json", warnings="error"),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        return VaultRevisionHandle(
+            revision_id=rev,
+            manifest_digest=f"sha256:{hashlib.sha256(m_json.encode('utf-8')).hexdigest()}",
+        )
+
+    def _make_bundle(
+        *,
+        status: str = "completed",
+        trigger: TriggerType = TriggerType.SCHEDULE,
+        last_full: datetime | None = _TS,
+        pending: bool = False,
+        inaccessible: tuple[str, ...] = (),
+        err_code: str | None = None,
+    ) -> VaultStateBundle:
+        snap = build_synthetic_cv_snapshot()
+        return VaultStateBundle.build_validated(
+            knowledge=snap,
+            sync_state=SyncState(),
+            continuation=None,
+            checkpoint=SynchronisationCheckpoint(
+                last_attempted_execution=_TS,
+                last_successful_full_reconciliation=last_full,
+            ),
+            execution_state=ExecutionStateRecord(
+                run_id="run_qa_inv01",
+                status=status,  # type: ignore[arg-type]
+                last_trigger=trigger,
+                last_collection_completed_at=_TS if last_full else None,
+                pending_continuation=pending,
+                inaccessible_node_ids=inaccessible,
+                last_error_code=err_code,
+                updated_at=_TS,
+            ),
+            revision=1,
+            updated_at=_TS,
+        )
+
+    proof = InventoryCompletenessProof(
+        source_revision="rev_src1", complete=True, status="complete", collection_digest=_SHA_A
+    )
+    ok_bundle = _make_bundle()
+    ok_handle = _make_handle(ok_bundle, "vault_rev_1")
+    ok_summary = CollectionCycleSummary(
+        run_id="run_qa_inv01",
+        executed=True,
+        reason=ReasonCode.SCHEDULED_DUE,
+        status="completed",
+        complete_inventory=True,
+        discovery_complete=True,
+        pending_continuation=False,
+        observed_count=1,
+        revision_id="vault_rev_1",
+        last_successful_full_reconciliation=_TS,
+    )
+    ok_ev = AuthoritativeInventoryEvidence(
+        bundle=ok_bundle,
+        revision_handle=ok_handle,
+        summary=ok_summary,
+        max_age_hours=24,
+        evaluation_time=_TS + timedelta(hours=2),
+    )
+
+    # Group A: Valid executed full collection passes
+    res_ok = run_inventory_completeness_gate(
+        proof,
+        expected_source_revision="rev_src1",
+        authoritative_evidence=ok_ev,
+        expected_snapshot_digest=ok_bundle.knowledge.compute_digest(),
+        expected_vault_revision="vault_rev_1",
+        require_authoritative_evidence=True,
+    )
+    assert res_ok.status == QAGateStatus.PASS, res_ok.finding_codes
+
+    # Missing authoritative evidence fails closed when required
+    res_miss = run_inventory_completeness_gate(
+        proof, expected_source_revision="rev_src1", require_authoritative_evidence=True
+    )
+    assert "inventory_authoritative_evidence_missing" in res_miss.finding_codes
+
+    # Group B: Wrong vault rev, snapshot mismatch, stale age, uninitialized, manual preview,
+    # pending continuation, inaccessible repo, error code, summary failure
+    bad_bundle = _make_bundle(
+        status="partial",
+        trigger=TriggerType.MANUAL_PREVIEW,
+        last_full=None,
+        pending=True,
+        inaccessible=("R_locked01",),
+        err_code="rate_limit",
+    )
+    bad_handle = _make_handle(bad_bundle, "vault_rev_wrong")
+    bad_summary = ok_summary.model_copy(
+        update={
+            "status": "partial",
+            "complete_inventory": False,
+            "discovery_complete": False,
+            "pending_continuation": True,
+            "inaccessible_node_ids": ("R_locked01",),
+            "partial_failures": ("timeout",),
+            "revision_id": "vault_rev_other",
+        }
+    )
+    res_bad = run_inventory_completeness_gate(
+        proof,
+        expected_source_revision="rev_src1",
+        authoritative_evidence=AuthoritativeInventoryEvidence(
+            bundle=bad_bundle, revision_handle=bad_handle, summary=bad_summary
+        ),
+        expected_snapshot_digest=_SHA_B,
+        expected_vault_revision="vault_rev_1",
+    )
+    for code in (
+        "inventory_vault_revision_mismatch",
+        "inventory_snapshot_digest_mismatch",
+        "inventory_vault_uninitialized_or_no_full_sync",
+        "inventory_manual_preview_not_authoritative",
+        "inventory_continuation_pending",
+        "inventory_inaccessible_repositories",
+        "inventory_collection_error_recorded",
+        "inventory_summary_incomplete",
+        "inventory_summary_discovery_incomplete",
+        "inventory_summary_failures_present",
+        "inventory_summary_revision_mismatch",
+    ):
+        assert code in res_bad.finding_codes
+
+    # Stale inventory exceeds max_age_hours
+    stale_ev = ok_ev.model_copy(update={"evaluation_time": _TS + timedelta(hours=48)})
+    res_stale = run_inventory_completeness_gate(proof, authoritative_evidence=stale_ev)
+    assert "inventory_evidence_stale" in res_stale.finding_codes
+
+    # Tampered manifest_digest fails closed
+    tampered_handle = ok_handle.model_copy(update={"manifest_digest": _SHA_B})
+    res_tamp = run_inventory_completeness_gate(
+        proof, authoritative_evidence=ok_ev.model_copy(update={"revision_handle": tampered_handle})
+    )
+    assert "inventory_vault_manifest_digest_mismatch" in res_tamp.finding_codes
+
+
+def test_qa_f08_change_plan_noop_and_duplicate_ops() -> None:
+    from careeros.portfolio.models import CandidatePatchPlan, ChangePlan
+
+    snap = build_synthetic_cv_snapshot()
+    cfg = AdapterConfig(presentation_paths=["src/App.tsx"])
+    base = build_synthetic_portfolio_baseline().model_copy(
+        update={"presentation_digests": {"src/App.tsx": _SHA_A}}
+    )
+    ok_manifest = AdapterManifest(
+        adapter_id=cfg.adapter_id,
+        status=AdapterStatus.READY,
+        presentation_digests={"src/App.tsx": _SHA_A},
+        issues=[],
+    )
+    cand_content = PortfolioContent(
+        projects=[PortfolioProject(id="proj_chg01", title="Changed", summary="S")]
+    )
+    cur_content = PortfolioContent()
+
+    # Changed candidate declared as no_op MUST fail
+    bad_noop = CandidatePatchPlan(
+        status="no_op",
+        adapter_id=cfg.adapter_id,
+        source_revision="rev_ok",
+        baseline_digest=base.content_digest,
+        ownership_policy_digest=base.ownership_policy_digest,
+        plan_digest=_SHA_A,
+        candidate_id="cand_noopbad",
+        operations=[],
+    )
+    res_noop = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=cand_content,
+        evaluation_date=_EVAL,
+        config=cfg,
+        manifest=ok_manifest,
+        baseline=base,
+        patch_plan=bad_noop,
+        current_portfolio_content=cur_content,
+        expected_source_revision="rev_ok",
+        require_release_context=True,
+    )
+    assert "portfolio_patch_noop_content_changed" in res_noop.finding_codes
+
+    # Tampered ChangePlan, blocked status, wrong candidate_id, dup op, wrong length & current digest
+    bad_cp = ChangePlan(
+        status="blocked",
+        baseline_digest=_SHA_B,
+        current_digest=_SHA_A,
+        proposal_digest=_SHA_A,
+        merged_content=cand_content,
+        merged_digest=_SHA_B,
+        plan_digest=_SHA_A,
+    )
+    op_bad = PatchFileOperation(
+        relative_path=cfg.content_path,
+        operation="write_json",
+        expected_current_digest=_SHA_B,
+        new_sha256=cand_content.compute_digest(),
+        content_bytes_len=1,
+    )
+    bad_ready = CandidatePatchPlan(
+        status="ready",
+        adapter_id=cfg.adapter_id,
+        source_revision="rev_ok",
+        baseline_digest=base.content_digest,
+        ownership_policy_digest=base.ownership_policy_digest,
+        plan_digest=_SHA_B,
+        candidate_id="cand_wrongid",
+        operations=[op_bad, op_bad],
+    )
+    res_cp = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=cand_content,
+        evaluation_date=_EVAL,
+        config=cfg,
+        manifest=ok_manifest,
+        baseline=base,
+        patch_plan=bad_ready,
+        change_plan=bad_cp,
+        current_portfolio_content=cur_content,
+        expected_source_revision="rev_ok",
+        require_release_context=True,
+    )
+    for code in (
+        "portfolio_change_plan_digest_tampered",
+        "portfolio_change_plan_merged_digest_tampered",
+        "portfolio_change_plan_baseline_mismatch",
+        "portfolio_change_plan_not_ready",
+        "portfolio_patch_plan_digest_mismatch",
+        "portfolio_patch_candidate_id_mismatch",
+        "portfolio_patch_duplicate_operation",
+        "portfolio_patch_content_length_mismatch",
+        "portfolio_patch_current_digest_mismatch",
+    ):
+        assert code in res_cp.finding_codes

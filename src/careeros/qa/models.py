@@ -8,7 +8,8 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Final, Literal
 
-from pydantic import Field, StrictBool, StrictStr, model_validator
+from pydantic import Field, StrictBool, StrictStr, ValidationError, model_validator
+from pydantic_core import PydanticSerializationError
 
 from careeros.knowledge.entities import Sha256Digest
 from careeros.models.common import StrictBaseModel
@@ -108,6 +109,14 @@ class QAReportBindings(StrictBaseModel):
     cv_semantic_digest: Sha256Digest | None = None
     cv_renderer_safe_digest: Sha256Digest | None = None
     cv_projection_digest: Sha256Digest | None = None
+    public_cv_semantic_digest: Sha256Digest | None = None
+    public_cv_renderer_safe_digest: Sha256Digest | None = None
+    public_cv_projection_digest: Sha256Digest | None = None
+    public_cv_template_digest: Sha256Digest | None = None
+    public_cv_template_config_digest: Sha256Digest | None = None
+    public_cv_pdf_digest: Sha256Digest | None = None
+    public_cv_docx_digest: Sha256Digest | None = None
+    public_cv_source_revision: StrictStr | None = Field(default=None, max_length=128)
     portfolio_content_digest: Sha256Digest | None = None
     source_revision: StrictStr | None = Field(default=None, max_length=128)
     policy_digest: Sha256Digest | None = None
@@ -192,6 +201,21 @@ class QAReport(StrictBaseModel):
         return self
 
 
+class TrustedExecutionReceipt(StrictBaseModel):
+    """Explicit execution-authenticity receipt issued outside candidate control (`QA-F10`).
+
+    Production trust requires cryptographic or hosted-orchestrator verification; a bare
+    self-supplied report_digest or status boolean is never sufficient.
+    """
+
+    execution_id: StrictStr = Field(min_length=3, max_length=128)
+    report_digest: Sha256Digest
+    snapshot_digest: Sha256Digest
+    evidence_classification: Literal["synthetic", "hosted_ci", "production"]
+    verifier_kind: Literal["independent_reexecution", "cloud_release_verifier"]
+    verified_at: datetime
+
+
 def verify_report_binding(
     report: QAReport,
     expected_bindings: QAReportBindings,
@@ -215,4 +239,43 @@ def verify_report_binding(
         errors.append("core_qa_not_passed")
     if not report.release_ready:
         errors.append("release_qa_incomplete")
+    return not errors, sorted(set(errors))
+
+
+def verify_trusted_qa_report(
+    report: QAReport,
+    *,
+    expected_bindings: QAReportBindings,
+    execution_receipt: TrustedExecutionReceipt | None = None,
+    allow_synthetic: bool = False,
+) -> tuple[bool, list[str]]:
+    """Separate report integrity from trusted execution authenticity (`QA-F10`)."""
+    errors: list[str] = []
+    try:
+        validated = QAReport.model_validate(report.model_dump(mode="python", warnings="error"))
+    except (ValidationError, PydanticSerializationError):
+        return False, ["report_schema_invalid"]
+
+    _, bind_errors = verify_report_binding(validated, expected_bindings)
+    errors.extend(bind_errors)
+
+    gate_map = {g.gate_id: g for g in validated.gates}
+    for gid in (*REQUIRED_CORE_GATE_IDS, *REQUIRED_BROWSER_GATE_IDS):
+        if gid not in gate_map or gate_map[gid].status != QAGateStatus.PASS:
+            errors.append("required_gate_not_passing")
+            break
+
+    if execution_receipt is None:
+        errors.append("missing_trusted_execution_receipt")
+    else:
+        if execution_receipt.report_digest != validated.report_digest:
+            errors.append("execution_receipt_digest_mismatch")
+        if execution_receipt.snapshot_digest != expected_bindings.snapshot_digest:
+            errors.append("execution_receipt_snapshot_mismatch")
+        if not allow_synthetic and (
+            validated.evidence_classification != "production"
+            or execution_receipt.evidence_classification != "production"
+        ):
+            errors.append("synthetic_evidence_not_production_authorized")
+
     return not errors, sorted(set(errors))

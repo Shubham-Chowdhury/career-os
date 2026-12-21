@@ -81,7 +81,9 @@ def run_vault_collection_cycle(
         and trigger == TriggerType.SCHEDULE
     ):
         is_idle_complete = (
-            bundle.continuation is None and not bundle.execution_state.inaccessible_node_ids
+            bundle.continuation is None
+            and not bundle.execution_state.inaccessible_node_ids
+            and bundle.checkpoint.last_successful_full_reconciliation is not None
         )
         return CollectionCycleSummary(
             run_id=run_id,

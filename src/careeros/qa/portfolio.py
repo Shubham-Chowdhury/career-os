@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import date
 from typing import Literal
 
-from pydantic import Field, StrictBool, StrictStr
+from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationError
+from pydantic_core import PydanticSerializationError
 
 from careeros.certificates.lifecycle import assess_certificate_lifecycle
 from careeros.certificates.models import (
@@ -34,13 +36,15 @@ from careeros.knowledge.enums import (
     VerificationState,
 )
 from careeros.knowledge.snapshot import KnowledgeSnapshot
-from careeros.models.common import StrictBaseModel
+from careeros.models.common import StrictBaseModel, UtcDatetime
+from careeros.models.run import TriggerType
 from careeros.portfolio.models import (
     AdapterConfig,
     AdapterManifest,
     AdapterStatus,
     BaselineSnapshot,
     CandidatePatchPlan,
+    ChangePlan,
     PortfolioContent,
 )
 from careeros.portfolio.patching import validate_safe_relative_content_path
@@ -55,6 +59,8 @@ from careeros.qa.models import (
     QASeverity,
 )
 from careeros.qa.privacy import derive_authorized_contacts, run_privacy_secret_gate
+from careeros.vault.models import VaultRevisionHandle, VaultStateBundle
+from careeros.vault.orchestrator import CollectionCycleSummary
 
 _CERT_POLICY = CertificateProcessingPolicy()
 _DISALLOWED_STATES = frozenset(
@@ -69,6 +75,165 @@ class InventoryCompletenessProof(StrictBaseModel):
     complete: StrictBool
     status: Literal["complete", "partial", "interrupted", "unverified"]
     collection_digest: Sha256Digest | None = None
+
+
+class AuthoritativeInventoryEvidence(StrictBaseModel):
+    """Persisted vault-backed collection evidence verifying inventory completeness (`QA-F05`)."""
+
+    bundle: VaultStateBundle
+    revision_handle: VaultRevisionHandle
+    summary: CollectionCycleSummary | None = None
+    max_age_hours: StrictInt | None = Field(default=None, ge=1)
+    evaluation_time: UtcDatetime | None = None
+
+
+def verify_authoritative_inventory_evidence(
+    evidence: AuthoritativeInventoryEvidence,
+    *,
+    expected_snapshot_digest: str | None = None,
+    expected_vault_revision: str | None = None,
+) -> list[QAFinding]:
+    """Verify persisted vault evidence directly rather than trusting self-asserted flags."""
+    findings: list[QAFinding] = []
+
+    def _add(code: str, location: str, detail: str) -> None:
+        findings.append(
+            QAFinding(
+                code=code,
+                severity=QASeverity.CRITICAL,
+                location=location,
+                requirement_id="REQ-NFR-001",
+                detail=detail,
+            )
+        )
+
+    try:
+        bundle = VaultStateBundle.model_validate(
+            evidence.bundle.model_dump(mode="python", warnings="error")
+        )
+    except (ValidationError, PydanticSerializationError):
+        _add(
+            "inventory_vault_bundle_invalid",
+            "inventory.vault",
+            "Persisted vault state bundle failed strict integrity validation.",
+        )
+        return findings
+
+    if bundle.compute_file_digests() != bundle.manifest.file_digests:
+        _add(
+            "inventory_vault_manifest_tampered",
+            "inventory.vault.manifest",
+            "Vault manifest file_digests do not match canonical state payloads.",
+        )
+    manifest_json = json.dumps(
+        bundle.manifest.model_dump(mode="json", warnings="error"),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    computed_manifest_sha = f"sha256:{hashlib.sha256(manifest_json.encode('utf-8')).hexdigest()}"
+    if computed_manifest_sha != evidence.revision_handle.manifest_digest:
+        _add(
+            "inventory_vault_manifest_digest_mismatch",
+            "inventory.vault.revision_handle",
+            "Revision handle manifest_digest does not match persisted vault manifest.",
+        )
+    if (
+        expected_vault_revision is not None
+        and evidence.revision_handle.revision_id != expected_vault_revision
+    ):
+        _add(
+            "inventory_vault_revision_mismatch",
+            "inventory.vault.revision_handle",
+            "Vault revision_id does not match expected authoritative vault revision.",
+        )
+    if (
+        expected_snapshot_digest is not None
+        and bundle.knowledge.compute_digest() != expected_snapshot_digest
+    ):
+        _add(
+            "inventory_snapshot_digest_mismatch",
+            "inventory.vault.knowledge",
+            "Vault knowledge snapshot digest does not match candidate snapshot.",
+        )
+
+    exec_st = bundle.execution_state
+    last_full = bundle.checkpoint.last_successful_full_reconciliation
+    if exec_st.status == "initialized" or last_full is None:
+        _add(
+            "inventory_vault_uninitialized_or_no_full_sync",
+            "inventory.vault.execution_state",
+            "Vault lacks a verified completed full reconciliation checkpoint.",
+        )
+    elif exec_st.status not in ("completed", "idle"):
+        _add(
+            f"inventory_execution_{exec_st.status}",
+            "inventory.vault.execution_state",
+            "Last persisted vault collection execution did not complete cleanly.",
+        )
+    if exec_st.last_trigger == TriggerType.MANUAL_PREVIEW:
+        _add(
+            "inventory_manual_preview_not_authoritative",
+            "inventory.vault.execution_state",
+            "Manual preview execution cannot establish authoritative inventory completeness.",
+        )
+    if bundle.continuation is not None or exec_st.pending_continuation:
+        _add(
+            "inventory_continuation_pending",
+            "inventory.vault.continuation",
+            "Repository collection has an unresolved continuation state.",
+        )
+    if exec_st.inaccessible_node_ids:
+        _add(
+            "inventory_inaccessible_repositories",
+            "inventory.vault.execution_state",
+            "One or more authorized repositories were inaccessible during collection.",
+        )
+    if exec_st.last_error_code is not None:
+        _add(
+            "inventory_collection_error_recorded",
+            "inventory.vault.execution_state",
+            "Vault execution state records an unresolved collection error.",
+        )
+    if (
+        last_full is not None
+        and evidence.max_age_hours is not None
+        and evidence.evaluation_time is not None
+        and (evidence.evaluation_time - last_full).total_seconds() > evidence.max_age_hours * 3600
+    ):
+        _add(
+            "inventory_evidence_stale",
+            "inventory.vault.checkpoint",
+            "Last verified full reconciliation exceeds maximum allowed inventory age.",
+        )
+
+    summary = evidence.summary
+    if summary is not None:
+        if summary.status not in ("completed", "idle") or not summary.complete_inventory:
+            _add(
+                "inventory_summary_incomplete",
+                "inventory.summary",
+                "Collection cycle summary reports incomplete inventory.",
+            )
+        if not summary.discovery_complete or summary.pending_continuation:
+            _add(
+                "inventory_summary_discovery_incomplete",
+                "inventory.summary",
+                "Collection cycle summary indicates incomplete discovery or pending continuation.",
+            )
+        if summary.inaccessible_node_ids or summary.partial_failures:
+            _add(
+                "inventory_summary_failures_present",
+                "inventory.summary",
+                "Collection cycle summary contains inaccessible nodes or partial failures.",
+            )
+        if summary.revision_id != evidence.revision_handle.revision_id:
+            _add(
+                "inventory_summary_revision_mismatch",
+                "inventory.summary",
+                "Collection cycle summary revision_id does not match vault revision handle.",
+            )
+    return findings
 
 
 class PublicCVProvenance(StrictBaseModel):
@@ -243,6 +408,8 @@ def _validate_presentation_and_patch_context(
     manifest: AdapterManifest | None,
     baseline: BaselineSnapshot | None,
     patch_plan: CandidatePatchPlan | None,
+    change_plan: ChangePlan | None = None,
+    current_portfolio_content: PortfolioContent | None = None,
     expected_source_revision: str | None,
     require_release_context: bool,
 ) -> list[QAFinding]:
@@ -417,7 +584,84 @@ def _validate_presentation_and_patch_context(
         allowlist = {cfg.content_path}
         content_bytes = portfolio_content.canonical_json().encode("utf-8")
         expected_content_sha = f"sha256:{hashlib.sha256(content_bytes).hexdigest()}"
+        cur_sha = (
+            current_portfolio_content.compute_digest()
+            if current_portfolio_content is not None
+            else None
+        )
+        if patch_plan.status == "no_op" and cur_sha is not None and cur_sha != expected_content_sha:
+            _add(
+                "portfolio_patch_noop_content_changed",
+                "portfolio.patch_plan",
+                "no_op patch plan contradicts changed current vs candidate portfolio content.",
+                "REQ-CON-010",
+            )
+        if change_plan is not None:
+            recomputed_cp = ChangePlan.compute_plan_digest(
+                baseline_digest=change_plan.baseline_digest,
+                current_digest=change_plan.current_digest,
+                proposal_digest=change_plan.proposal_digest,
+                merged_digest=change_plan.merged_digest,
+                status=change_plan.status,
+            )
+            if recomputed_cp != change_plan.plan_digest:
+                _add(
+                    "portfolio_change_plan_digest_tampered",
+                    "portfolio.change_plan",
+                    "ChangePlan digest does not match canonical payload.",
+                    "REQ-CON-010",
+                )
+            if change_plan.merged_content.compute_digest() != change_plan.merged_digest:
+                _add(
+                    "portfolio_change_plan_merged_digest_tampered",
+                    "portfolio.change_plan",
+                    "ChangePlan merged_digest does not match merged content.",
+                    "REQ-CON-010",
+                )
+            if baseline is not None and change_plan.baseline_digest != baseline.content_digest:
+                _add(
+                    "portfolio_change_plan_baseline_mismatch",
+                    "portfolio.change_plan",
+                    "ChangePlan baseline_digest does not match baseline.",
+                    "REQ-CON-010",
+                )
+            if patch_plan.status == "ready" and change_plan.status in (
+                "blocked",
+                "awaiting_approval",
+            ):
+                _add(
+                    "portfolio_change_plan_not_ready",
+                    "portfolio.change_plan",
+                    "Blocked or unapproved ChangePlan cannot back a ready patch plan.",
+                    "REQ-CON-010",
+                )
+            if patch_plan.plan_digest != change_plan.plan_digest:
+                _add(
+                    "portfolio_patch_plan_digest_mismatch",
+                    "portfolio.patch_plan",
+                    "Patch plan digest does not match originating ChangePlan.",
+                    "REQ-CON-010",
+                )
+            expected_cid = f"cand_{change_plan.plan_digest.removeprefix('sha256:')[:16]}"
+            if patch_plan.candidate_id != expected_cid:
+                _add(
+                    "portfolio_patch_candidate_id_mismatch",
+                    "portfolio.patch_plan",
+                    "Patch candidate_id does not match canonical ChangePlan derivation.",
+                    "REQ-CON-010",
+                )
+
+        seen_paths: set[str] = set()
         for op in patch_plan.operations:
+            if op.relative_path in seen_paths:
+                _add(
+                    "portfolio_patch_duplicate_operation",
+                    "portfolio.patch_plan.operations",
+                    "Patch plan contains duplicate operations for the same path.",
+                    "REQ-CON-010",
+                )
+                continue
+            seen_paths.add(op.relative_path)
             path_ok, _ = validate_safe_relative_content_path(
                 op.relative_path, allowlisted_paths=allowlist
             )
@@ -427,13 +671,35 @@ def _validate_presentation_and_patch_context(
                     "portfolio.patch_plan.operations",
                     "Patch targets an unauthorized or presentation path.",
                 )
-            elif op.relative_path == cfg.content_path and op.new_sha256 != expected_content_sha:
-                _add(
-                    "portfolio_patch_content_digest_mismatch",
-                    "portfolio.patch_plan.operations",
-                    "Patch operation digest does not match candidate portfolio content.",
-                    "REQ-CON-010",
-                )
+            elif op.relative_path == cfg.content_path:
+                if op.new_sha256 != expected_content_sha:
+                    _add(
+                        "portfolio_patch_content_digest_mismatch",
+                        "portfolio.patch_plan.operations",
+                        "Patch operation digest does not match candidate portfolio content.",
+                        "REQ-CON-010",
+                    )
+                if op.content_bytes_len != len(content_bytes):
+                    _add(
+                        "portfolio_patch_content_length_mismatch",
+                        "portfolio.patch_plan.operations",
+                        "Patch operation byte length does not match canonical content bytes.",
+                        "REQ-CON-010",
+                    )
+                if cur_sha is not None and op.expected_current_digest is None:
+                    _add(
+                        "portfolio_patch_missing_current_digest",
+                        "portfolio.patch_plan.operations",
+                        "Patch operation omits expected_current_digest for existing content.",
+                        "REQ-CON-010",
+                    )
+                elif cur_sha is not None and op.expected_current_digest != cur_sha:
+                    _add(
+                        "portfolio_patch_current_digest_mismatch",
+                        "portfolio.patch_plan.operations",
+                        "Patch expected_current_digest differs from current content digest.",
+                        "REQ-CON-010",
+                    )
     return findings
 
 
@@ -446,6 +712,8 @@ def run_portfolio_qa_gate(
     manifest: AdapterManifest | None = None,
     baseline: BaselineSnapshot | None = None,
     patch_plan: CandidatePatchPlan | None = None,
+    change_plan: ChangePlan | None = None,
+    current_portfolio_content: PortfolioContent | None = None,
     public_cv_pdf_bytes: bytes | None = None,
     public_cv_provenance: PublicCVProvenance | None = None,
     expected_source_revision: str | None = None,
@@ -691,6 +959,8 @@ def run_portfolio_qa_gate(
             manifest=manifest,
             baseline=baseline,
             patch_plan=patch_plan,
+            change_plan=change_plan,
+            current_portfolio_content=current_portfolio_content,
             expected_source_revision=expected_source_revision,
             require_release_context=require_release_context,
         )
@@ -713,8 +983,12 @@ def run_inventory_completeness_gate(
     proof: InventoryCompletenessProof | None,
     *,
     expected_source_revision: str | None = None,
+    authoritative_evidence: AuthoritativeInventoryEvidence | None = None,
+    expected_snapshot_digest: str | None = None,
+    expected_vault_revision: str | None = None,
+    require_authoritative_evidence: bool = False,
 ) -> QAGateResult:
-    """Validate structured repository inventory completeness proof (QA-007)."""
+    """Validate repository inventory completeness proof and vault evidence (QA-007 / QA-F05)."""
     findings: list[QAFinding] = []
     if proof is None:
         findings.append(
@@ -757,6 +1031,25 @@ def run_inventory_completeness_gate(
                     detail="Inventory proof source_revision does not match candidate revision.",
                 )
             )
+
+    if authoritative_evidence is not None:
+        findings.extend(
+            verify_authoritative_inventory_evidence(
+                authoritative_evidence,
+                expected_snapshot_digest=expected_snapshot_digest,
+                expected_vault_revision=expected_vault_revision,
+            )
+        )
+    elif require_authoritative_evidence:
+        findings.append(
+            QAFinding(
+                code="inventory_authoritative_evidence_missing",
+                severity=QASeverity.CRITICAL,
+                location="inventory.vault",
+                requirement_id="REQ-NFR-001",
+                detail="Authoritative persisted vault collection evidence is required.",
+            )
+        )
 
     findings.sort(key=lambda f: (f.location, f.code))
     return QAGateResult(

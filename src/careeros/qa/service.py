@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from typing import Literal
@@ -24,6 +25,7 @@ from careeros.portfolio.models import (
     AdapterManifest,
     BaselineSnapshot,
     CandidatePatchPlan,
+    ChangePlan,
     PortfolioContent,
 )
 from careeros.qa.artifacts import run_artifact_integrity_gate
@@ -43,6 +45,7 @@ from careeros.qa.models import (
     compute_qa_report_digest,
 )
 from careeros.qa.portfolio import (
+    AuthoritativeInventoryEvidence,
     InventoryCompletenessProof,
     PublicCVProvenance,
     run_inventory_completeness_gate,
@@ -77,9 +80,13 @@ class QACandidateInput(StrictBaseModel):
     portfolio_manifest: AdapterManifest | None = None
     portfolio_baseline: BaselineSnapshot | None = None
     portfolio_patch_plan: CandidatePatchPlan | None = None
+    portfolio_change_plan: ChangePlan | None = None
+    portfolio_current_content: PortfolioContent | None = None
     public_cv_pdf_bytes: bytes | None = None
     public_cv_provenance: PublicCVProvenance | None = None
     inventory_proof: InventoryCompletenessProof | None = None
+    inventory_evidence: AuthoritativeInventoryEvidence | None = None
+    expected_vault_revision: StrictStr | None = Field(default=None, max_length=128)
     allowed_public_emails: set[str] | None = None
     allowed_public_phones: set[str] | None = None
     restricted_canaries: set[str] = Field(default_factory=set)
@@ -374,6 +381,8 @@ def run_core_qa(
             manifest=candidate.portfolio_manifest,
             baseline=candidate.portfolio_baseline,
             patch_plan=candidate.portfolio_patch_plan,
+            change_plan=candidate.portfolio_change_plan,
+            current_portfolio_content=candidate.portfolio_current_content,
             public_cv_pdf_bytes=candidate.public_cv_pdf_bytes,
             public_cv_provenance=candidate.public_cv_provenance,
             expected_source_revision=candidate.source_revision,
@@ -389,6 +398,9 @@ def run_core_qa(
         lambda: run_inventory_completeness_gate(
             candidate.inventory_proof,
             expected_source_revision=candidate.source_revision,
+            authoritative_evidence=candidate.inventory_evidence,
+            expected_snapshot_digest=snap_digest,
+            expected_vault_revision=candidate.expected_vault_revision,
         ),
     )
 
@@ -420,6 +432,8 @@ def run_core_qa(
     else:
         status = QAStatus.INCOMPLETE
 
+    pub_prov = candidate.public_cv_provenance
+    pub_view = strip_to_renderer_safe(pub_prov.cv_document) if pub_prov is not None else None
     bindings = QAReportBindings(
         snapshot_digest=snap_digest,
         cv_semantic_digest=(eff_doc.compute_semantic_digest() if eff_doc is not None else None),
@@ -431,6 +445,32 @@ def run_core_qa(
             if reconstructed_view is not None
             else None
         ),
+        public_cv_semantic_digest=(
+            pub_prov.cv_document.compute_semantic_digest() if pub_prov is not None else None
+        ),
+        public_cv_renderer_safe_digest=(
+            pub_view.content_digest if pub_view is not None else None
+        ),
+        public_cv_projection_digest=(
+            pub_view.compute_projection_digest() if pub_view is not None else None
+        ),
+        public_cv_template_digest=(
+            pub_prov.cv_render_result.template_digest if pub_prov is not None else None
+        ),
+        public_cv_template_config_digest=(
+            pub_prov.cv_template.template_digest() if pub_prov is not None else None
+        ),
+        public_cv_pdf_digest=(
+            f"sha256:{hashlib.sha256(pub_prov.pdf_bytes).hexdigest()}"
+            if pub_prov is not None and pub_prov.pdf_bytes
+            else None
+        ),
+        public_cv_docx_digest=(
+            f"sha256:{hashlib.sha256(pub_prov.docx_bytes).hexdigest()}"
+            if pub_prov is not None and pub_prov.docx_bytes
+            else None
+        ),
+        public_cv_source_revision=(pub_prov.source_revision if pub_prov is not None else None),
         portfolio_content_digest=(
             candidate.portfolio_content.compute_digest()
             if candidate.portfolio_content is not None
