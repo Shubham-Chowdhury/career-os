@@ -9,17 +9,19 @@ from io import StringIO
 import pytest
 
 from careeros.cli import main as cli_main
+from careeros.cv.models import ContactDisclosurePolicy
 from careeros.qa.models import QAGateStatus, QAStatus, verify_report_binding
 from careeros.qa.service import run_core_qa
 from careeros.qa.synthetic import build_synthetic_qa_candidate, run_synthetic_qa_demo
 
 _TS = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+_POLICY = ContactDisclosurePolicy(include_public_emails=["public@example.dev"])
 
 
 def test_core_qa_orchestration_and_browser_gate_blocking() -> None:
     cand = build_synthetic_qa_candidate()
-    r1 = run_core_qa(cand, evaluated_at=_TS)
-    r2 = run_core_qa(cand, evaluated_at=_TS)
+    r1 = run_core_qa(cand, owner_contact_policy=_POLICY, evaluated_at=_TS)
+    r2 = run_core_qa(cand, owner_contact_policy=_POLICY, evaluated_at=_TS)
     assert r1.report_digest == r2.report_digest
     # Semantic preview lacks physical PDF/DOCX artifacts -> INCOMPLETE, never CORE_PASSED
     assert r1.status == QAStatus.INCOMPLETE
@@ -38,7 +40,7 @@ def test_core_qa_fails_on_canary_no_candidate_and_exception(
 ) -> None:
     cand = build_synthetic_qa_candidate()
     probe = cand.model_copy(update={"extra_public_surfaces": {"leak.txt": "ghp_" + ("X" * 24)}})
-    r_leak = run_core_qa(probe, evaluated_at=_TS)
+    r_leak = run_core_qa(probe, owner_contact_policy=_POLICY, evaluated_at=_TS)
     assert r_leak.status == QAStatus.FAILED
     assert r_leak.core_qa_passed is False
     assert r_leak.release_ready is False
@@ -47,7 +49,7 @@ def test_core_qa_fails_on_canary_no_candidate_and_exception(
     assert "leak_github_pat_classic" in priv_probe.finding_codes
 
     empty_cand = cand.model_copy(update={"cv_document": None, "portfolio_content": None})
-    r_empty = run_core_qa(empty_cand, evaluated_at=_TS)
+    r_empty = run_core_qa(empty_cand, owner_contact_policy=_POLICY, evaluated_at=_TS)
     assert r_empty.status == QAStatus.FAILED
 
     import careeros.qa.service as qa_svc
@@ -56,7 +58,7 @@ def test_core_qa_fails_on_canary_no_candidate_and_exception(
         raise RuntimeError("boom sensitive token ghp_should_not_leak")
 
     monkeypatch.setattr(qa_svc, "run_privacy_secret_gate", _boom)
-    r_exc = run_core_qa(cand, evaluated_at=_TS)
+    r_exc = run_core_qa(cand, owner_contact_policy=_POLICY, evaluated_at=_TS)
     priv_gate = next(g for g in r_exc.gates if g.gate_id == "qa_privacy_secret_scan")
     assert priv_gate.status == QAGateStatus.FAIL
     assert priv_gate.finding_codes == ["gate_execution_exception"]
@@ -130,7 +132,7 @@ def test_fix002_intent_schema_combinations() -> None:
             "docx_bytes": None,
         }
     )
-    r_po_ok = run_core_qa(po_ok, evaluated_at=_TS)
+    r_po_ok = run_core_qa(po_ok, owner_contact_policy=_POLICY, evaluated_at=_TS)
     schema_ok = next(g for g in r_po_ok.gates if g.gate_id == "qa_schema_integrity")
     art_ok = next(g for g in r_po_ok.gates if g.gate_id == "qa_artifact_byte_integrity")
     assert schema_ok.status == QAGateStatus.PASS
@@ -143,7 +145,7 @@ def test_fix002_intent_schema_combinations() -> None:
             "expected_template_resource_digest": f"sha256:{'a' * 64}",
         }
     )
-    r_po_tmpl = run_core_qa(po_tmpl, evaluated_at=_TS)
+    r_po_tmpl = run_core_qa(po_tmpl, owner_contact_policy=_POLICY, evaluated_at=_TS)
     schema_po_tmpl = next(g for g in r_po_tmpl.gates if g.gate_id == "qa_schema_integrity")
     assert "cv_context_unexpected_for_portfolio_only" in schema_po_tmpl.finding_codes
 
@@ -168,7 +170,7 @@ def test_fix002_intent_schema_combinations() -> None:
     cv_conf = cand.model_copy(
         update={"intent": QACandidateIntent.CV_RELEASE, "cv_render_result": fake_rr}
     )
-    r_conf = run_core_qa(cv_conf, evaluated_at=_TS)
+    r_conf = run_core_qa(cv_conf, owner_contact_policy=_POLICY, evaluated_at=_TS)
     schema_conf = next(g for g in r_conf.gates if g.gate_id == "qa_schema_integrity")
     assert "cv_document_handoff_conflict" in schema_conf.finding_codes
 
@@ -179,6 +181,35 @@ def test_fix002_intent_schema_combinations() -> None:
             "cv_render_result": fake_rr.model_copy(update={"final_document": None}),
         }
     )
-    r_tm_bad = run_core_qa(cv_tm_bad, evaluated_at=_TS)
+    r_tm_bad = run_core_qa(cv_tm_bad, owner_contact_policy=_POLICY, evaluated_at=_TS)
     schema_tm_bad = next(g for g in r_tm_bad.gates if g.gate_id == "qa_schema_integrity")
     assert "cv_document_template_mismatch" in schema_tm_bad.finding_codes
+
+
+def test_group_d_and_e_untrusted_allowlist_and_surface_collision() -> None:
+    cand = build_synthetic_qa_candidate()
+
+    # Caller allowlist cannot authorize an email without trusted owner_contact_policy
+    r_no_pol = run_core_qa(cand, evaluated_at=_TS)
+    priv_no_pol = next(g for g in r_no_pol.gates if g.gate_id == "qa_privacy_secret_scan")
+    assert priv_no_pol.status == QAGateStatus.FAIL
+    assert "unapproved_email_disclosure" in priv_no_pol.finding_codes
+
+    # Caller attempting to collide with reserved mandatory scan surfaces MUST fail
+    for reserved in ("cv.pdf.text", "cv.docx.text", "cv.renderer_safe", "portfolio.content"):
+        coll_cand = cand.model_copy(update={"extra_public_surfaces": {reserved: "clean text"}})
+        r_coll = run_core_qa(coll_cand, owner_contact_policy=_POLICY, evaluated_at=_TS)
+        priv_coll = next(g for g in r_coll.gates if g.gate_id == "qa_privacy_secret_scan")
+        assert priv_coll.status == QAGateStatus.FAIL
+        assert "scan_surface_collision" in priv_coll.finding_codes
+        assert r_coll.core_qa_passed is False
+        assert r_coll.release_ready is False
+
+    # Public extra surface cannot reuse CV contact allowance without PUBLIC_PORTFOLIO approval
+    bleed_cand = cand.model_copy(
+        update={"extra_public_surfaces": {"extra.txt": "Contact: public@example.dev"}}
+    )
+    r_bleed = run_core_qa(bleed_cand, owner_contact_policy=_POLICY, evaluated_at=_TS)
+    priv_bleed = next(g for g in r_bleed.gates if g.gate_id == "qa_privacy_secret_scan")
+    assert priv_bleed.status == QAGateStatus.FAIL
+    assert "unapproved_email_disclosure" in priv_bleed.finding_codes

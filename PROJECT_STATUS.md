@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-21
-**Last Reviewed Prompt:** `PROMPT 014-A2a2 — ARTIFACT QA SECURITY HARDENING AND CI #71 REGRESSION CLOSURE`
-**Current Phase:** `Phase 7 — T-701 Part 1 Core QA Engine` (**`T-602` `IMPLEMENTED — HOSTED CI VERIFIED WITH SYNTHETIC FIXTURES`; `T-701 Part 1` `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`FIX-001`–`FIX-007` applied; `QA-F02`/`F04`/`F05`/`F06`/`F07`/`F08`/`F10` OPEN); `T-701 Part 2` `NOT STARTED`; `T-702` `NOT STARTED`; `CP-6` `PENDING`; `CP-7` `PENDING`; `OQ-05` `PENDING OWNER CV TEMPLATE INPUT`**)
+**Last Reviewed Prompt:** `PROMPT 014-A2b — AUTHORITATIVE FACTUAL GROUNDING AND PRIVACY BOUNDARY HARDENING`
+**Current Phase:** `Phase 7 — T-701 Part 1 Core QA Engine` (**`T-602` `IMPLEMENTED — HOSTED CI VERIFIED WITH SYNTHETIC FIXTURES`; `T-701 Part 1` `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`QA-F01`/`F03`/`F09` CI #72 verified; `QA-F02`/`F06`/`F07` applied awaiting CI #73; `QA-F04`/`F05`/`F08`/`F10` OPEN); `T-701 Part 2` `NOT STARTED`; `T-702` `NOT STARTED`; `CP-6` `PENDING`; `CP-7` `PENDING`; `OQ-05` `PENDING OWNER CV TEMPLATE INPUT`**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -153,7 +153,9 @@
 - **Hosted CI #70 (`7e1c77b1986a0d00177350c0b8b16d990d743a3c`, FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50798969453` (Job `156767901699`) — **PASSED:** system deps, Typst, Docker worker, locked deps & parity, Ruff format (`152` files), strict mypy (`152` files), pytest (`366 passed in 37.43s`), `95%` overall, `95.26%` aggregate, CLI smoke, `grounding.py` `93.00%`, `models.py` `100.00%`, `portfolio.py` `99.00%`, `privacy.py` `98.51%`, `service.py` `97.17%`, `synthetic.py` `100.00%`. **FAILED:** Ruff lint (`1` `F401`: `QACandidateIntent` in `src/careeros/qa/__init__.py`) and `artifacts.py` coverage (`87.75%`).
 - **Hosted CI #71 (`63fb0f1308487e0c4789499ec8e4e46c7a9b91ed`, Attempt 1 cancelled during apt install; Attempt 2 FAILED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50801008390` (Job `156786488413`) — **PASSED:** system deps, Typst, Docker worker, locked deps & parity, Ruff lint, strict mypy (`152` files), pytest (`368 passed in 32.21s`), `95%` overall, `95.21%` aggregate, CLI smoke, `grounding.py` `92.66%`, `models.py` `100.00%`, `portfolio.py` `99.00%`, `privacy.py` `98.51%`, `service.py` `97.04%`, `synthetic.py` `100.00%`. **FAILED:** Ruff format (`1` line in `tests/test_qa_grounding.py`) and `artifacts.py` coverage (`86.82%`).
 - **Prompt 014-A2a2 (`FIX-001`–`FIX-007`, `AWAITING HOSTED CLOUD VERIFICATION`):** Fixed exact Ruff format (`FIX-001`), enforced mandatory declared PDF/DOCX page counts (`FIX-002`), short-circuited LibreOffice conversion on any DOCX security/digest/table/recheck failure (`FIX-003`), upgraded ordered token-boundary content equivalence including single-token non-URL segments (`FIX-004`), added real mutated-PDF/0-page/2-page/table/single-token tests (`FIX-005`/`FIX-006`), and tightened `PORTFOLIO_ONLY` + `CV_RELEASE` handoff/template consistency (`FIX-007`).
-- **Remaining OPEN Security Findings (`Prompt 014-A2b`/`014-A2c` — `PENDING`):** `QA-F02`, `QA-F04`, `QA-F05`, `QA-F06`, `QA-F07`, `QA-F08`, `QA-F10`.
+- **Hosted CI #72 (`4f0c8d0ccc12c10ac59632c9cfd40e0322594b3c`, PASSED):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/50815265253` (Job `156823501732`) — **SUCCESS.** System deps, Typst, Docker worker, locked deps & parity, Ruff lint/format (`152` files), strict mypy (`152` files), **`369 passed in 51.88s`**, `95%` overall, **`95.37%` aggregate protected coverage**, CLI smoke. QA module coverage: `artifacts.py` `92.95%`, `grounding.py` `92.66%`, `models.py` `100.00%`, `portfolio.py` `99.00%`, `privacy.py` `98.51%`, `service.py` `98.60%`, `synthetic.py` `100.00%`. **`QA-F01`, `QA-F03`, `QA-F09` cloud-verified.**
+- **Prompt 014-A2b (`FIX-001`–`FIX-006`, `AWAITING HOSTED CLOUD VERIFICATION`):** Enforced authoritative CV bullet text grounding against `claim.text` (`FIX-001`), full CV entry factual field grounding across all 8 sections (`FIX-002`), full portfolio factual grounding across all 5 entity types (`FIX-003`), trusted contact disclosure boundary via separate `owner_contact_policy` parameter where caller allowlists can only narrow (`FIX-004`), reserved mandatory scan surface collision rejection (`scan_surface_collision`) plus bounded surface count and total scan size (`FIX-005`), and preserved all Prompt 014-A2a2 artifact hardening (`FIX-006`).
+- **Remaining OPEN Security Findings (`PENDING`):** `QA-F04`, `QA-F05`, `QA-F08`, `QA-F10`.
 
 ---
 
@@ -168,4 +170,4 @@
 
 ## 4. Next Permitted Task
 
-**Next: ChatGPT independently dispatches and inspects `CareerOS Foundation CI` #72 on `main` for `Prompt 014-A2a2`, then determines whether to authorize `Prompt 014-A2b` (`QA-F02`, `F04`–`F08`, `F10`). `T-701 Part 2` & `T-702` NOT STARTED; `CP-6`/`CP-7` PENDING; `OQ-05` PENDING OWNER CV TEMPLATE INPUT.**
+**Next: ChatGPT independently dispatches and inspects `CareerOS Foundation CI` #73 on `main` for `Prompt 014-A2b`, then determines whether to authorize `Prompt 014-A2c` (`QA-F04`, `F05`, `F08`, `F10`). `T-701 Part 2` & `T-702` NOT STARTED; `CP-6`/`CP-7` PENDING; `OQ-05` PENDING OWNER CV TEMPLATE INPUT.**

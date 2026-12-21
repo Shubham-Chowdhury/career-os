@@ -384,3 +384,182 @@ def test_grounding_coverage_branches_and_matching_render() -> None:
         ).status
         == QAGateStatus.PASS
     )
+
+
+def test_group_a_cv_bullet_text_tampering_blocked() -> None:
+    from careeros.cv.models import CVContentDocument
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    snap, doc = _build_valid_public_cv()
+    assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+    proj_sec = next(s for s in doc.sections if s.entries and s.entries[0].bullets)
+    ent = proj_sec.entries[0]
+    bul = ent.bullets[0]
+
+    for tampered_text in (
+        f"{bul.text} — increased revenue by 500%",
+        f"Did not {bul.text.lower()}",
+        "Completely unrelated fabricated claim with valid ID",
+    ):
+        mut_doc = doc.model_copy(
+            update={
+                "sections": [
+                    s.model_copy(
+                        update={
+                            "entries": [
+                                e.model_copy(
+                                    update={
+                                        "bullets": [
+                                            b.model_copy(update={"text": tampered_text})
+                                            if b.bullet_id == bul.bullet_id
+                                            else b
+                                            for b in e.bullets
+                                        ]
+                                    }
+                                )
+                                if e.entry_id == ent.entry_id
+                                else e
+                                for e in s.entries
+                            ]
+                        }
+                    )
+                    if s.section == proj_sec.section
+                    else s
+                    for s in doc.sections
+                ]
+            }
+        )
+        res = run_claim_grounding_gate(snap, cv_document=mut_doc)
+        assert res.status == QAGateStatus.FAIL
+        assert "cv_bullet_text_ungrounded" in res.finding_codes
+        assert tampered_text not in res.model_dump_json()
+
+
+def test_group_b_cv_entry_field_tampering_blocked() -> None:
+    from careeros.cv.models import CVContentDocument, CVSectionKind
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    snap, doc = _build_valid_public_cv()
+    assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+
+    # Tamper project title, description, tag, and URL
+    mut_sections = []
+    for sec in doc.sections:
+        if sec.section == CVSectionKind.PROJECTS:
+            e0 = sec.entries[0]
+            mut_e = e0.model_copy(
+                update={
+                    "title": "Tampered Project Title",
+                    "description": "Fabricated project description",
+                    "tags": [*e0.tags, "RustFabricated"],
+                    "url": "https://evil.example/fake",
+                }
+            )
+            mut_sections.append(sec.model_copy(update={"entries": [mut_e, *sec.entries[1:]]}))
+        elif sec.section == CVSectionKind.EDUCATION:
+            e0 = sec.entries[0]
+            mut_e = e0.model_copy(
+                update={"title": "PhD in Magic", "tags": [*e0.tags, "Alchemy 101"]}
+            )
+            mut_sections.append(sec.model_copy(update={"entries": [mut_e, *sec.entries[1:]]}))
+        elif sec.section == CVSectionKind.SKILLS:
+            e0 = sec.entries[0]
+            mut_e = e0.model_copy(update={"title": "WrongHeading", "tags": ["UnbackedSkill"]})
+            mut_sections.append(sec.model_copy(update={"entries": [mut_e, *sec.entries[1:]]}))
+        else:
+            mut_sections.append(sec)
+
+    res = run_claim_grounding_gate(
+        snap, cv_document=doc.model_copy(update={"sections": mut_sections})
+    )
+    assert res.status == QAGateStatus.FAIL
+    for code in ("cv_entry_field_mismatch", "cv_entry_tag_ungrounded", "cv_entry_url_ungrounded"):
+        assert code in res.finding_codes
+
+
+def test_group_c_portfolio_full_entity_grounding_blocked() -> None:
+    from careeros.portfolio.models import (
+        PortfolioAchievement,
+        PortfolioCertification,
+        PortfolioEducation,
+    )
+
+    snap = build_synthetic_cv_snapshot()
+    pub_proj = next(p for p in snap.projects if p.id == "proj_cvpub01")
+    pub_claim = next(c for c in snap.claims if c.entity_id == "proj_cvpub01")
+    snap_ok = snap.model_copy(
+        update={
+            "approvals": [
+                *snap.approvals,
+                ApprovalRecord(
+                    id="appr_gproj1",
+                    target_id=pub_proj.id,
+                    target_digest=record_content_digest(pub_proj),
+                    destination=PublicationDestination.PUBLIC_PORTFOLIO,
+                    decision="approved",
+                    approved_at=_TS,
+                    approver="owner",
+                    provenance=ProvenanceSource.OWNER_MANUAL,
+                    created_at=_TS,
+                    updated_at=_TS,
+                ),
+                ApprovalRecord(
+                    id="appr_gclm2",
+                    target_id=pub_claim.id,
+                    target_digest=record_content_digest(pub_claim),
+                    destination=PublicationDestination.PUBLIC_PORTFOLIO,
+                    decision="approved",
+                    approved_at=_TS,
+                    approver="owner",
+                    provenance=ProvenanceSource.OWNER_MANUAL,
+                    created_at=_TS,
+                    updated_at=_TS,
+                ),
+            ]
+        }
+    )
+    port_tampered = PortfolioContent(
+        projects=[
+            PortfolioProject(
+                id=pub_proj.id,
+                title="Tampered Title",
+                summary="Fabricated summary",
+                highlights=[pub_claim.text],
+                technologies=["UnapprovedTech"],
+                github_url="https://evil.example/repo",
+                demo_url="https://evil.example/demo",
+            )
+        ],
+        skills=[PortfolioSkill(id="skill_cvpy01", name="WrongSkill", category="wrong")],
+        certifications=[
+            PortfolioCertification(
+                id="cert_missing1",
+                title="Fake Cert",
+                issuer="Fake Issuer",
+            )
+        ],
+        achievements=[
+            PortfolioAchievement(id="ach_missing1", title="Fake Award", year=2025),
+        ],
+        educations=[
+            PortfolioEducation(
+                id="edu_missing1",
+                institution="Fake U",
+                program="Fake Degree",
+                date_range="2020–2024",
+            )
+        ],
+    )
+    res = run_claim_grounding_gate(snap_ok, portfolio_content=port_tampered)
+    assert res.status == QAGateStatus.FAIL
+    for code in (
+        "portfolio_project_field_mismatch",
+        "unsupported_portfolio_summary",
+        "unsupported_portfolio_technology",
+        "unsupported_portfolio_url",
+        "portfolio_skill_field_mismatch",
+        "retained_certification_missing_in_snapshot",
+        "retained_achievement_missing_in_snapshot",
+        "retained_education_missing_in_snapshot",
+    ):
+        assert code in res.finding_codes

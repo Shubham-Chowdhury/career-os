@@ -2,7 +2,7 @@
 
 **Module:** `MOD-07` (`src/careeros/qa/`)
 **Task:** `T-701 Part 1` (Core privacy, grounding, artifact, and portfolio QA)
-**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (CI #72; `FIX-001`–`FIX-007` applied; `QA-F02`/`F04`–`F08`/`F10` OPEN)
+**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #72` PASSED at `4f0c8d0`; `QA-F01`/`F03`/`F09` verified; `QA-F02`/`F06`/`F07` applied awaiting CI #73; `QA-F04`/`F05`/`F08`/`F10` OPEN)
 
 ---
 
@@ -52,7 +52,10 @@ It **must not**:
 
 ## 5. Security Findings Status (`Prompt 014-A2`)
 
-- **`QA-F01` (Missing required CV artifacts):** `CORRECTED — AWAITING HOSTED CLOUD VERIFICATION` (strict intent-specific schema/gate enforcement; `PORTFOLIO_ONLY` rejects `cv_template`/`expected_template_resource_digest`; `CV_RELEASE` rejects handoff/template conflicts).
-- **`QA-F03` (DOCX page-count provenance):** `CORRECTED — AWAITING HOSTED CLOUD VERIFICATION` (mandatory declared PDF/DOCX page counts; LibreOffice short-circuited on any digest, size, structural, table, or recheck failure).
-- **`QA-F09` (Renderer-safe projection binding):** `CORRECTED — AWAITING HOSTED CLOUD VERIFICATION` (mandatory `final_semantic_digest`/`final_content_digest`/`final_projection_digest`; exact token-boundary ordered equivalence including single-token non-URL segments).
-- **Remaining OPEN Release-Blocking Findings:** `QA-F02`, `QA-F04`, `QA-F05`, `QA-F06`, `QA-F07`, `QA-F08`, `QA-F10`.
+- **`QA-F01` (Missing required CV artifacts):** `CLOUD-VERIFIED` (`CI #72`, `4f0c8d0`).
+- **`QA-F03` (DOCX page-count provenance):** `CLOUD-VERIFIED` (`CI #72`, `4f0c8d0`).
+- **`QA-F09` (Renderer-safe projection binding):** `CLOUD-VERIFIED` (`CI #72`, `4f0c8d0`).
+- **`QA-F02` (Authoritative CV/portfolio factual grounding):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2b`: bullet text vs `claim.text`, all 8 CV section entry fields, all 5 portfolio entity types).
+- **`QA-F06` (Trusted contact disclosure boundary):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2b`: separate trusted `owner_contact_policy` parameter; caller allowlists can only narrow).
+- **`QA-F07` (Privacy scan-surface collision & bounds):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2b`: reserved `cv.pdf.text`/`cv.docx.text`/`cv.renderer_safe`/`portfolio.content` collision fails closed with `scan_surface_collision`; bounded surface count and total scan size).
+- **Remaining OPEN Release-Blocking Findings:** `QA-F04`, `QA-F05`, `QA-F08`, `QA-F10`.

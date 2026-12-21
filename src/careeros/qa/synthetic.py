@@ -97,8 +97,9 @@ def build_synthetic_qa_candidate() -> QACandidateInput:
 def run_synthetic_qa_demo() -> dict[str, object]:
     """Run core QA on synthetic fixtures plus a redacted canary negative probe."""
     ts = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    trusted_policy = ContactDisclosurePolicy(include_public_emails=["public@example.dev"])
     clean = build_synthetic_qa_candidate()
-    clean_report = run_core_qa(clean, evaluated_at=ts)
+    clean_report = run_core_qa(clean, owner_contact_policy=trusted_policy, evaluated_at=ts)
 
     probe = clean.model_copy(
         update={
@@ -107,7 +108,7 @@ def run_synthetic_qa_demo() -> dict[str, object]:
             }
         }
     )
-    probe_report = run_core_qa(probe, evaluated_at=ts)
+    probe_report = run_core_qa(probe, owner_contact_policy=trusted_policy, evaluated_at=ts)
     priv_probe_gate = next(g for g in probe_report.gates if g.gate_id == "qa_privacy_secret_scan")
     pending_browser = [
         g.gate_id

@@ -8,9 +8,15 @@ from typing import Literal
 
 from pydantic import Field, StrictStr
 
-from careeros.cv.models import CVContentDocument, CVTemplateConfig, RendererSafeCVDocument
+from careeros.cv.models import (
+    ContactDisclosurePolicy,
+    CVContentDocument,
+    CVTemplateConfig,
+    RendererSafeCVDocument,
+)
 from careeros.cv.render_models import CVRenderResult, RenderLimits
 from careeros.cv.validation import strip_to_renderer_safe
+from careeros.knowledge.enums import PublicationDestination
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.models.common import StrictBaseModel
 from careeros.portfolio.models import (
@@ -41,7 +47,11 @@ from careeros.qa.portfolio import (
     run_inventory_completeness_gate,
     run_portfolio_qa_gate,
 )
-from careeros.qa.privacy import run_privacy_secret_gate
+from careeros.qa.privacy import (
+    RESERVED_PUBLIC_SURFACES,
+    derive_authorized_contacts,
+    run_privacy_secret_gate,
+)
 
 
 class QACandidateInput(StrictBaseModel):
@@ -222,6 +232,7 @@ def _run_schema_gate(candidate: QACandidateInput) -> QAGateResult:
 def run_core_qa(
     candidate: QACandidateInput,
     *,
+    owner_contact_policy: ContactDisclosurePolicy | None = None,
     evaluated_at: datetime | None = None,
 ) -> QAReport:
     """Execute all 7 core QA gates and emit a fail-closed, browser-pending QAReport."""
@@ -255,23 +266,63 @@ def run_core_qa(
     g_schema = _safe_execute("qa_schema_integrity", lambda: _run_schema_gate(candidate))
     g_art = _safe_execute("qa_artifact_byte_integrity", _run_art)
 
+    collision_findings: list[QAFinding] = []
     surfaces: dict[str, str] = dict(artifact_surfaces)
-    surfaces.update(candidate.extra_public_surfaces)
     if reconstructed_view is not None:
         surfaces["cv.renderer_safe"] = reconstructed_view.model_dump_json()
     elif candidate.cv_view is not None:
         surfaces["cv.renderer_safe"] = candidate.cv_view.model_dump_json()
     if candidate.portfolio_content is not None:
         surfaces["portfolio.content"] = candidate.portfolio_content.canonical_json()
+    for surf_key, surf_val in sorted(candidate.extra_public_surfaces.items()):
+        if surf_key in RESERVED_PUBLIC_SURFACES:
+            collision_findings.append(
+                QAFinding(
+                    code="scan_surface_collision",
+                    severity=QASeverity.CRITICAL,
+                    location=f"extra_public_surfaces.{surf_key}",
+                    requirement_id="REQ-SEC-001",
+                    detail="Extra surface attempted to overwrite a reserved mandatory QA surface.",
+                )
+            )
+            continue
+        surfaces[surf_key] = surf_val
+
+    cv_contact_dest = (
+        eff_doc.destination if eff_doc is not None else PublicationDestination.PUBLIC_CV
+    )
+    cv_emails, cv_phones = derive_authorized_contacts(
+        candidate.snapshot,
+        destination=cv_contact_dest,
+        owner_contact_policy=owner_contact_policy,
+        caller_emails=candidate.allowed_public_emails,
+        caller_phones=candidate.allowed_public_phones,
+    )
+    public_emails, public_phones = derive_authorized_contacts(
+        candidate.snapshot,
+        destination=PublicationDestination.PUBLIC_PORTFOLIO,
+        owner_contact_policy=owner_contact_policy,
+        caller_emails=candidate.allowed_public_emails,
+        caller_phones=candidate.allowed_public_phones,
+    )
+    # Prevent PRIVATE_CV contact authorization from bleeding onto public surfaces
+    per_surface_allowlists: dict[str, tuple[set[str], set[str]]] = {}
+    for surf_name in surfaces:
+        if surf_name in ("cv.pdf.text", "cv.docx.text", "cv.renderer_safe"):
+            per_surface_allowlists[surf_name] = (cv_emails, cv_phones)
+        else:
+            per_surface_allowlists[surf_name] = (public_emails, public_phones)
 
     g_priv = _safe_execute(
         "qa_privacy_secret_scan",
         lambda: run_privacy_secret_gate(
             surfaces=surfaces,
-            allowed_emails=candidate.allowed_public_emails,
-            allowed_phones=candidate.allowed_public_phones,
+            allowed_emails=public_emails,
+            allowed_phones=public_phones,
             restricted_canaries=candidate.restricted_canaries,
             candidate_digest=snap_digest,
+            extra_findings=collision_findings,
+            per_surface_allowlists=per_surface_allowlists,
         ),
     )
     g_ground = _safe_execute(
