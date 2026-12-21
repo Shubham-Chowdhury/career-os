@@ -36,7 +36,11 @@ from careeros.knowledge.enums import (
     VerificationState,
 )
 from careeros.knowledge.snapshot import KnowledgeSnapshot
-from careeros.models.common import StrictBaseModel, UtcDatetime
+from careeros.models.common import (
+    DEFAULT_RECONCILIATION_INTERVAL_HOURS,
+    StrictBaseModel,
+    UtcDatetime,
+)
 from careeros.models.run import TriggerType
 from careeros.portfolio.models import (
     AdapterConfig,
@@ -77,6 +81,13 @@ class InventoryCompletenessProof(StrictBaseModel):
     collection_digest: Sha256Digest | None = None
 
 
+class InventoryFreshnessPolicy(StrictBaseModel):
+    """Trusted orchestration freshness policy for inventory verification (`FIX-003`)."""
+
+    evaluation_time: UtcDatetime
+    max_age_hours: StrictInt = Field(default=DEFAULT_RECONCILIATION_INTERVAL_HOURS, ge=1, le=720)
+
+
 class AuthoritativeInventoryEvidence(StrictBaseModel):
     """Persisted vault-backed collection evidence verifying inventory completeness (`QA-F05`)."""
 
@@ -92,6 +103,8 @@ def verify_authoritative_inventory_evidence(
     *,
     expected_snapshot_digest: str | None = None,
     expected_vault_revision: str | None = None,
+    freshness_policy: InventoryFreshnessPolicy | None = None,
+    require_freshness_policy: bool = False,
 ) -> list[QAFinding]:
     """Verify persisted vault evidence directly rather than trusting self-asserted flags."""
     findings: list[QAFinding] = []
@@ -195,17 +208,35 @@ def verify_authoritative_inventory_evidence(
             "inventory.vault.execution_state",
             "Vault execution state records an unresolved collection error.",
         )
-    if (
-        last_full is not None
-        and evidence.max_age_hours is not None
-        and evidence.evaluation_time is not None
-        and (evidence.evaluation_time - last_full).total_seconds() > evidence.max_age_hours * 3600
-    ):
+    if require_freshness_policy and freshness_policy is None:
         _add(
-            "inventory_evidence_stale",
-            "inventory.vault.checkpoint",
-            "Last verified full reconciliation exceeds maximum allowed inventory age.",
+            "inventory_freshness_policy_missing",
+            "inventory.freshness",
+            "Trusted orchestration inventory freshness policy is required.",
         )
+    # Trusted freshness_policy always overrides optional candidate-supplied time/age values
+    eff_eval_time = (
+        freshness_policy.evaluation_time
+        if freshness_policy is not None
+        else evidence.evaluation_time
+    )
+    eff_max_age = (
+        freshness_policy.max_age_hours if freshness_policy is not None else evidence.max_age_hours
+    )
+    if last_full is not None and eff_eval_time is not None:
+        elapsed_seconds = (eff_eval_time - last_full).total_seconds()
+        if elapsed_seconds < 0:
+            _add(
+                "inventory_checkpoint_in_future",
+                "inventory.vault.checkpoint",
+                "Last verified full reconciliation timestamp is in the future.",
+            )
+        elif eff_max_age is not None and elapsed_seconds > eff_max_age * 3600:
+            _add(
+                "inventory_evidence_stale",
+                "inventory.vault.checkpoint",
+                "Last verified full reconciliation exceeds maximum allowed inventory age.",
+            )
 
     summary = evidence.summary
     if summary is not None:
@@ -443,6 +474,20 @@ def _validate_presentation_and_patch_context(
                 "portfolio_patch_plan_missing",
                 "portfolio.patch_plan",
                 "CandidatePatchPlan is required.",
+                "REQ-CON-010",
+            )
+        if change_plan is None:
+            _add(
+                "portfolio_change_plan_missing",
+                "portfolio.change_plan",
+                "ChangePlan is required for portfolio release verification.",
+                "REQ-CON-010",
+            )
+        if current_portfolio_content is None:
+            _add(
+                "portfolio_current_content_missing",
+                "portfolio.current_content",
+                "Authoritative current portfolio content is required for release verification.",
                 "REQ-CON-010",
             )
         if not expected_source_revision or not expected_source_revision.strip():
@@ -986,7 +1031,9 @@ def run_inventory_completeness_gate(
     authoritative_evidence: AuthoritativeInventoryEvidence | None = None,
     expected_snapshot_digest: str | None = None,
     expected_vault_revision: str | None = None,
+    freshness_policy: InventoryFreshnessPolicy | None = None,
     require_authoritative_evidence: bool = False,
+    require_freshness_policy: bool = False,
 ) -> QAGateResult:
     """Validate repository inventory completeness proof and vault evidence (QA-007 / QA-F05)."""
     findings: list[QAFinding] = []
@@ -1038,6 +1085,8 @@ def run_inventory_completeness_gate(
                 authoritative_evidence,
                 expected_snapshot_digest=expected_snapshot_digest,
                 expected_vault_revision=expected_vault_revision,
+                freshness_policy=freshness_policy,
+                require_freshness_policy=require_freshness_policy,
             )
         )
     elif require_authoritative_evidence:

@@ -248,3 +248,78 @@ def test_group_d_and_e_untrusted_allowlist_and_surface_collision(
     assert priv_exc.status == QAGateStatus.FAIL
     assert priv_exc.finding_codes == ["gate_execution_exception"]
     assert "boom sensitive contact leak" not in r_c_exc.model_dump_json()
+
+
+def test_qa_a2d_authoritative_storage_and_release_inventory() -> None:
+    from datetime import timedelta
+
+    from careeros.change_detection import SyncState
+    from careeros.models.checkpoint import SynchronisationCheckpoint
+    from careeros.models.run import TriggerType
+    from careeros.qa.models import QACandidateIntent
+    from careeros.qa.portfolio import AuthoritativeInventoryEvidence, InventoryFreshnessPolicy
+    from careeros.vault.models import ExecutionStateRecord, VaultStateBundle
+    from careeros.vault.store import InMemoryVaultStorage
+
+    cand = build_synthetic_qa_candidate()
+    rel_cand = cand.model_copy(update={"intent": QACandidateIntent.PORTFOLIO_ONLY})
+
+    # Release intent without authoritative storage or evidence MUST fail closed
+    r_miss = run_core_qa(rel_cand, owner_contact_policy=_POLICY, evaluated_at=_TS)
+    inv_miss = next(g for g in r_miss.gates if g.gate_id == "qa_inventory_completeness")
+    assert inv_miss.status == QAGateStatus.FAIL
+    assert "inventory_authoritative_evidence_missing" in inv_miss.finding_codes
+    assert r_miss.core_qa_passed is False
+    assert r_miss.release_ready is False
+
+    # Valid authoritative InMemoryVaultStorage positive control passes inventory gate
+    bundle = VaultStateBundle.build_validated(
+        knowledge=cand.snapshot,
+        sync_state=SyncState(),
+        continuation=None,
+        checkpoint=SynchronisationCheckpoint(
+            last_attempted_execution=_TS,
+            last_successful_full_reconciliation=_TS,
+        ),
+        execution_state=ExecutionStateRecord(
+            run_id="run_qa_auth1",
+            status="completed",
+            last_trigger=TriggerType.SCHEDULE,
+            last_collection_completed_at=_TS,
+            pending_continuation=False,
+            inaccessible_node_ids=(),
+            updated_at=_TS,
+        ),
+        revision=1,
+        updated_at=_TS,
+    )
+    store = InMemoryVaultStorage()
+    rev_handle = store.commit_bundle(bundle, expected_revision="0")
+    fresh_pol = InventoryFreshnessPolicy(
+        evaluation_time=_TS + timedelta(hours=1), max_age_hours=24
+    )
+    r_ok = run_core_qa(
+        rel_cand,
+        owner_contact_policy=_POLICY,
+        authoritative_storage=store,
+        freshness_policy=fresh_pol,
+        evaluated_at=_TS,
+    )
+    inv_ok = next(g for g in r_ok.gates if g.gate_id == "qa_inventory_completeness")
+    assert inv_ok.status == QAGateStatus.PASS, inv_ok.finding_codes
+
+    # Forged candidate inventory_evidence conflicting with authoritative storage fails closed
+    forged_ev = AuthoritativeInventoryEvidence(
+        bundle=bundle,
+        revision_handle=rev_handle.model_copy(update={"revision_id": "forged_rev_999"}),
+    )
+    r_forg = run_core_qa(
+        rel_cand.model_copy(update={"inventory_evidence": forged_ev}),
+        owner_contact_policy=_POLICY,
+        authoritative_storage=store,
+        freshness_policy=fresh_pol,
+        evaluated_at=_TS,
+    )
+    inv_forg = next(g for g in r_forg.gates if g.gate_id == "qa_inventory_completeness")
+    assert inv_forg.status == QAGateStatus.FAIL
+    assert "inventory_storage_evidence_mismatch" in inv_forg.finding_codes

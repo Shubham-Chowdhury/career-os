@@ -53,7 +53,7 @@
 ## Phase 7 — Quality Assurance, Automation & Release Recovery (`MOD-07`, `MOD-08`)
 *Dependencies: `CP-4`, `CP-6`.*
 - [-] `T-701`: Implement `MOD-07` QA gates:
-  - **Part 1 (Core Privacy, Grounding, Artifact & Portfolio QA):** `HARDENING IN PROGRESS` (`CI #78` FAILED at `dec3996`: `383 passed, 2 failed`, `portfolio.py` `81.57%`, 1 format, 2 mypy; `Prompt 014-A2c2a` fixed `FIX-001`–`FIX-004` awaiting `CI #79`; residual trust-boundary backlog A–F remains `OPEN`).
+  - **Part 1 (Core Privacy, Grounding, Artifact & Portfolio QA):** `HARDENING IN PROGRESS` (`CI #79` PASSED at `e4ae754`: `385 passed`, `95.49%` aggregate; `Prompt 014-A2d` enforced mandatory release inventory, `authoritative_storage`, `InventoryFreshnessPolicy`, `ReceiptVerifierProtocol`, mandatory `ChangePlan`/`current_portfolio_content`, and `public_cv_provenance_verified` awaiting `CI #80`; `QA-F02` partial).
   - **Part 2 (Hosted Playwright Visual, Mobile, A11y & Link QA):** `NOT STARTED` (`TEST-015`/`TEST-016`/`TEST-017` `PENDING`).
 - [ ] `T-702`: Implement `MOD-08` release manifests, candidate preview, atomic deploy, and rollback manager.
 - [ ] `T-703`: Implement daily lightweight GitHub Actions check + 240-hour reconciliation + `workflow_dispatch` controls.

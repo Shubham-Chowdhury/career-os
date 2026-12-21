@@ -47,6 +47,7 @@ from careeros.qa.models import (
 from careeros.qa.portfolio import (
     AuthoritativeInventoryEvidence,
     InventoryCompletenessProof,
+    InventoryFreshnessPolicy,
     PublicCVProvenance,
     run_inventory_completeness_gate,
     run_portfolio_qa_gate,
@@ -56,6 +57,7 @@ from careeros.qa.privacy import (
     derive_authorized_contacts,
     run_privacy_secret_gate,
 )
+from careeros.vault.store import VaultStorage
 
 
 class QACandidateInput(StrictBaseModel):
@@ -242,6 +244,8 @@ def run_core_qa(
     candidate: QACandidateInput,
     *,
     owner_contact_policy: ContactDisclosurePolicy | None = None,
+    authoritative_storage: VaultStorage | None = None,
+    freshness_policy: InventoryFreshnessPolicy | None = None,
     evaluated_at: datetime | None = None,
 ) -> QAReport:
     """Execute all 7 core QA gates and emit a fail-closed, browser-pending QAReport."""
@@ -393,16 +397,55 @@ def run_core_qa(
             require_release_context=(candidate.intent != QACandidateIntent.SEMANTIC_PREVIEW),
         ),
     )
-    g_inv = _safe_execute(
-        "qa_inventory_completeness",
-        lambda: run_inventory_completeness_gate(
+    is_release_intent = candidate.intent != QACandidateIntent.SEMANTIC_PREVIEW
+
+    def _run_inv() -> QAGateResult:
+        eff_evidence = candidate.inventory_evidence
+        eff_vault_rev = candidate.expected_vault_revision
+        if authoritative_storage is not None:
+            stored_bundle, stored_handle = authoritative_storage.load_bundle()
+            if eff_evidence is not None and (
+                eff_evidence.revision_handle != stored_handle
+                or eff_evidence.bundle.knowledge.compute_digest()
+                != stored_bundle.knowledge.compute_digest()
+            ):
+                return QAGateResult(
+                    gate_id="qa_inventory_completeness",
+                    status=QAGateStatus.FAIL,
+                    severity=QASeverity.CRITICAL,
+                    finding_codes=["inventory_storage_evidence_mismatch"],
+                    findings=[
+                        QAFinding(
+                            code="inventory_storage_evidence_mismatch",
+                            severity=QASeverity.CRITICAL,
+                            location="inventory.vault",
+                            requirement_id="REQ-NFR-001",
+                            detail=(
+                                "Candidate inventory evidence does not match authoritative "
+                                "storage."
+                            ),
+                        )
+                    ],
+                    requirement_ids=["REQ-NFR-001"],
+                )
+            eff_evidence = AuthoritativeInventoryEvidence(
+                bundle=stored_bundle,
+                revision_handle=stored_handle,
+                summary=(eff_evidence.summary if eff_evidence is not None else None),
+            )
+            eff_vault_rev = stored_handle.revision_id
+        return run_inventory_completeness_gate(
             candidate.inventory_proof,
             expected_source_revision=candidate.source_revision,
-            authoritative_evidence=candidate.inventory_evidence,
+            authoritative_evidence=eff_evidence,
             expected_snapshot_digest=snap_digest,
-            expected_vault_revision=candidate.expected_vault_revision,
-        ),
-    )
+            expected_vault_revision=eff_vault_rev,
+            freshness_policy=freshness_policy,
+            require_authoritative_evidence=is_release_intent,
+            require_freshness_policy=(is_release_intent and authoritative_storage is not None),
+        )
+
+    g_inv = _safe_execute("qa_inventory_completeness", _run_inv)
 
     browser_gates = [
         QAGateResult(
@@ -469,6 +512,17 @@ def run_core_qa(
             else None
         ),
         public_cv_source_revision=(pub_prov.source_revision if pub_prov is not None else None),
+        public_cv_provenance_verified=(
+            (
+                candidate.portfolio_content is not None
+                and candidate.portfolio_content.public_cv is not None
+                and g_port.status == QAGateStatus.PASS
+                and "gate_execution_exception" not in g_port.finding_codes
+                and not any(c.startswith("portfolio_public_cv_") for c in g_port.finding_codes)
+            )
+            if pub_prov is not None
+            else None
+        ),
         portfolio_content_digest=(
             candidate.portfolio_content.compute_digest()
             if candidate.portfolio_content is not None

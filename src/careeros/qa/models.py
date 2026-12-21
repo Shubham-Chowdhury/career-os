@@ -6,7 +6,7 @@ import hashlib
 import json
 from datetime import datetime
 from enum import StrEnum
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 
 from pydantic import Field, StrictBool, StrictStr, ValidationError, model_validator
 from pydantic_core import PydanticSerializationError
@@ -117,6 +117,7 @@ class QAReportBindings(StrictBaseModel):
     public_cv_pdf_digest: Sha256Digest | None = None
     public_cv_docx_digest: Sha256Digest | None = None
     public_cv_source_revision: StrictStr | None = Field(default=None, max_length=128)
+    public_cv_provenance_verified: StrictBool | None = None
     portfolio_content_digest: Sha256Digest | None = None
     source_revision: StrictStr | None = Field(default=None, max_length=128)
     policy_digest: Sha256Digest | None = None
@@ -211,9 +212,26 @@ class TrustedExecutionReceipt(StrictBaseModel):
     execution_id: StrictStr = Field(min_length=3, max_length=128)
     report_digest: Sha256Digest
     snapshot_digest: Sha256Digest
+    candidate_id: StrictStr | None = Field(default=None, max_length=128)
     evidence_classification: Literal["synthetic", "hosted_ci", "production"]
     verifier_kind: Literal["independent_reexecution", "cloud_release_verifier"]
     verified_at: datetime
+
+
+class ReceiptVerifierProtocol(Protocol):
+    """Trusted orchestration-supplied receipt issuer verifier (`QA-F10`).
+
+    Production implementations must authenticate the receipt issuer outside candidate control;
+    matching SHA-256 digests alone never establish execution authenticity.
+    """
+
+    def verify_receipt(
+        self,
+        receipt: TrustedExecutionReceipt,
+        *,
+        expected_bindings: QAReportBindings,
+        evidence_classification: Literal["synthetic", "hosted_ci", "production"],
+    ) -> bool: ...
 
 
 def verify_report_binding(
@@ -247,9 +265,11 @@ def verify_trusted_qa_report(
     *,
     expected_bindings: QAReportBindings,
     execution_receipt: TrustedExecutionReceipt | None = None,
+    receipt_verifier: ReceiptVerifierProtocol | None = None,
+    expected_candidate_id: str | None = None,
     allow_synthetic: bool = False,
 ) -> tuple[bool, list[str]]:
-    """Separate report integrity from trusted execution authenticity (`QA-F10`)."""
+    """Separate report integrity from authenticated execution provenance (`QA-F10`)."""
     errors: list[str] = []
     try:
         validated = QAReport.model_validate(report.model_dump(mode="python", warnings="error"))
@@ -272,10 +292,29 @@ def verify_trusted_qa_report(
             errors.append("execution_receipt_digest_mismatch")
         if execution_receipt.snapshot_digest != expected_bindings.snapshot_digest:
             errors.append("execution_receipt_snapshot_mismatch")
+        if (
+            expected_candidate_id is not None
+            and execution_receipt.candidate_id != expected_candidate_id
+        ):
+            errors.append("execution_receipt_candidate_mismatch")
         if not allow_synthetic and (
             validated.evidence_classification != "production"
             or execution_receipt.evidence_classification != "production"
         ):
             errors.append("synthetic_evidence_not_production_authorized")
+        if receipt_verifier is None:
+            errors.append("missing_trusted_receipt_verifier")
+        else:
+            try:
+                issuer_ok = receipt_verifier.verify_receipt(
+                    execution_receipt,
+                    expected_bindings=expected_bindings,
+                    evidence_classification=validated.evidence_classification,
+                )
+            except Exception:
+                errors.append("receipt_verifier_exception")
+            else:
+                if not issuer_ok:
+                    errors.append("unauthenticated_execution_receipt")
 
     return not errors, sorted(set(errors))

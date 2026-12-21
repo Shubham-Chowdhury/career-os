@@ -402,7 +402,26 @@ def test_portfolio_gate_missing_repo_invalid_cert_ev_and_valid_full_bundle() -> 
     assert "portfolio_public_cv_provenance_missing" in no_prov_res.finding_codes
 
     # Without public_cv download link, full release context passes cleanly
+    from careeros.portfolio.models import ChangePlan
+
     content_without_cv = ok_content.model_copy(update={"public_cv": None})
+    cur_content = PortfolioContent()
+    cp_dig = ChangePlan.compute_plan_digest(
+        baseline_digest=base.content_digest,
+        current_digest=cur_content.compute_digest(),
+        proposal_digest=content_without_cv.compute_digest(),
+        merged_digest=content_without_cv.compute_digest(),
+        status="ready_to_apply",
+    )
+    ok_cp = ChangePlan(
+        status="ready_to_apply",
+        baseline_digest=base.content_digest,
+        current_digest=cur_content.compute_digest(),
+        proposal_digest=content_without_cv.compute_digest(),
+        merged_content=content_without_cv,
+        merged_digest=content_without_cv.compute_digest(),
+        plan_digest=cp_dig,
+    )
     ok_res = run_portfolio_qa_gate(
         snap_full,
         portfolio_content=content_without_cv,
@@ -412,17 +431,21 @@ def test_portfolio_gate_missing_repo_invalid_cert_ev_and_valid_full_bundle() -> 
         baseline=base,
         patch_plan=ok_patch.model_copy(
             update={
+                "plan_digest": cp_dig,
+                "candidate_id": f"cand_{cp_dig.removeprefix('sha256:')[:16]}",
                 "operations": [
                     PatchFileOperation(
                         relative_path=cfg.content_path,
                         operation="write_json",
-                        expected_current_digest=_SHA_A,
+                        expected_current_digest=cur_content.compute_digest(),
                         new_sha256=content_without_cv.compute_digest(),
                         content_bytes_len=len(content_without_cv.canonical_json().encode("utf-8")),
                     )
-                ]
+                ],
             }
         ),
+        change_plan=ok_cp,
+        current_portfolio_content=cur_content,
         expected_source_revision="rev_ok",
         require_release_context=True,
     )
@@ -589,6 +612,8 @@ def test_qa_f08_mandatory_context_and_patch_consistency() -> None:
         "portfolio_manifest_missing",
         "portfolio_baseline_missing",
         "portfolio_patch_plan_missing",
+        "portfolio_change_plan_missing",
+        "portfolio_current_content_missing",
         "portfolio_source_revision_missing",
     ):
         assert code in missing.finding_codes
@@ -682,6 +707,24 @@ def test_qa_f08_mandatory_context_and_patch_consistency() -> None:
     assert "portfolio_patch_contradictory_ready" in res_unexp.finding_codes
 
     # Valid no_op positive control passes
+    from careeros.portfolio.models import ChangePlan
+
+    noop_cp_dig = ChangePlan.compute_plan_digest(
+        baseline_digest=base.content_digest,
+        current_digest=content.compute_digest(),
+        proposal_digest=content.compute_digest(),
+        merged_digest=content.compute_digest(),
+        status="no_op",
+    )
+    noop_cp = ChangePlan(
+        status="no_op",
+        baseline_digest=base.content_digest,
+        current_digest=content.compute_digest(),
+        proposal_digest=content.compute_digest(),
+        merged_content=content,
+        merged_digest=content.compute_digest(),
+        plan_digest=noop_cp_dig,
+    )
     ok_manifest = AdapterManifest(
         adapter_id=cfg.adapter_id,
         status=AdapterStatus.READY,
@@ -694,8 +737,8 @@ def test_qa_f08_mandatory_context_and_patch_consistency() -> None:
         source_revision="rev_ok",
         baseline_digest=base.content_digest,
         ownership_policy_digest=base.ownership_policy_digest,
-        plan_digest=_SHA_A,
-        candidate_id="cand_noop01",
+        plan_digest=noop_cp_dig,
+        candidate_id=f"cand_{noop_cp_dig.removeprefix('sha256:')[:16]}",
         operations=[],
     )
     res_noop = run_portfolio_qa_gate(
@@ -706,6 +749,8 @@ def test_qa_f08_mandatory_context_and_patch_consistency() -> None:
         manifest=ok_manifest,
         baseline=base,
         patch_plan=ok_noop,
+        change_plan=noop_cp,
+        current_portfolio_content=content,
         expected_source_revision="rev_ok",
         require_release_context=True,
     )
@@ -860,6 +905,26 @@ def test_qa_f05_authoritative_inventory_evidence() -> None:
     stale_ev = ok_ev.model_copy(update={"evaluation_time": _TS + timedelta(hours=48)})
     res_stale = run_inventory_completeness_gate(proof, authoritative_evidence=stale_ev)
     assert "inventory_evidence_stale" in res_stale.finding_codes
+
+    # Trusted freshness_policy overrides candidate-supplied time/age and rejects future checkpoint
+    from careeros.qa.portfolio import InventoryFreshnessPolicy
+
+    future_pol = InventoryFreshnessPolicy(
+        evaluation_time=_TS - timedelta(hours=1), max_age_hours=24
+    )
+    res_future = run_inventory_completeness_gate(
+        proof,
+        authoritative_evidence=ok_ev,
+        freshness_policy=future_pol,
+        require_freshness_policy=True,
+    )
+    assert "inventory_checkpoint_in_future" in res_future.finding_codes
+
+    # Missing required freshness_policy fails closed
+    res_no_pol = run_inventory_completeness_gate(
+        proof, authoritative_evidence=ok_ev, require_freshness_policy=True
+    )
+    assert "inventory_freshness_policy_missing" in res_no_pol.finding_codes
 
     # Tampered manifest_digest fails closed
     tampered_handle = ok_handle.model_copy(update={"manifest_digest": _SHA_B})

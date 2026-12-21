@@ -149,6 +149,22 @@ def test_reject_missing_duplicate_and_contradictory_gates() -> None:
 def test_qa_f10_trusted_execution_verification_boundary() -> None:
     from careeros.qa.models import TrustedExecutionReceipt, verify_trusted_qa_report
 
+    class _FakeVerifier:
+        def __init__(self, *, result: bool = True, boom: bool = False) -> None:
+            self._result = result
+            self._boom = boom
+
+        def verify_receipt(
+            self,
+            receipt: TrustedExecutionReceipt,
+            *,
+            expected_bindings: QAReportBindings,
+            evidence_classification: str,
+        ) -> bool:
+            if self._boom:
+                raise RuntimeError("secret_verifier_canary_token")
+            return self._result and receipt.report_digest is not None
+
     r_rel = _make_report(
         _passing_gates(include_browser_pass=True),
         status=QAStatus.RELEASE_READY,
@@ -158,33 +174,90 @@ def test_qa_f10_trusted_execution_verification_boundary() -> None:
         execution_id="exec_synth_001",
         report_digest=r_rel.report_digest,
         snapshot_digest=r_rel.bindings.snapshot_digest,
+        candidate_id="cand_001",
         evidence_classification="synthetic",
         verifier_kind="independent_reexecution",
         verified_at=_TS,
     )
+    ok_verifier = _FakeVerifier(result=True)
 
-    # Matching digest alone WITHOUT receipt fails closed
+    # Matching digest alone WITHOUT receipt or verifier fails closed
     ok_no_rec, errs_no_rec = verify_trusted_qa_report(
         r_rel, expected_bindings=r_rel.bindings, execution_receipt=None, allow_synthetic=True
     )
     assert not ok_no_rec and "missing_trusted_execution_receipt" in errs_no_rec
 
+    # Receipt with matching digests WITHOUT trusted receipt_verifier fails closed
+    ok_no_ver, errs_no_ver = verify_trusted_qa_report(
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=receipt,
+        receipt_verifier=None,
+        allow_synthetic=True,
+    )
+    assert not ok_no_ver and "missing_trusted_receipt_verifier" in errs_no_ver
+
+    # Rejected issuer fails closed
+    ok_rej, errs_rej = verify_trusted_qa_report(
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=receipt,
+        receipt_verifier=_FakeVerifier(result=False),
+        allow_synthetic=True,
+    )
+    assert not ok_rej and "unauthenticated_execution_receipt" in errs_rej
+
+    # Verifier exception fails closed with zero leaked secret
+    ok_exc, errs_exc = verify_trusted_qa_report(
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=receipt,
+        receipt_verifier=_FakeVerifier(boom=True),
+        allow_synthetic=True,
+    )
+    assert not ok_exc and "receipt_verifier_exception" in errs_exc
+    assert "secret_verifier_canary_token" not in str(errs_exc)
+
+    # Replay / cross-candidate mismatch fails closed
+    ok_cand, errs_cand = verify_trusted_qa_report(
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=receipt,
+        receipt_verifier=ok_verifier,
+        expected_candidate_id="cand_other_999",
+        allow_synthetic=True,
+    )
+    assert not ok_cand and "execution_receipt_candidate_mismatch" in errs_cand
+
     # Synthetic receipt rejected when production is required
     ok_prod, errs_prod = verify_trusted_qa_report(
-        r_rel, expected_bindings=r_rel.bindings, execution_receipt=receipt, allow_synthetic=False
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=receipt,
+        receipt_verifier=ok_verifier,
+        allow_synthetic=False,
     )
     assert not ok_prod and "synthetic_evidence_not_production_authorized" in errs_prod
 
-    # Synthetic receipt accepted only when allow_synthetic=True and bindings match
+    # Synthetic receipt accepted only when allow_synthetic=True, verifier passes, and match
     ok_syn, errs_syn = verify_trusted_qa_report(
-        r_rel, expected_bindings=r_rel.bindings, execution_receipt=receipt, allow_synthetic=True
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=receipt,
+        receipt_verifier=ok_verifier,
+        expected_candidate_id="cand_001",
+        allow_synthetic=True,
     )
     assert ok_syn and errs_syn == []
 
     # Receipt mismatch on report_digest or snapshot_digest fails closed
     bad_rec = receipt.model_copy(update={"report_digest": _SHA_B, "snapshot_digest": _SHA_B})
     ok_bad, errs_bad = verify_trusted_qa_report(
-        r_rel, expected_bindings=r_rel.bindings, execution_receipt=bad_rec, allow_synthetic=True
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=bad_rec,
+        receipt_verifier=ok_verifier,
+        allow_synthetic=True,
     )
     assert not ok_bad
     assert "execution_receipt_digest_mismatch" in errs_bad
@@ -193,17 +266,22 @@ def test_qa_f10_trusted_execution_verification_boundary() -> None:
     # Malformed report via model_copy fails closed with zero leaked canary
     bad_rep = r_rel.model_copy(update={"status": "CANARY_SECRET_STATUS"})
     ok_inv, errs_inv = verify_trusted_qa_report(
-        bad_rep, expected_bindings=r_rel.bindings, execution_receipt=receipt, allow_synthetic=True
+        bad_rep,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=receipt,
+        receipt_verifier=ok_verifier,
+        allow_synthetic=True,
     )
     assert not ok_inv and errs_inv == ["report_schema_invalid"]
 
-    # Browser-pending report cannot authorize release even with valid receipt
+    # Browser-pending report cannot authorize release even with valid receipt + verifier
     r_pending = _make_report(_passing_gates(include_browser_pass=False))
     pend_rec = receipt.model_copy(update={"report_digest": r_pending.report_digest})
     ok_pend, errs_pend = verify_trusted_qa_report(
         r_pending,
         expected_bindings=r_pending.bindings,
         execution_receipt=pend_rec,
+        receipt_verifier=ok_verifier,
         allow_synthetic=True,
     )
     assert not ok_pend
