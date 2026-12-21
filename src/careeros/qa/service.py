@@ -10,6 +10,7 @@ from pydantic import Field, StrictStr
 
 from careeros.cv.models import CVContentDocument, CVTemplateConfig, RendererSafeCVDocument
 from careeros.cv.render_models import CVRenderResult, RenderLimits
+from careeros.cv.validation import strip_to_renderer_safe
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.models.common import StrictBaseModel
 from careeros.portfolio.models import (
@@ -25,6 +26,7 @@ from careeros.qa.models import (
     QA_SCHEMA_VERSION,
     REQUIRED_BROWSER_GATE_IDS,
     REQUIRED_CORE_GATE_IDS,
+    QACandidateIntent,
     QAFinding,
     QAGateResult,
     QAGateStatus,
@@ -48,11 +50,13 @@ class QACandidateInput(StrictBaseModel):
     snapshot: KnowledgeSnapshot
     evaluation_date: date
     source_revision: StrictStr | None = Field(default=None, max_length=128)
+    intent: QACandidateIntent = QACandidateIntent.CV_RELEASE
     evidence_classification: Literal["synthetic", "hosted_ci", "production"] = "synthetic"
     cv_document: CVContentDocument | None = None
     cv_view: RendererSafeCVDocument | None = None
     cv_template: CVTemplateConfig | None = None
     cv_render_result: CVRenderResult | None = None
+    expected_template_resource_digest: StrictStr | None = None
     pdf_bytes: bytes | None = None
     docx_bytes: bytes | None = None
     render_limits: RenderLimits | None = None
@@ -131,17 +135,24 @@ def run_core_qa(
     ts = evaluated_at or datetime.now(UTC)
     snap_digest = candidate.snapshot.compute_digest()
 
+    eff_doc = candidate.cv_document or (
+        candidate.cv_render_result.final_document
+        if candidate.cv_render_result is not None
+        else None
+    )
+    reconstructed_view = strip_to_renderer_safe(eff_doc) if eff_doc is not None else None
     artifact_surfaces: dict[str, str] = {}
     actual_artifact_digests: dict[str, str] = {}
 
     def _run_art() -> QAGateResult:
         res, surfs, digs = run_artifact_integrity_gate(
-            view=candidate.cv_view,
+            view=reconstructed_view or candidate.cv_view,
             template=candidate.cv_template,
             render_result=candidate.cv_render_result,
             pdf_bytes=candidate.pdf_bytes,
             docx_bytes=candidate.docx_bytes,
             limits=candidate.render_limits,
+            intent=candidate.intent,
             require_verified_docx_page_count=candidate.require_verified_docx_page_count,
         )
         artifact_surfaces.update(surfs)
@@ -153,7 +164,9 @@ def run_core_qa(
 
     surfaces: dict[str, str] = dict(artifact_surfaces)
     surfaces.update(candidate.extra_public_surfaces)
-    if candidate.cv_view is not None:
+    if reconstructed_view is not None:
+        surfaces["cv.renderer_safe"] = reconstructed_view.model_dump_json()
+    elif candidate.cv_view is not None:
         surfaces["cv.renderer_safe"] = candidate.cv_view.model_dump_json()
     if candidate.portfolio_content is not None:
         surfaces["portfolio.content"] = candidate.portfolio_content.canonical_json()
@@ -172,7 +185,7 @@ def run_core_qa(
         "qa_claim_evidence_grounding",
         lambda: run_claim_grounding_gate(
             candidate.snapshot,
-            cv_document=candidate.cv_document,
+            cv_document=eff_doc,
             portfolio_content=candidate.portfolio_content,
             candidate_digest=snap_digest,
         ),
@@ -181,9 +194,11 @@ def run_core_qa(
         "qa_final_cv_integrity",
         lambda: run_final_cv_gate(
             candidate.snapshot,
-            cv_document=candidate.cv_document,
+            cv_document=eff_doc,
+            cv_view=candidate.cv_view,
             template=candidate.cv_template,
             render_result=candidate.cv_render_result,
+            expected_template_resource_digest=candidate.expected_template_resource_digest,
         ),
     )
     g_port = _safe_execute(
@@ -224,19 +239,26 @@ def run_core_qa(
     )
     gate_map = {g.gate_id: g for g in all_gates}
     core_passed = all(gate_map[gid].status == QAGateStatus.PASS for gid in REQUIRED_CORE_GATE_IDS)
-    # Prompt 014-A never authorizes release while mandatory browser QA gates are NOT_RUN.
+    any_failed = any(gate_map[gid].status == QAGateStatus.FAIL for gid in REQUIRED_CORE_GATE_IDS)
+    # Prompt 014-A2a never authorizes release while mandatory browser QA gates are NOT_RUN.
     release_ready = False
-    status = QAStatus.CORE_PASSED if core_passed else QAStatus.FAILED
+    if core_passed:
+        status = QAStatus.CORE_PASSED
+    elif any_failed:
+        status = QAStatus.FAILED
+    else:
+        status = QAStatus.INCOMPLETE
 
     bindings = QAReportBindings(
         snapshot_digest=snap_digest,
-        cv_semantic_digest=(
-            candidate.cv_document.compute_semantic_digest()
-            if candidate.cv_document is not None
-            else None
-        ),
+        cv_semantic_digest=(eff_doc.compute_semantic_digest() if eff_doc is not None else None),
         cv_renderer_safe_digest=(
-            candidate.cv_view.content_digest if candidate.cv_view is not None else None
+            reconstructed_view.content_digest if reconstructed_view is not None else None
+        ),
+        cv_projection_digest=(
+            reconstructed_view.compute_projection_digest()
+            if reconstructed_view is not None
+            else None
         ),
         portfolio_content_digest=(
             candidate.portfolio_content.compute_digest()
@@ -245,6 +267,11 @@ def run_core_qa(
         ),
         source_revision=candidate.source_revision,
         template_digest=(
+            candidate.cv_render_result.template_digest
+            if candidate.cv_render_result is not None
+            else None
+        ),
+        template_config_digest=(
             candidate.cv_template.template_digest() if candidate.cv_template is not None else None
         ),
         patch_digest=(

@@ -17,7 +17,7 @@ from careeros.knowledge.entities import ApprovalRecord
 from careeros.knowledge.enums import ProvenanceSource, PublicationDestination
 from careeros.knowledge.privacy import record_content_digest
 from careeros.portfolio.composition import compose_public_portfolio_content
-from careeros.qa.models import REQUIRED_BROWSER_GATE_IDS, QAGateStatus
+from careeros.qa.models import REQUIRED_BROWSER_GATE_IDS, QACandidateIntent, QAGateStatus
 from careeros.qa.portfolio import InventoryCompletenessProof
 from careeros.qa.service import QACandidateInput, run_core_qa
 
@@ -77,6 +77,7 @@ def build_synthetic_qa_candidate() -> QACandidateInput:
         snapshot=snap,
         evaluation_date=eval_date,
         source_revision="rev_synth_qa_001",
+        intent=QACandidateIntent.SEMANTIC_PREVIEW,
         evidence_classification="synthetic",
         cv_document=cv_res.document,
         cv_view=cv_res.renderer_safe_document,
@@ -107,6 +108,7 @@ def run_synthetic_qa_demo() -> dict[str, object]:
         }
     )
     probe_report = run_core_qa(probe, evaluated_at=ts)
+    priv_probe_gate = next(g for g in probe_report.gates if g.gate_id == "qa_privacy_secret_scan")
     pending_browser = [
         g.gate_id
         for g in clean_report.gates
@@ -115,12 +117,13 @@ def run_synthetic_qa_demo() -> dict[str, object]:
     return {
         "status": "ok",
         "synthetic_demo": True,
+        "preview_only": True,
         "evidence_classification": "synthetic",
         "core_qa_passed": clean_report.core_qa_passed,
         "release_ready": clean_report.release_ready,
         "qa_status": clean_report.status.value,
         "report_digest": clean_report.report_digest,
         "browser_gates_pending": pending_browser,
-        "canary_probe_rejected": not probe_report.core_qa_passed,
+        "canary_probe_rejected": priv_probe_gate.status == QAGateStatus.FAIL,
         "live_deployment_performed": False,
     }

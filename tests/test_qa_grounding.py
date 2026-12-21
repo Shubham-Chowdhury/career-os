@@ -222,7 +222,8 @@ def test_final_cv_gate_catches_stale_snapshot_and_render_mismatch() -> None:
         "cv_destination_mismatch",
         "cv_render_audience_mismatch",
         "cv_render_destination_mismatch",
-        "cv_template_digest_mismatch",
+        "cv_template_config_digest_missing",
+        "cv_template_resource_digest_mismatch",
         "cv_final_semantic_digest_mismatch",
     ):
         assert code in res.finding_codes
@@ -238,22 +239,63 @@ def test_grounding_coverage_branches_and_matching_render() -> None:
     snap, doc = _build_valid_public_cv()
     assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
     tmpl = CVTemplateConfig()
+    res_sha = f"sha256:{'c' * 64}"
     matching_render = CVRenderResult(
         status="rendered",
         audience=doc.audience,
         destination=doc.destination,
         template_id=tmpl.template_id,
         template_version=tmpl.template_version,
-        template_digest=tmpl.template_digest(),
+        template_digest=res_sha,
+        template_config_digest=tmpl.template_digest(),
         final_semantic_digest=doc.compute_semantic_digest(),
         rendered_at=_TS,
     )
     assert (
         run_final_cv_gate(
-            snap, cv_document=doc, template=tmpl, render_result=matching_render
+            snap,
+            cv_document=doc,
+            template=tmpl,
+            render_result=matching_render,
+            expected_template_resource_digest=res_sha,
         ).status
         == QAGateStatus.PASS
     )
+
+    # Group D: config/resource digest substitution, identity mismatch & missing final digest
+    sub_render = matching_render.model_copy(
+        update={
+            "template_digest": tmpl.template_digest(),
+            "template_config_digest": res_sha,
+            "template_version": "9.9.9",
+            "final_semantic_digest": None,
+        }
+    )
+    sub_codes = run_final_cv_gate(
+        snap,
+        cv_document=doc,
+        template=tmpl,
+        render_result=sub_render,
+        expected_template_resource_digest=res_sha,
+    ).finding_codes
+    assert "cv_template_identity_mismatch" in sub_codes
+    assert "cv_template_config_digest_mismatch" in sub_codes
+    assert "cv_template_resource_digest_mismatch" in sub_codes
+    assert "cv_missing_final_semantic_digest" in sub_codes
+
+    # Group C: mutated cv_view bullet with unchanged content_digest MUST be rejected (QA-F09)
+    from careeros.cv.validation import strip_to_renderer_safe
+
+    orig_view = strip_to_renderer_safe(doc)
+    mut_sections = list(orig_view.sections)
+    first_sec = mut_sections[0]
+    first_ent = first_sec.entries[0]
+    mut_ent = first_ent.model_copy(update={"title": "Fabricated Title Override"})
+    mut_sec = first_sec.model_copy(update={"entries": [mut_ent, *first_sec.entries[1:]]})
+    mut_view = orig_view.model_copy(update={"sections": [mut_sec, *mut_sections[1:]]})
+    assert mut_view.content_digest == orig_view.content_digest
+    mut_codes = run_final_cv_gate(snap, cv_document=doc, cv_view=mut_view).finding_codes
+    assert "cv_view_projection_mismatch" in mut_codes
 
     # Claim with empty evidence and owner_confirmed=False via model_construct
     c0 = snap.claims[0]

@@ -32,6 +32,14 @@ REQUIRED_BROWSER_GATE_IDS: Final[tuple[str, ...]] = (
 )
 
 
+class QACandidateIntent(StrEnum):
+    """Explicit intent separating release verification from semantic previews."""
+
+    CV_RELEASE = "cv_release"
+    SEMANTIC_PREVIEW = "semantic_preview"
+    PORTFOLIO_ONLY = "portfolio_only"
+
+
 class QAStatus(StrEnum):
     """Overall release-candidate QA outcome separating core checks from release readiness."""
 
@@ -99,10 +107,12 @@ class QAReportBindings(StrictBaseModel):
     snapshot_digest: Sha256Digest
     cv_semantic_digest: Sha256Digest | None = None
     cv_renderer_safe_digest: Sha256Digest | None = None
+    cv_projection_digest: Sha256Digest | None = None
     portfolio_content_digest: Sha256Digest | None = None
     source_revision: StrictStr | None = Field(default=None, max_length=128)
     policy_digest: Sha256Digest | None = None
     template_digest: Sha256Digest | None = None
+    template_config_digest: Sha256Digest | None = None
     patch_digest: Sha256Digest | None = None
     artifact_digests: dict[StrictStr, Sha256Digest] = Field(default_factory=dict)
 

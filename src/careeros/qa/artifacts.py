@@ -1,18 +1,169 @@
-"""Actual PDF and DOCX artifact-byte integrity verification (`QA-004`, `MOD-07`)."""
+"""Actual PDF/DOCX byte integrity, pagination & content equivalence (`QA-004`, `MOD-07`)."""
 
 from __future__ import annotations
 
 import hashlib
+import re
+from collections import Counter
+from io import BytesIO
+
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 from careeros.cv.models import CVTemplateConfig, RendererSafeCVDocument
-from careeros.cv.render_models import CVRenderResult, RenderFormat, RenderLimits
+from careeros.cv.render_docx import convert_docx_to_pdf_for_page_check
+from careeros.cv.render_models import (
+    CVRenderResult,
+    RenderArtifactReport,
+    RenderFormat,
+    RenderLimits,
+)
 from careeros.cv.render_validation import (
+    normalize_for_parity,
     validate_docx_artifact,
     validate_pdf_artifact,
     verify_cross_format_parity,
 )
 from careeros.knowledge.entities import Sha256Digest
-from careeros.qa.models import QAFinding, QAGateResult, QAGateStatus, QASeverity
+from careeros.qa.models import QACandidateIntent, QAFinding, QAGateResult, QAGateStatus, QASeverity
+
+_WORD_RE = re.compile(r"[a-z0-9@._:/+-]+")
+_REQUIRED_CV_FORMATS: tuple[RenderFormat, ...] = (RenderFormat.PDF, RenderFormat.DOCX)
+
+
+def _extract_expected_token_bag(
+    view: RendererSafeCVDocument,
+    template: CVTemplateConfig,
+) -> Counter[str]:
+    """Build multiset of normalized substantive words authorized by the renderer-safe view."""
+    parts: list[str] = [view.contact.full_name]
+    if view.contact.headline:
+        parts.append(view.contact.headline)
+    parts.extend(view.contact.emails)
+    if view.contact.phone:
+        parts.append(view.contact.phone)
+    for label, url in view.contact.links.items():
+        parts.append(label)
+        parts.append(url)
+    for sec in view.sections:
+        heading = sec.heading.upper() if template.heading_style == "uppercase" else sec.heading
+        parts.append(heading)
+        for ent in sec.entries:
+            parts.append(ent.title)
+            if ent.subtitle:
+                parts.append(ent.subtitle)
+            if ent.status_badge:
+                parts.append(ent.status_badge)
+            if ent.date_range:
+                parts.append(ent.date_range)
+            if ent.url:
+                parts.append(ent.url)
+            parts.extend(ent.extra_urls)
+            if ent.description:
+                parts.append(ent.description)
+            parts.extend(ent.tags)
+            for bul in ent.bullets:
+                parts.append(bul.text)
+    bag: Counter[str] = Counter()
+    for part in parts:
+        norm = normalize_for_parity(part)
+        for tok in _WORD_RE.findall(norm):
+            stripped = tok.strip(".,;:()[]{}-|")
+            if stripped:
+                bag[stripped] += 1
+    return bag
+
+
+def _find_unexpected_visible_tokens(
+    extracted_text: str,
+    view: RendererSafeCVDocument,
+    template: CVTemplateConfig,
+) -> list[str]:
+    """Return sorted substantive tokens appearing in extracted text but absent from view."""
+    expected = _extract_expected_token_bag(view, template)
+    unexpected: list[str] = []
+    seen_norm = normalize_for_parity(extracted_text)
+    for tok in _WORD_RE.findall(seen_norm):
+        stripped = tok.strip(".,;:()[]{}-|")
+        if not stripped:
+            continue
+        if expected[stripped] > 0:
+            expected[stripped] -= 1
+        elif len(stripped) >= 2:
+            unexpected.append(stripped)
+    return sorted(set(unexpected))
+
+
+def _verify_docx_physical_pagination(
+    docx_bytes: bytes,
+    docx_report: RenderArtifactReport,
+    template: CVTemplateConfig,
+    limits: RenderLimits,
+) -> tuple[int | None, list[QAFinding]]:
+    """Independently convert structurally validated DOCX via LibreOffice and count PDF pages."""
+    findings: list[QAFinding] = []
+    conv_pdf, _, conv_errs = convert_docx_to_pdf_for_page_check(
+        docx_bytes, timeout_seconds=limits.render_timeout_seconds
+    )
+    if conv_pdf is None or conv_errs:
+        findings.append(
+            QAFinding(
+                code="docx_physical_pagination_unavailable",
+                severity=QASeverity.CRITICAL,
+                location="artifacts.docx.pagination",
+                requirement_id="REQ-CON-010",
+                detail="Independent DOCX-to-PDF conversion failed or converter is unavailable.",
+            )
+        )
+        return None, findings
+
+    try:
+        actual_pages = len(PdfReader(BytesIO(conv_pdf)).pages)
+    except (PdfReadError, ValueError, OSError):
+        findings.append(
+            QAFinding(
+                code="docx_converted_pdf_invalid",
+                severity=QASeverity.CRITICAL,
+                location="artifacts.docx.pagination",
+                requirement_id="REQ-CON-010",
+                detail="Converted DOCX pagination PDF could not be parsed.",
+            )
+        )
+        return None, findings
+
+    if actual_pages < 1:
+        findings.append(
+            QAFinding(
+                code="docx_converted_pdf_empty",
+                severity=QASeverity.CRITICAL,
+                location="artifacts.docx.pagination",
+                requirement_id="REQ-CON-010",
+                detail="Converted DOCX pagination PDF contains zero pages.",
+            )
+        )
+        return None, findings
+
+    if docx_report.page_count is not None and actual_pages != docx_report.page_count:
+        findings.append(
+            QAFinding(
+                code="docx_page_count_mismatch",
+                severity=QASeverity.CRITICAL,
+                location="artifacts.docx.pagination",
+                requirement_id="REQ-CON-010",
+                detail="Declared DOCX page count does not match actual LibreOffice page count.",
+            )
+        )
+    if actual_pages > template.max_pages:
+        findings.append(
+            QAFinding(
+                code="docx_page_limit_exceeded",
+                severity=QASeverity.CRITICAL,
+                location="artifacts.docx.pagination",
+                requirement_id="REQ-CON-010",
+                detail="Actual physical DOCX page count exceeds template.max_pages.",
+            )
+        )
+    return actual_pages, findings
 
 
 def run_artifact_integrity_gate(
@@ -23,20 +174,61 @@ def run_artifact_integrity_gate(
     pdf_bytes: bytes | None = None,
     docx_bytes: bytes | None = None,
     limits: RenderLimits | None = None,
+    intent: QACandidateIntent = QACandidateIntent.CV_RELEASE,
     require_verified_docx_page_count: bool = True,
 ) -> tuple[QAGateResult, dict[str, str], dict[str, Sha256Digest]]:
-    """Reopen and independently verify actual PDF/DOCX bytes without trusting report claims."""
+    """Independently verify physical PDF/DOCX bytes, pagination, and content equivalence."""
+    eff_limits = limits or RenderLimits()
     extracted_surfaces: dict[str, str] = {}
     actual_digests: dict[str, Sha256Digest] = {}
 
-    if pdf_bytes is None and docx_bytes is None and render_result is None:
+    if intent == QACandidateIntent.PORTFOLIO_ONLY:
+        if pdf_bytes is not None or docx_bytes is not None or render_result is not None:
+            return (
+                QAGateResult(
+                    gate_id="qa_artifact_byte_integrity",
+                    status=QAGateStatus.FAIL,
+                    severity=QASeverity.CRITICAL,
+                    finding_codes=["artifact_unexpected_for_portfolio_only"],
+                    findings=[
+                        QAFinding(
+                            code="artifact_unexpected_for_portfolio_only",
+                            severity=QASeverity.CRITICAL,
+                            location="artifacts",
+                            requirement_id="REQ-CON-010",
+                            detail="Unexpected CV artifacts supplied for portfolio-only candidate.",
+                        )
+                    ],
+                    requirement_ids=["REQ-CON-010"],
+                ),
+                extracted_surfaces,
+                actual_digests,
+            )
         return (
             QAGateResult(
                 gate_id="qa_artifact_byte_integrity",
                 status=QAGateStatus.PASS,
                 severity=QASeverity.INFO,
                 requirement_ids=["REQ-CON-010"],
-                details={"artifacts_present": "false"},
+                details={"artifacts_not_applicable": "portfolio_only"},
+            ),
+            extracted_surfaces,
+            actual_digests,
+        )
+
+    if (
+        intent == QACandidateIntent.SEMANTIC_PREVIEW
+        and pdf_bytes is None
+        and docx_bytes is None
+        and render_result is None
+    ):
+        return (
+            QAGateResult(
+                gate_id="qa_artifact_byte_integrity",
+                status=QAGateStatus.NOT_RUN,
+                severity=QASeverity.HIGH,
+                requirement_ids=["REQ-CON-010"],
+                details={"preview_only": "true", "artifacts_present": "false"},
             ),
             extracted_surfaces,
             actual_digests,
@@ -50,7 +242,7 @@ def run_artifact_integrity_gate(
                 severity=QASeverity.CRITICAL,
                 location="artifacts",
                 requirement_id="REQ-CON-010",
-                detail="View, template, and render_result are required to verify artifact bytes.",
+                detail="View, template, and render_result are required to verify artifacts.",
             )
         )
         return (
@@ -66,10 +258,6 @@ def run_artifact_integrity_gate(
             actual_digests,
         )
 
-    pdf_text = ""
-    docx_text = ""
-    art_by_fmt = {a.format: a for a in render_result.artifacts}
-
     if render_result.status != "rendered":
         findings.append(
             QAFinding(
@@ -81,10 +269,84 @@ def run_artifact_integrity_gate(
             )
         )
 
+    # Reject duplicate format reports
+    art_by_fmt: dict[RenderFormat, RenderArtifactReport] = {}
+    for rep in render_result.artifacts:
+        if rep.format in art_by_fmt:
+            findings.append(
+                QAFinding(
+                    code="artifact_duplicate_format_report",
+                    severity=QASeverity.CRITICAL,
+                    location=f"artifacts.{rep.format.value}",
+                    requirement_id="REQ-CON-010",
+                    detail="Duplicate RenderArtifactReport detected for the same format.",
+                )
+            )
+        else:
+            art_by_fmt[rep.format] = rep
+
+    # Require both PDF and DOCX for CV_RELEASE candidates
+    supplied_bytes: dict[RenderFormat, bytes | None] = {
+        RenderFormat.PDF: pdf_bytes,
+        RenderFormat.DOCX: docx_bytes,
+    }
+    if intent == QACandidateIntent.CV_RELEASE:
+        for req_fmt in _REQUIRED_CV_FORMATS:
+            if supplied_bytes[req_fmt] is None:
+                findings.append(
+                    QAFinding(
+                        code=f"{req_fmt.value}_artifact_missing",
+                        severity=QASeverity.CRITICAL,
+                        location=f"artifacts.{req_fmt.value}",
+                        requirement_id="REQ-CON-010",
+                        detail=f"Required {req_fmt.value.upper()} artifact bytes are missing.",
+                    )
+                )
+            if req_fmt not in art_by_fmt:
+                findings.append(
+                    QAFinding(
+                        code=f"{req_fmt.value}_missing_artifact_report",
+                        severity=QASeverity.CRITICAL,
+                        location=f"artifacts.{req_fmt.value}",
+                        requirement_id="REQ-CON-010",
+                        detail=f"Missing RenderArtifactReport for {req_fmt.value.upper()}.",
+                    )
+                )
+
+    # Enforce report <-> bytes correspondence
+    for rep_fmt in art_by_fmt:
+        if supplied_bytes.get(rep_fmt) is None:
+            findings.append(
+                QAFinding(
+                    code=f"{rep_fmt.value}_report_without_bytes",
+                    severity=QASeverity.CRITICAL,
+                    location=f"artifacts.{rep_fmt.value}",
+                    requirement_id="REQ-CON-010",
+                    detail="Artifact report present without actual artifact bytes.",
+                )
+            )
+
+    pdf_text = ""
+    docx_text = ""
+    enforce_docx_pagination = (
+        True if intent == QACandidateIntent.CV_RELEASE else require_verified_docx_page_count
+    )
+    observed_docx_pages: int | None = None
+
     if pdf_bytes is not None:
         actual_pdf_sha: Sha256Digest = f"sha256:{hashlib.sha256(pdf_bytes).hexdigest()}"
         actual_digests["pdf"] = actual_pdf_sha
         pdf_art = art_by_fmt.get(RenderFormat.PDF)
+        if not pdf_bytes:
+            findings.append(
+                QAFinding(
+                    code="pdf_empty_artifact",
+                    severity=QASeverity.CRITICAL,
+                    location="artifacts.pdf",
+                    requirement_id="REQ-CON-010",
+                    detail="PDF artifact bytes are empty.",
+                )
+            )
         if pdf_art is None:
             findings.append(
                 QAFinding(
@@ -116,7 +378,7 @@ def run_artifact_integrity_gate(
                         detail="Actual PDF SHA-256 differs from RenderArtifactReport.",
                     )
                 )
-        pdf_val, pdf_text = validate_pdf_artifact(pdf_bytes, view, template, limits=limits)
+        pdf_val, pdf_text = validate_pdf_artifact(pdf_bytes, view, template, limits=eff_limits)
         extracted_surfaces["cv.pdf.text"] = pdf_text
         if not pdf_val.valid:
             for err in sorted(set(pdf_val.errors)):
@@ -129,11 +391,33 @@ def run_artifact_integrity_gate(
                         detail="Independent PDF validation failed.",
                     )
                 )
+        if pdf_text:
+            extra_pdf = _find_unexpected_visible_tokens(pdf_text, view, template)
+            if extra_pdf:
+                findings.append(
+                    QAFinding(
+                        code="pdf_unexpected_visible_content",
+                        severity=QASeverity.CRITICAL,
+                        location="artifacts.pdf.content",
+                        requirement_id="REQ-CON-010",
+                        detail="PDF contains visible text absent from renderer-safe projection.",
+                    )
+                )
 
     if docx_bytes is not None:
         actual_docx_sha: Sha256Digest = f"sha256:{hashlib.sha256(docx_bytes).hexdigest()}"
         actual_digests["docx"] = actual_docx_sha
         docx_art = art_by_fmt.get(RenderFormat.DOCX)
+        if not docx_bytes:
+            findings.append(
+                QAFinding(
+                    code="docx_empty_artifact",
+                    severity=QASeverity.CRITICAL,
+                    location="artifacts.docx",
+                    requirement_id="REQ-CON-010",
+                    detail="DOCX artifact bytes are empty.",
+                )
+            )
         if docx_art is None:
             findings.append(
                 QAFinding(
@@ -165,22 +449,12 @@ def run_artifact_integrity_gate(
                         detail="Actual DOCX SHA-256 differs from RenderArtifactReport.",
                     )
                 )
-            if require_verified_docx_page_count and (
-                not docx_art.page_count_verified or docx_art.page_count_method == "unverified"
-            ):
-                findings.append(
-                    QAFinding(
-                        code="docx_page_count_unverified",
-                        severity=QASeverity.CRITICAL,
-                        location="artifacts.docx",
-                        requirement_id="REQ-CON-010",
-                        detail="Independent physical DOCX page-count verification is missing.",
-                    )
-                )
-        docx_val, docx_text = validate_docx_artifact(docx_bytes, view, template, limits=limits)
+
+        # Structural & security validation MUST run before invoking LibreOffice (QA-F03)
+        pre_val, docx_text = validate_docx_artifact(docx_bytes, view, template, limits=eff_limits)
         extracted_surfaces["cv.docx.text"] = docx_text
-        if not docx_val.valid:
-            for err in sorted(set(docx_val.errors)):
+        if not pre_val.valid:
+            for err in sorted(set(pre_val.errors)):
                 findings.append(
                     QAFinding(
                         code=f"docx_{err.split(':', 1)[0]}",
@@ -188,6 +462,42 @@ def run_artifact_integrity_gate(
                         location="artifacts.docx",
                         requirement_id="REQ-CON-010",
                         detail="Independent DOCX validation failed.",
+                    )
+                )
+        elif enforce_docx_pagination and docx_art is not None:
+            observed_docx_pages, pg_findings = _verify_docx_physical_pagination(
+                docx_bytes, docx_art, template, eff_limits
+            )
+            findings.extend(pg_findings)
+            if observed_docx_pages is not None:
+                post_val, _ = validate_docx_artifact(
+                    docx_bytes,
+                    view,
+                    template,
+                    limits=eff_limits,
+                    rendered_page_count=observed_docx_pages,
+                )
+                if not post_val.valid:
+                    for err in sorted(set(post_val.errors)):
+                        findings.append(
+                            QAFinding(
+                                code=f"docx_{err.split(':', 1)[0]}",
+                                severity=QASeverity.CRITICAL,
+                                location="artifacts.docx",
+                                requirement_id="REQ-CON-010",
+                                detail="Post-pagination DOCX validation failed.",
+                            )
+                        )
+        if docx_text:
+            extra_docx = _find_unexpected_visible_tokens(docx_text, view, template)
+            if extra_docx:
+                findings.append(
+                    QAFinding(
+                        code="docx_unexpected_visible_content",
+                        severity=QASeverity.CRITICAL,
+                        location="artifacts.docx.content",
+                        requirement_id="REQ-CON-010",
+                        detail="DOCX contains visible text absent from renderer-safe projection.",
                     )
                 )
 
@@ -208,6 +518,10 @@ def run_artifact_integrity_gate(
                 )
 
     findings.sort(key=lambda f: (f.location, f.code))
+    details: dict[str, str] = {"artifacts_verified": str(len(actual_digests))}
+    if observed_docx_pages is not None:
+        details["docx_page_count_method"] = "libreoffice_pdf"
+        details["docx_page_count_observed"] = str(observed_docx_pages)
     return (
         QAGateResult(
             gate_id="qa_artifact_byte_integrity",
@@ -216,7 +530,7 @@ def run_artifact_integrity_gate(
             finding_codes=sorted({f.code for f in findings}),
             findings=findings,
             requirement_ids=["REQ-CON-010", "REQ-SEC-002"],
-            details={"artifacts_verified": str(len(actual_digests))},
+            details=details,
         ),
         extracted_surfaces,
         actual_digests,

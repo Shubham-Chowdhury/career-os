@@ -21,11 +21,16 @@ def test_core_qa_orchestration_and_browser_gate_blocking() -> None:
     r1 = run_core_qa(cand, evaluated_at=_TS)
     r2 = run_core_qa(cand, evaluated_at=_TS)
     assert r1.report_digest == r2.report_digest
-    assert r1.status == QAStatus.CORE_PASSED
-    assert r1.core_qa_passed is True
+    # Semantic preview lacks physical PDF/DOCX artifacts -> INCOMPLETE, never CORE_PASSED
+    assert r1.status == QAStatus.INCOMPLETE
+    assert r1.core_qa_passed is False
     assert r1.release_ready is False
+    art_gate = next(g for g in r1.gates if g.gate_id == "qa_artifact_byte_integrity")
+    assert art_gate.status == QAGateStatus.NOT_RUN
     ok, errs = verify_report_binding(r1, r1.bindings)
-    assert not ok and errs == ["release_qa_incomplete"]
+    assert not ok
+    assert "core_qa_not_passed" in errs
+    assert "release_qa_incomplete" in errs
 
 
 def test_core_qa_fails_on_canary_no_candidate_and_exception(
@@ -37,6 +42,9 @@ def test_core_qa_fails_on_canary_no_candidate_and_exception(
     assert r_leak.status == QAStatus.FAILED
     assert r_leak.core_qa_passed is False
     assert r_leak.release_ready is False
+    priv_probe = next(g for g in r_leak.gates if g.gate_id == "qa_privacy_secret_scan")
+    assert priv_probe.status == QAGateStatus.FAIL
+    assert "leak_github_pat_classic" in priv_probe.finding_codes
 
     empty_cand = cand.model_copy(update={"cv_document": None, "portfolio_content": None})
     r_empty = run_core_qa(empty_cand, evaluated_at=_TS)
@@ -58,7 +66,9 @@ def test_core_qa_fails_on_canary_no_candidate_and_exception(
 def test_cli_qa_demo_and_synthetic_helper() -> None:
     demo = run_synthetic_qa_demo()
     assert demo["status"] == "ok"
-    assert demo["core_qa_passed"] is True
+    assert demo["preview_only"] is True
+    assert demo["core_qa_passed"] is False
+    assert demo["qa_status"] == "incomplete"
     assert demo["release_ready"] is False
     assert demo["canary_probe_rejected"] is True
 
@@ -67,8 +77,10 @@ def test_cli_qa_demo_and_synthetic_helper() -> None:
     payload = json.loads(out.getvalue())
     assert payload["status"] == "ok"
     assert payload["synthetic_demo"] is True
+    assert payload["preview_only"] is True
     assert payload["evidence_classification"] == "synthetic"
-    assert payload["core_qa_passed"] is True
+    assert payload["core_qa_passed"] is False
+    assert payload["qa_status"] == "incomplete"
     assert payload["release_ready"] is False
     assert payload["live_deployment_performed"] is False
     assert len(payload["browser_gates_pending"]) == 3

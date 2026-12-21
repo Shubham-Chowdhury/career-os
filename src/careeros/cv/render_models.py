@@ -8,7 +8,7 @@ from typing import Final, Literal
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
-from careeros.cv.models import CVAudience, CVSectionKind
+from careeros.cv.models import CVAudience, CVContentDocument, CVSectionKind
 from careeros.knowledge.entities import Sha256Digest
 from careeros.knowledge.enums import PublicationDestination
 from careeros.models.common import StrictBaseModel
@@ -94,9 +94,12 @@ class CVRenderResult(StrictBaseModel):
     template_id: StrictStr
     template_version: StrictStr
     template_digest: Sha256Digest
+    template_config_digest: Sha256Digest | None = None
     source_semantic_digest: Sha256Digest | None = None
     final_semantic_digest: Sha256Digest | None = None
     final_content_digest: Sha256Digest | None = None
+    final_projection_digest: Sha256Digest | None = None
+    final_document: CVContentDocument | None = Field(default=None, exclude=True)
     pagination_attempts: StrictInt = Field(default=0, ge=0)
     trimmed_items: list[CVRenderTrimDecision] = Field(default_factory=list)
     artifacts: list[RenderArtifactReport] = Field(default_factory=list)

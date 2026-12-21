@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), Phase 5 (`CI #48`, `20e817c`), **`T-601` Parts 1 & 2** (`CI #59`, `c398abe`), and **`T-602`** (`CI #66`, `71ecc86`) are **Cloud-Verified with synthetic fixtures**. **`T-701 Part 1`** (`MOD-07` Core QA Engine, `Prompt 014-A1` after `CI #67`: `362 passed, 2 failed`, `94.99%` aggregate) is **CORRECTED — AWAITING HOSTED CLOUD VERIFICATION AND MANDATORY SECURITY HARDENING** (`Prompt 014-A2` `PENDING` for `QA-F01`–`QA-F10`). `CP-6` and `CP-7` are **PENDING**; `T-701 Part 2` and `T-702` are **NOT STARTED**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Zero modifications have been made to `Portfolio-v2`.
+> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), and **`T-602`** (`CI #66`) are **Cloud-Verified with synthetic fixtures**. **`T-701 Part 1`** (`MOD-07` Core QA Engine, baseline `CI #69`: `366 passed`, `95.42%` aggregate) is in **`Prompt 014-A2a` hardening** (`QA-F01`/`F03`/`F09` awaiting CI #70; `QA-F02`/`F04`–`F08`/`F10` OPEN). `CP-6` and `CP-7` are **PENDING**; `T-701 Part 2` and `T-702` are **NOT STARTED**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Zero modifications have been made to `Portfolio-v2`.
 
 ---
 

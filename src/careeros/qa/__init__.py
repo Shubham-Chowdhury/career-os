@@ -6,6 +6,7 @@ from careeros.qa.models import (
     QA_SCHEMA_VERSION,
     REQUIRED_BROWSER_GATE_IDS,
     REQUIRED_CORE_GATE_IDS,
+    QACandidateIntent,
     QAFinding,
     QAGateResult,
     QAGateStatus,

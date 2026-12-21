@@ -351,7 +351,8 @@ jobs:
           assert q["status"] == "ok", q
           assert q["synthetic_demo"] is True, q
           assert q["evidence_classification"] == "synthetic", q
-          assert q["core_qa_passed"] is True, q
+          assert q["core_qa_passed"] is False, q
+          assert q["qa_status"] == "incomplete", q
           assert q["release_ready"] is False, q
           assert q["canary_probe_rejected"] is True, q
           assert q["live_deployment_performed"] is False, q

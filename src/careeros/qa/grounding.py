@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pydantic import ValidationError
+
 from careeros.cv.eligibility import (
     index_approvals_by_target,
     is_evidence_eligible_for_audience,
@@ -12,9 +14,12 @@ from careeros.cv.models import (
     CVAudience,
     CVContentDocument,
     CVTemplateConfig,
+    RendererSafeCVDocument,
 )
 from careeros.cv.render_models import CVRenderResult
-from careeros.cv.validation import validate_cv_document
+from careeros.cv.render_pdf import load_packaged_typst_template
+from careeros.cv.validation import strip_to_renderer_safe, validate_cv_document
+from careeros.errors import CVRenderingError
 from careeros.knowledge.enums import (
     ContributionScope,
     PrivacyClassification,
@@ -246,11 +251,13 @@ def run_final_cv_gate(
     snapshot: KnowledgeSnapshot,
     *,
     cv_document: CVContentDocument | None,
+    cv_view: RendererSafeCVDocument | None = None,
     template: CVTemplateConfig | None = None,
     budget: ContentBudgetPolicy | None = None,
     render_result: CVRenderResult | None = None,
+    expected_template_resource_digest: str | None = None,
 ) -> QAGateResult:
-    """Validate final post-trimming CV semantic identity and authorization binding (QA-003)."""
+    """Validate final post-trimming CV semantic identity, view, and template provenance."""
     if cv_document is None:
         return QAGateResult(
             gate_id="qa_final_cv_integrity",
@@ -261,8 +268,29 @@ def run_final_cv_gate(
         )
 
     findings: list[QAFinding] = []
+    # Revalidate full nested structure to catch unvalidated model_copy(update=...) mutations
+    try:
+        validated_doc = CVContentDocument.model_validate(cv_document.model_dump(mode="python"))
+    except ValidationError:
+        return QAGateResult(
+            gate_id="qa_final_cv_integrity",
+            status=QAGateStatus.FAIL,
+            severity=QASeverity.CRITICAL,
+            finding_codes=["cv_document_schema_invalid"],
+            findings=[
+                QAFinding(
+                    code="cv_document_schema_invalid",
+                    severity=QASeverity.CRITICAL,
+                    location="cv.document",
+                    requirement_id="REQ-DAT-001",
+                    detail="CVContentDocument failed full structural revalidation.",
+                )
+            ],
+            requirement_ids=["REQ-DAT-001"],
+        )
+
     snap_digest = snapshot.compute_digest()
-    if cv_document.snapshot_digest != snap_digest:
+    if validated_doc.snapshot_digest != snap_digest:
         findings.append(
             QAFinding(
                 code="cv_stale_snapshot_digest",
@@ -275,10 +303,10 @@ def run_final_cv_gate(
 
     expected_dest = (
         PublicationDestination.PUBLIC_CV
-        if cv_document.audience == CVAudience.PUBLIC
+        if validated_doc.audience == CVAudience.PUBLIC
         else PublicationDestination.PRIVATE_CV
     )
-    if cv_document.destination != expected_dest:
+    if validated_doc.destination != expected_dest:
         findings.append(
             QAFinding(
                 code="cv_destination_mismatch",
@@ -290,7 +318,7 @@ def run_final_cv_gate(
         )
 
     val_report = validate_cv_document(
-        cv_document,
+        validated_doc,
         expected_snapshot_digest=snap_digest,
         budget=budget or ContentBudgetPolicy(),
     )
@@ -306,9 +334,38 @@ def run_final_cv_gate(
                 )
             )
 
-    doc_sem_digest = cv_document.compute_semantic_digest()
+    # Independently reconstruct renderer-safe projection and compare completely (QA-F09)
+    reconstructed_view = strip_to_renderer_safe(validated_doc)
+    reconstructed_proj_digest = reconstructed_view.compute_projection_digest()
+    if cv_view is not None:
+        try:
+            view_payload = cv_view.model_dump(mode="python")
+            validated_view = RendererSafeCVDocument.model_validate(view_payload)
+        except ValidationError:
+            findings.append(
+                QAFinding(
+                    code="cv_view_schema_invalid",
+                    severity=QASeverity.CRITICAL,
+                    location="cv.view",
+                    requirement_id="REQ-SEC-001",
+                    detail="Renderer-safe CV view failed full structural revalidation.",
+                )
+            )
+        else:
+            if validated_view != reconstructed_view:
+                findings.append(
+                    QAFinding(
+                        code="cv_view_projection_mismatch",
+                        severity=QASeverity.CRITICAL,
+                        location="cv.view",
+                        requirement_id="REQ-SEC-001",
+                        detail="Supplied cv_view differs from reconstructed projection.",
+                    )
+                )
+
+    doc_sem_digest = validated_doc.compute_semantic_digest()
     if render_result is not None:
-        if render_result.audience != cv_document.audience:
+        if render_result.audience != validated_doc.audience:
             findings.append(
                 QAFinding(
                     code="cv_render_audience_mismatch",
@@ -318,7 +375,7 @@ def run_final_cv_gate(
                     detail="CVRenderResult audience does not match CV document.",
                 )
             )
-        if render_result.destination != cv_document.destination:
+        if render_result.destination != validated_doc.destination:
             findings.append(
                 QAFinding(
                     code="cv_render_destination_mismatch",
@@ -328,20 +385,68 @@ def run_final_cv_gate(
                     detail="CVRenderResult destination does not match CV document.",
                 )
             )
-        if template is not None and render_result.template_digest != template.template_digest():
+        if template is not None:
+            if (
+                render_result.template_id != template.template_id
+                or render_result.template_version != template.template_version
+            ):
+                findings.append(
+                    QAFinding(
+                        code="cv_template_identity_mismatch",
+                        severity=QASeverity.CRITICAL,
+                        location="cv.render_result.template_id",
+                        requirement_id="REQ-CON-010",
+                        detail="Rendered template ID or version does not match config.",
+                    )
+                )
+            # Separate config digest check from packaged Typst resource digest check (FIX-004)
+            if render_result.template_config_digest is None:
+                findings.append(
+                    QAFinding(
+                        code="cv_template_config_digest_missing",
+                        severity=QASeverity.CRITICAL,
+                        location="cv.render_result.template_config_digest",
+                        requirement_id="REQ-CON-010",
+                        detail="CVRenderResult is missing template_config_digest provenance.",
+                    )
+                )
+            elif render_result.template_config_digest != template.template_digest():
+                findings.append(
+                    QAFinding(
+                        code="cv_template_config_digest_mismatch",
+                        severity=QASeverity.CRITICAL,
+                        location="cv.render_result.template_config_digest",
+                        requirement_id="REQ-CON-010",
+                        detail="Rendered template_config_digest differs from authorized config.",
+                    )
+                )
+        res_digest = expected_template_resource_digest
+        if res_digest is None:
+            try:
+                _, res_digest = load_packaged_typst_template()
+            except CVRenderingError:
+                res_digest = None
+        if res_digest is None or render_result.template_digest != res_digest:
             findings.append(
                 QAFinding(
-                    code="cv_template_digest_mismatch",
+                    code="cv_template_resource_digest_mismatch",
                     severity=QASeverity.CRITICAL,
                     location="cv.render_result.template_digest",
                     requirement_id="REQ-CON-010",
-                    detail="Rendered template digest does not match authorized template config.",
+                    detail="Rendered template resource digest does not match packaged template.",
                 )
             )
-        if (
-            render_result.final_semantic_digest is not None
-            and render_result.final_semantic_digest != doc_sem_digest
-        ):
+        if render_result.final_semantic_digest is None:
+            findings.append(
+                QAFinding(
+                    code="cv_missing_final_semantic_digest",
+                    severity=QASeverity.CRITICAL,
+                    location="cv.render_result.final_semantic_digest",
+                    requirement_id="REQ-CON-010",
+                    detail="CVRenderResult is missing required final_semantic_digest.",
+                )
+            )
+        elif render_result.final_semantic_digest != doc_sem_digest:
             findings.append(
                 QAFinding(
                     code="cv_final_semantic_digest_mismatch",
@@ -349,6 +454,19 @@ def run_final_cv_gate(
                     location="cv.render_result.final_semantic_digest",
                     requirement_id="REQ-CON-010",
                     detail="Post-trimming CVRenderResult semantic digest differs from CV document.",
+                )
+            )
+        if (
+            render_result.final_projection_digest is not None
+            and render_result.final_projection_digest != reconstructed_proj_digest
+        ):
+            findings.append(
+                QAFinding(
+                    code="cv_final_projection_digest_mismatch",
+                    severity=QASeverity.CRITICAL,
+                    location="cv.render_result.final_projection_digest",
+                    requirement_id="REQ-CON-010",
+                    detail="Rendered projection digest differs from reconstructed view.",
                 )
             )
 
@@ -361,5 +479,5 @@ def run_final_cv_gate(
         findings=findings,
         requirement_ids=["REQ-CON-010", "REQ-SEC-001"],
         candidate_digest=doc_sem_digest,
-        details={"cv_present": "true", "audience": cv_document.audience.value},
+        details={"cv_present": "true", "audience": validated_doc.audience.value},
     )

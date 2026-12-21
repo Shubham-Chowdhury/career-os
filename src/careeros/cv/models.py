@@ -240,6 +240,13 @@ class RendererSafeCVDocument(StrictBaseModel):
     sections: list[CVSectionView] = Field(default_factory=list)
     content_digest: Sha256Digest
 
+    def compute_projection_digest(self) -> Sha256Digest:
+        """Compute canonical SHA-256 digest of the complete renderer-safe payload."""
+        payload = self.model_dump(mode="json")
+        payload.pop("content_digest", None)
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
 
 class TrimmedItemRecord(StrictBaseModel):
     """Audit record of an optional item trimmed by the deterministic budget engine."""
