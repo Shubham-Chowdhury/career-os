@@ -47,12 +47,14 @@
 - [x] `T-601`: Implement CV Generator (`MOD-06A`):
   - **Part 1 (Content Generation, Privacy, Tailoring, Budget, Semantic Diff):** [x] `CLOUD VERIFIED` (`CI #54`, `d9a4ba1`, `runs/50650169874`, `276 passed`, `95.21%` protected coverage, CV modules `95.10%`–`100.00%`).
   - **Part 2 (Typst PDF & `python-docx` Rendering & Validation):** [x] `CLOUD VERIFIED` (`CI #59`, `c398abe`, `runs/50675135050`, `290 passed`, `95.40%` protected aggregate, rendering modules `95.25%`–`100.00%`; `OQ-05`: `PENDING OWNER CV TEMPLATE INPUT`).
-- [-] `T-602`: Implement content-only Portfolio Adapter (`MOD-06B`): `IMPLEMENTED — AWAITING FINAL HOSTED CLOUD VERIFICATION` (`Prompt 013-F` corrected the sole CI #65 fixture size boundary in `test_fix001_discovery_preserves_presentation_diagnostics` and added Scenario E; all module coverage gates `>= 91.98%` passed in CI #65; zero `src/` or `Portfolio-v2` changes).
-- [ ] **Checkpoint `CP-6`:** **PENDING** — Awaiting hosted CI verification for `T-602` (`MOD-06B`), owner-approved portfolio decoupling migration, and Playwright visual verification (`TEST-015`).
+- [x] `T-602`: Implement content-only Portfolio Adapter (`MOD-06B`): `IMPLEMENTED — HOSTED CI VERIFIED WITH SYNTHETIC FIXTURES` (`CI #66`, `71ecc86`, `runs/50789447294`, `345 passed`, `95.28%` aggregate, all module coverage gates `>= 91.98%`; real portfolio migration & visual QA pending).
+- [ ] **Checkpoint `CP-6`:** **PENDING REAL PORTFOLIO INTEGRATION AND VISUAL QA** (`OQ-03`/`OQ-04`, `TEST-015`).
 
 ## Phase 7 — Quality Assurance, Automation & Release Recovery (`MOD-07`, `MOD-08`)
 *Dependencies: `CP-4`, `CP-6`.*
-- [ ] `T-701`: Implement `MOD-07` QA gates (privacy scan, hallucination check, PDF/DOCX check, Playwright responsive/a11y/link suite).
+- [-] `T-701`: Implement `MOD-07` QA gates:
+  - **Part 1 (Core Privacy, Grounding, Artifact & Portfolio QA):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A`).
+  - **Part 2 (Hosted Playwright Visual, Mobile, A11y & Link QA):** `NOT STARTED` (`TEST-015`/`TEST-016`/`TEST-017`).
 - [ ] `T-702`: Implement `MOD-08` release manifests, candidate preview, atomic deploy, and rollback manager.
 - [ ] `T-703`: Implement daily lightweight GitHub Actions check + 240-hour reconciliation + `workflow_dispatch` controls.
 - **Checkpoint `CP-7`:** Full end-to-end dry run (`preview` + simulated `publish` + simulated `rollback`) passes in CI.

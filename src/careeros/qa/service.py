@@ -1,0 +1,276 @@
+"""Orchestration service for the Core Release Candidate QA Engine (`MOD-07`, `T-701` Part 1)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, date, datetime
+from typing import Literal
+
+from pydantic import Field, StrictStr
+
+from careeros.cv.models import CVContentDocument, CVTemplateConfig, RendererSafeCVDocument
+from careeros.cv.render_models import CVRenderResult, RenderLimits
+from careeros.knowledge.snapshot import KnowledgeSnapshot
+from careeros.models.common import StrictBaseModel
+from careeros.portfolio.models import (
+    AdapterConfig,
+    AdapterManifest,
+    BaselineSnapshot,
+    CandidatePatchPlan,
+    PortfolioContent,
+)
+from careeros.qa.artifacts import run_artifact_integrity_gate
+from careeros.qa.grounding import run_claim_grounding_gate, run_final_cv_gate
+from careeros.qa.models import (
+    QA_SCHEMA_VERSION,
+    REQUIRED_BROWSER_GATE_IDS,
+    REQUIRED_CORE_GATE_IDS,
+    QAFinding,
+    QAGateResult,
+    QAGateStatus,
+    QAReport,
+    QAReportBindings,
+    QASeverity,
+    QAStatus,
+    compute_qa_report_digest,
+)
+from careeros.qa.portfolio import (
+    InventoryCompletenessProof,
+    run_inventory_completeness_gate,
+    run_portfolio_qa_gate,
+)
+from careeros.qa.privacy import run_privacy_secret_gate
+
+
+class QACandidateInput(StrictBaseModel):
+    """Pure, read-only input bundle for independent core QA evaluation."""
+
+    snapshot: KnowledgeSnapshot
+    evaluation_date: date
+    source_revision: StrictStr | None = Field(default=None, max_length=128)
+    evidence_classification: Literal["synthetic", "hosted_ci", "production"] = "synthetic"
+    cv_document: CVContentDocument | None = None
+    cv_view: RendererSafeCVDocument | None = None
+    cv_template: CVTemplateConfig | None = None
+    cv_render_result: CVRenderResult | None = None
+    pdf_bytes: bytes | None = None
+    docx_bytes: bytes | None = None
+    render_limits: RenderLimits | None = None
+    require_verified_docx_page_count: bool = True
+    portfolio_content: PortfolioContent | None = None
+    portfolio_config: AdapterConfig | None = None
+    portfolio_manifest: AdapterManifest | None = None
+    portfolio_baseline: BaselineSnapshot | None = None
+    portfolio_patch_plan: CandidatePatchPlan | None = None
+    public_cv_pdf_bytes: bytes | None = None
+    inventory_proof: InventoryCompletenessProof | None = None
+    allowed_public_emails: set[str] = Field(default_factory=set)
+    allowed_public_phones: set[str] = Field(default_factory=set)
+    restricted_canaries: set[str] = Field(default_factory=set)
+    extra_public_surfaces: dict[str, str] = Field(default_factory=dict)
+
+
+def _safe_execute(gate_id: str, fn: Callable[[], QAGateResult]) -> QAGateResult:
+    try:
+        return fn()
+    except Exception:
+        return QAGateResult(
+            gate_id=gate_id,
+            status=QAGateStatus.FAIL,
+            severity=QASeverity.CRITICAL,
+            finding_codes=["gate_execution_exception"],
+            findings=[
+                QAFinding(
+                    code="gate_execution_exception",
+                    severity=QASeverity.CRITICAL,
+                    location=gate_id,
+                    requirement_id="REQ-CON-010",
+                    detail="QA gate raised an unexpected exception; failing closed.",
+                )
+            ],
+            requirement_ids=["REQ-CON-010"],
+        )
+
+
+def _run_schema_gate(candidate: QACandidateInput) -> QAGateResult:
+    snap_digest = candidate.snapshot.compute_digest()
+    has_any = candidate.cv_document is not None or candidate.portfolio_content is not None
+    if not has_any:
+        return QAGateResult(
+            gate_id="qa_schema_integrity",
+            status=QAGateStatus.FAIL,
+            severity=QASeverity.CRITICAL,
+            finding_codes=["no_candidate_provided"],
+            findings=[
+                QAFinding(
+                    code="no_candidate_provided",
+                    severity=QASeverity.CRITICAL,
+                    location="candidate",
+                    requirement_id="REQ-DAT-001",
+                    detail="At least one CV or portfolio candidate is required for QA.",
+                )
+            ],
+            requirement_ids=["REQ-DAT-001"],
+            candidate_digest=snap_digest,
+        )
+    return QAGateResult(
+        gate_id="qa_schema_integrity",
+        status=QAGateStatus.PASS,
+        severity=QASeverity.CRITICAL,
+        requirement_ids=["REQ-DAT-001"],
+        candidate_digest=snap_digest,
+    )
+
+
+def run_core_qa(
+    candidate: QACandidateInput,
+    *,
+    evaluated_at: datetime | None = None,
+) -> QAReport:
+    """Execute all 7 core QA gates and emit a fail-closed, browser-pending QAReport."""
+    ts = evaluated_at or datetime.now(UTC)
+    snap_digest = candidate.snapshot.compute_digest()
+
+    artifact_surfaces: dict[str, str] = {}
+    actual_artifact_digests: dict[str, str] = {}
+
+    def _run_art() -> QAGateResult:
+        res, surfs, digs = run_artifact_integrity_gate(
+            view=candidate.cv_view,
+            template=candidate.cv_template,
+            render_result=candidate.cv_render_result,
+            pdf_bytes=candidate.pdf_bytes,
+            docx_bytes=candidate.docx_bytes,
+            limits=candidate.render_limits,
+            require_verified_docx_page_count=candidate.require_verified_docx_page_count,
+        )
+        artifact_surfaces.update(surfs)
+        actual_artifact_digests.update(digs)
+        return res
+
+    g_schema = _safe_execute("qa_schema_integrity", lambda: _run_schema_gate(candidate))
+    g_art = _safe_execute("qa_artifact_byte_integrity", _run_art)
+
+    surfaces: dict[str, str] = dict(artifact_surfaces)
+    surfaces.update(candidate.extra_public_surfaces)
+    if candidate.cv_view is not None:
+        surfaces["cv.renderer_safe"] = candidate.cv_view.model_dump_json()
+    if candidate.portfolio_content is not None:
+        surfaces["portfolio.content"] = candidate.portfolio_content.canonical_json()
+
+    g_priv = _safe_execute(
+        "qa_privacy_secret_scan",
+        lambda: run_privacy_secret_gate(
+            surfaces=surfaces,
+            allowed_emails=candidate.allowed_public_emails,
+            allowed_phones=candidate.allowed_public_phones,
+            restricted_canaries=candidate.restricted_canaries,
+            candidate_digest=snap_digest,
+        ),
+    )
+    g_ground = _safe_execute(
+        "qa_claim_evidence_grounding",
+        lambda: run_claim_grounding_gate(
+            candidate.snapshot,
+            cv_document=candidate.cv_document,
+            portfolio_content=candidate.portfolio_content,
+            candidate_digest=snap_digest,
+        ),
+    )
+    g_cv = _safe_execute(
+        "qa_final_cv_integrity",
+        lambda: run_final_cv_gate(
+            candidate.snapshot,
+            cv_document=candidate.cv_document,
+            template=candidate.cv_template,
+            render_result=candidate.cv_render_result,
+        ),
+    )
+    g_port = _safe_execute(
+        "qa_portfolio_authorization",
+        lambda: run_portfolio_qa_gate(
+            candidate.snapshot,
+            portfolio_content=candidate.portfolio_content,
+            evaluation_date=candidate.evaluation_date,
+            config=candidate.portfolio_config,
+            manifest=candidate.portfolio_manifest,
+            baseline=candidate.portfolio_baseline,
+            patch_plan=candidate.portfolio_patch_plan,
+            public_cv_pdf_bytes=candidate.public_cv_pdf_bytes,
+        ),
+    )
+    g_inv = _safe_execute(
+        "qa_inventory_completeness",
+        lambda: run_inventory_completeness_gate(
+            candidate.inventory_proof,
+            expected_source_revision=candidate.source_revision,
+        ),
+    )
+
+    browser_gates = [
+        QAGateResult(
+            gate_id=gid,
+            status=QAGateStatus.NOT_RUN,
+            severity=QASeverity.CRITICAL,
+            requirement_ids=["REQ-CON-006", "REQ-TST-001"],
+            details={"reason": "pending_prompt_014b_playwright_qa"},
+        )
+        for gid in REQUIRED_BROWSER_GATE_IDS
+    ]
+
+    all_gates = sorted(
+        [g_schema, g_priv, g_ground, g_cv, g_art, g_port, g_inv, *browser_gates],
+        key=lambda g: g.gate_id,
+    )
+    gate_map = {g.gate_id: g for g in all_gates}
+    core_passed = all(gate_map[gid].status == QAGateStatus.PASS for gid in REQUIRED_CORE_GATE_IDS)
+    # Prompt 014-A never authorizes release while mandatory browser QA gates are NOT_RUN.
+    release_ready = False
+    status = QAStatus.CORE_PASSED if core_passed else QAStatus.FAILED
+
+    bindings = QAReportBindings(
+        snapshot_digest=snap_digest,
+        cv_semantic_digest=(
+            candidate.cv_document.compute_semantic_digest()
+            if candidate.cv_document is not None
+            else None
+        ),
+        cv_renderer_safe_digest=(
+            candidate.cv_view.content_digest if candidate.cv_view is not None else None
+        ),
+        portfolio_content_digest=(
+            candidate.portfolio_content.compute_digest()
+            if candidate.portfolio_content is not None
+            else None
+        ),
+        source_revision=candidate.source_revision,
+        template_digest=(
+            candidate.cv_template.template_digest() if candidate.cv_template is not None else None
+        ),
+        patch_digest=(
+            candidate.portfolio_patch_plan.plan_digest
+            if candidate.portfolio_patch_plan is not None
+            else None
+        ),
+        artifact_digests=actual_artifact_digests,
+    )
+    digest = compute_qa_report_digest(
+        schema_version=QA_SCHEMA_VERSION,
+        status=status,
+        core_qa_passed=core_passed,
+        release_ready=release_ready,
+        evidence_classification=candidate.evidence_classification,
+        bindings=bindings,
+        gates=all_gates,
+    )
+    return QAReport(
+        schema_version=QA_SCHEMA_VERSION,
+        status=status,
+        core_qa_passed=core_passed,
+        release_ready=release_ready,
+        evidence_classification=candidate.evidence_classification,
+        bindings=bindings,
+        gates=all_gates,
+        report_digest=digest,
+        evaluated_at=ts,
+    )

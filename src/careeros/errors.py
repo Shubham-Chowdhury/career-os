@@ -188,3 +188,9 @@ class PortfolioError(CareerOSError):
     """Raised when portfolio discovery, merge, validation, or patch planning fails."""
 
     default_code = "PORTFOLIO_ERROR"
+
+
+class QAValidationError(CareerOSError):
+    """Raised when QA contract construction, binding, or verification fails."""
+
+    default_code = "QA_VALIDATION_ERROR"

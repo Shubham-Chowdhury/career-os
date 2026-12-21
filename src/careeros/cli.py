@@ -58,6 +58,7 @@ from careeros.models.run import TriggerType
 from careeros.portfolio.discovery import discover_portfolio_adapter, extract_portfolio_content
 from careeros.portfolio.service import validate_portfolio_content
 from careeros.portfolio.synthetic import run_synthetic_portfolio_demo
+from careeros.qa.synthetic import run_synthetic_qa_demo
 from careeros.ranking.service import run_synthetic_ranking_demo
 from careeros.scheduling import evaluate_reconciliation_due
 
@@ -225,6 +226,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     port_insp = port_sub.add_parser("inspect", help="Inspect portfolio adapter readiness.")
     port_insp.add_argument("--repo-root", required=True, help="Path to portfolio directory.")
+
+    qa_cmd = subparsers.add_parser(
+        "qa",
+        help="Core release-candidate QA checks (privacy, grounding, artifacts, portfolio).",
+    )
+    qa_sub = qa_cmd.add_subparsers(dest="qa_command")
+    qa_sub.add_parser("demo", help="Run a synthetic zero-network core QA demo.")
 
     return parser
 
@@ -546,6 +554,12 @@ def _handle_portfolio(args: argparse.Namespace) -> str:
     raise InputValidationError("Provide a valid portfolio subcommand (demo, inspect, validate).")
 
 
+def _handle_qa(args: argparse.Namespace) -> str:
+    if args.qa_command == "demo":
+        return json.dumps(run_synthetic_qa_demo(), indent=2)
+    raise InputValidationError("Provide a valid qa subcommand (demo).")
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -599,6 +613,10 @@ def main(
             return 0
         if args.command == "portfolio":
             payload = _handle_portfolio(args)
+            out.write(f"{payload}\n")
+            return 0
+        if args.command == "qa":
+            payload = _handle_qa(args)
             out.write(f"{payload}\n")
             return 0
     except CareerOSError as exc:

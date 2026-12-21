@@ -1,0 +1,228 @@
+"""Group C tests: independent claim grounding and final CV semantic validation."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+
+from careeros.cv.models import (
+    ContactDisclosurePolicy,
+    CVAudience,
+    CVGenerationRequest,
+    CVTemplateConfig,
+)
+from careeros.cv.render_models import CVRenderResult
+from careeros.cv.service import generate_cv_candidate
+from careeros.cv.synthetic import build_synthetic_cv_snapshot
+from careeros.knowledge.entities import ApprovalRecord, EvidenceRecord, VerifiedClaim
+from careeros.knowledge.enums import (
+    ContributionScope,
+    EvidenceSourceType,
+    PrivacyClassification,
+    ProvenanceSource,
+    PublicationDestination,
+    VerificationState,
+)
+from careeros.knowledge.privacy import record_content_digest
+from careeros.portfolio.models import PortfolioContent, PortfolioProject, PortfolioSkill
+from careeros.qa.grounding import run_claim_grounding_gate, run_final_cv_gate
+from careeros.qa.models import QAGateStatus
+
+_TS = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+_SHA_A = f"sha256:{'a' * 64}"
+_SHA_B = f"sha256:{'b' * 64}"
+
+
+def _build_valid_public_cv() -> tuple[object, object]:
+    snap = build_synthetic_cv_snapshot()
+    req = CVGenerationRequest(
+        audience=CVAudience.PUBLIC,
+        contact_policy=ContactDisclosurePolicy(include_public_emails=["public@example.dev"]),
+        generated_at=_TS,
+    )
+    res = generate_cv_candidate(snap, req, owner_contact_policy=req.contact_policy)
+    assert res.status == "ready" and res.document is not None
+    return snap, res.document
+
+
+def test_grounded_public_cv_and_final_cv_gate_pass() -> None:
+    snap, doc = _build_valid_public_cv()
+    from careeros.cv.models import CVContentDocument
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+    g_ground = run_claim_grounding_gate(snap, cv_document=doc)
+    assert g_ground.status == QAGateStatus.PASS
+    g_cv = run_final_cv_gate(snap, cv_document=doc, template=CVTemplateConfig())
+    assert g_cv.status == QAGateStatus.PASS
+    assert run_final_cv_gate(snap, cv_document=None).status == QAGateStatus.PASS
+
+
+def test_cv_grounding_blocks_missing_stale_disputed_and_unauthorized_claims() -> None:
+    from careeros.cv.models import CVContentDocument
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    snap, doc = _build_valid_public_cv()
+    assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+    proj_sec = next(s for s in doc.sections if s.entries and s.entries[0].bullets)
+    ent = proj_sec.entries[0]
+    bul = ent.bullets[0]
+
+    # Ungrounded bullet without claim_ids
+    no_claim_doc = doc.model_copy(
+        update={
+            "sections": [
+                s.model_copy(
+                    update={
+                        "entries": [
+                            e.model_copy(
+                                update={
+                                    "bullets": [
+                                        b.model_copy(update={"claim_ids": []})
+                                        if b.bullet_id == bul.bullet_id
+                                        else b
+                                        for b in e.bullets
+                                    ]
+                                }
+                            )
+                            if e.entry_id == ent.entry_id
+                            else e
+                            for e in s.entries
+                        ]
+                    }
+                )
+                if s.section == proj_sec.section
+                else s
+                for s in doc.sections
+            ]
+        }
+    )
+    assert "ungrounded_cv_bullet" in run_claim_grounding_gate(
+        snap, cv_document=no_claim_doc
+    ).finding_codes
+
+    # Disputed / wrong-subject / archived evidence / missing approval
+    snap_bad_ev = snap.model_copy(
+        update={
+            "evidence": [
+                EvidenceRecord(
+                    **{
+                        **e.model_dump(),
+                        "is_current": False,
+                    }
+                )
+                for e in snap.evidence
+            ]
+        }
+    )
+    assert "invalid_claim_evidence" in run_claim_grounding_gate(
+        snap_bad_ev, cv_document=doc
+    ).finding_codes
+
+    claim_dis = VerifiedClaim(
+        id=snap.claims[0].id,
+        entity_id="proj_other01",
+        text="Unsupported metric 999%",
+        verification_state=VerificationState.DISPUTED,
+        owner_confirmed=True,
+        privacy_tier=PrivacyClassification.PRIVATE,
+        provenance=ProvenanceSource.OWNER_MANUAL,
+        created_at=_TS,
+        updated_at=_TS,
+    )
+    snap_bad_cl = snap.model_copy(update={"claims": [claim_dis, *snap.claims[1:]]})
+    codes = run_claim_grounding_gate(snap_bad_cl, cv_document=doc).finding_codes
+    assert "disallowed_claim_state" in codes
+    assert "unauthorized_public_cv_claim" in codes
+
+    # Missing claim in snapshot
+    snap_empty_cl = snap.model_copy(update={"claims": []})
+    assert "missing_or_archived_claim" in run_claim_grounding_gate(
+        snap_empty_cl, cv_document=doc
+    ).finding_codes
+
+
+def test_portfolio_grounding_blocks_unsupported_highlights_and_skills() -> None:
+    snap = build_synthetic_cv_snapshot()
+    pub_proj = next(p for p in snap.projects if p.id == "proj_cvpub01")
+    pub_claim = next(c for c in snap.claims if c.entity_id == "proj_cvpub01")
+    snap_ok = snap.model_copy(
+        update={
+            "approvals": [
+                *snap.approvals,
+                ApprovalRecord(
+                    id="appr_gclm1",
+                    target_id=pub_claim.id,
+                    target_digest=record_content_digest(pub_claim),
+                    destination=PublicationDestination.PUBLIC_PORTFOLIO,
+                    decision="approved",
+                    approved_at=_TS,
+                    approver="owner",
+                    provenance=ProvenanceSource.OWNER_MANUAL,
+                    created_at=_TS,
+                    updated_at=_TS,
+                ),
+            ]
+        }
+    )
+    port_bad = PortfolioContent(
+        projects=[
+            PortfolioProject(
+                id=pub_proj.id,
+                title=pub_proj.title,
+                summary="Summary",
+                highlights=["Fabricated 10x speedup"],
+            ),
+            PortfolioProject(id="proj_ghost01", title="Ghost", summary="S"),
+        ],
+        skills=[
+            PortfolioSkill(id="skill_ghost01", name="Ghost", category="language"),
+        ],
+    )
+    res = run_claim_grounding_gate(snap_ok, portfolio_content=port_bad)
+    assert res.status == QAGateStatus.FAIL
+    assert "unsupported_portfolio_highlight" in res.finding_codes
+    assert "retained_project_missing_in_snapshot" in res.finding_codes
+    assert "retained_skill_missing_in_snapshot" in res.finding_codes
+
+
+def test_final_cv_gate_catches_stale_snapshot_and_render_mismatch() -> None:
+    from careeros.cv.models import CVContentDocument
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    snap, doc = _build_valid_public_cv()
+    assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+    stale_doc = doc.model_copy(
+        update={
+            "snapshot_digest": _SHA_A,
+            "destination": PublicationDestination.PRIVATE_CV,
+        }
+    )
+    bad_render = CVRenderResult(
+        status="rendered",
+        audience=CVAudience.PRIVATE,
+        destination=PublicationDestination.PRIVATE_CV,
+        template_id="tmpl_ats_neutral_v1",
+        template_version="1.0.0",
+        template_digest=_SHA_B,
+        final_semantic_digest=_SHA_A,
+        rendered_at=_TS,
+    )
+    res = run_final_cv_gate(
+        snap,
+        cv_document=stale_doc,
+        template=CVTemplateConfig(),
+        render_result=bad_render,
+    )
+    assert res.status == QAGateStatus.FAIL
+    for code in (
+        "cv_stale_snapshot_digest",
+        "cv_destination_mismatch",
+        "cv_render_audience_mismatch",
+        "cv_render_destination_mismatch",
+        "cv_template_digest_mismatch",
+        "cv_final_semantic_digest_mismatch",
+    ):
+        assert code in res.finding_codes
+    assert date(2026, 12, 21).year == 2026
+    assert EvidenceSourceType.GITHUB_REPOSITORY == "github_repository"
+    assert ContributionScope.INDIVIDUAL_CONTRIBUTION == "individual_contribution"

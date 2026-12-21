@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), Phase 5 (`CI #48`, `20e817c`), and **`T-601` Parts 1 & 2** (`CI #59`, `c398abe`: `290 passed`, `95.40%` protected aggregate, `95%` overall) are **Complete and Cloud-Verified within implemented scope**. **`T-602`** (`MOD-06B` updated in `Prompt 013-F` after `CI #65`: `344 passed, 1 failed`, `95.28%` aggregate, all individual module coverage gates `>= 91.98%` passed) is **IMPLEMENTED — AWAITING FINAL HOSTED CLOUD VERIFICATION**. `CP-6` is **PENDING**; `T-701` is **NOT STARTED**; `TEST-015` (Playwright visual QA) is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Zero modifications have been made to `Portfolio-v2`.
+> **Current Status:** Phase 2 (`c1cae71`), Phase 3 (`989062b`), Phase 4 (`cc02411`), Phase 5 (`CI #48`, `20e817c`), **`T-601` Parts 1 & 2** (`CI #59`, `c398abe`), and **`T-602`** (`CI #66`, `71ecc86`: `345 passed`, `95.28%` protected aggregate, all module coverage gates `>= 91.98%`) are **Cloud-Verified with synthetic fixtures**. **`T-701 Part 1`** (`MOD-07` Core QA Engine, `Prompt 014-A`) is **IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION** (CI #67). `CP-6` is **PENDING REAL PORTFOLIO INTEGRATION AND VISUAL QA**; `T-701 Part 2` and `T-702` are **NOT STARTED**; `CP-7` is **PENDING**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Zero modifications have been made to `Portfolio-v2`.
 
 ---
 
@@ -48,6 +48,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system topology an
 | [docs/CERTIFICATE_ENGINE.md](docs/CERTIFICATE_ENGINE.md) | Certificate OCR, field extraction, confidence scoring, and expiry handling |
 | [docs/CV_ENGINE.md](docs/CV_ENGINE.md) | CV selection, Typst/LaTeX PDF & `python-docx` rendering, and ATS validation |
 | [docs/PORTFOLIO_INTEGRATION.md](docs/PORTFOLIO_INTEGRATION.md) | Portfolio discovery, content-only adapter contract, and design preservation |
+| [docs/QA_ENGINE.md](docs/QA_ENGINE.md) | Core release-candidate QA gates (`MOD-07`), privacy scan, grounding, and artifact verification |
 | [docs/AUTOMATION.md](docs/AUTOMATION.md) | Daily lightweight check, 240-hour cadence, idempotency, and state transitions |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, least-privilege auth, prompt-injection defence, and PII boundaries |
 | [docs/COST_CONTROL.md](docs/COST_CONTROL.md) | Free-tier quotas, resource budgets, and graceful degradation |
