@@ -278,9 +278,7 @@ def test_grounding_coverage_branches_and_matching_render() -> None:
         update={"id": "claim_qaprv1", "privacy_tier": PrivacyClassification.PRIVATE}
     )
     cl_noap = pub_claim.model_copy(update={"id": "claim_qanoa1"})
-    cl_stale = pub_claim.model_copy(
-        update={"id": "claim_qastl1", "evidence_ids": [ev_stale.id]}
-    )
+    cl_stale = pub_claim.model_copy(update={"id": "claim_qastl1", "evidence_ids": [ev_stale.id]})
     snap_mix = snap.model_copy(
         update={
             "evidence": [ev_stale, *snap.evidence[1:]],
