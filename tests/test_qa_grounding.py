@@ -1279,3 +1279,222 @@ def test_group_f_final_cv_gate_schema_and_digest_branches(monkeypatch: object) -
     monkeypatch.setattr(grounding_mod, "load_packaged_typst_template", _boom_tmpl)
     tmpl_err = run_final_cv_gate(snap, cv_document=doc, render_result=rr_bad)
     assert "cv_template_resource_digest_mismatch" in tmpl_err.finding_codes
+
+
+def test_qa_f02_nine_optional_field_grounding_rows() -> None:
+    from careeros.cv.models import CVContentDocument, CVEntry, CVSection, CVSectionKind
+    from careeros.knowledge.entities import (
+        AchievementRecord,
+        CertificationRecord,
+    )
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+    from careeros.portfolio.models import (
+        PortfolioAchievement,
+        PortfolioCertification,
+    )
+
+    fx = _build_rich_grounding_fixtures()
+    rich_snap = fx["rich_snap"]
+    doc = fx["doc"]
+    cert = fx["cert"]
+    ach = fx["ach"]
+    assert isinstance(rich_snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+    assert isinstance(cert, CertificationRecord) and isinstance(ach, AchievementRecord)
+
+    eval_day = date(2026, 12, 21)
+    # 1-4: CVEntry subtitle/date_range on PROJECTS/SKILLS, extra_urls on non-PROJECTS, status_badge
+    bad_cv_opt = doc.model_copy(
+        update={
+            "sections": [
+                CVSection(
+                    section=CVSectionKind.PROJECTS,
+                    heading="Projects",
+                    entries=[
+                        CVEntry(
+                            entry_id="ent_optprj1",
+                            section=CVSectionKind.PROJECTS,
+                            title=rich_snap.projects[0].title,
+                            subtitle="Unsupported Subtitle",
+                            date_range="2020 - 2026",
+                            status_badge="valid",
+                            source_entity_id=rich_snap.projects[0].id,
+                            selection_reason="test",
+                        )
+                    ],
+                ),
+                CVSection(
+                    section=CVSectionKind.EDUCATION,
+                    heading="Education",
+                    entries=[
+                        CVEntry(
+                            entry_id="ent_optedu1",
+                            section=CVSectionKind.EDUCATION,
+                            title=rich_snap.educations[0].degree,
+                            subtitle=rich_snap.educations[0].institution,
+                            date_range="2023-09-01 - 2027-05-15",
+                            extra_urls=["https://example.org/extra"],
+                            source_entity_id=rich_snap.educations[0].id,
+                            selection_reason="test",
+                        )
+                    ],
+                ),
+                CVSection(
+                    section=CVSectionKind.CERTIFICATIONS,
+                    heading="Certifications",
+                    entries=[
+                        CVEntry(
+                            entry_id="ent_optcrt1",
+                            section=CVSectionKind.CERTIFICATIONS,
+                            title=cert.title,
+                            subtitle=cert.issuer,
+                            date_range=cert.issue_date.isoformat(),
+                            url=cert.verification_url,
+                            status_badge="expired",
+                            source_entity_id=cert.id,
+                            selection_reason="test",
+                        )
+                    ],
+                ),
+            ]
+        }
+    )
+    res_cv_opt = run_claim_grounding_gate(
+        rich_snap, cv_document=bad_cv_opt, evaluation_date=eval_day
+    )
+    assert "cv_entry_unexpected_field" in res_cv_opt.finding_codes
+    assert "cv_entry_status_badge_invalid" in res_cv_opt.finding_codes
+
+    # Positive certification status_badge matches lifecycle
+    ok_cv_badge = doc.model_copy(
+        update={
+            "sections": [
+                CVSection(
+                    section=CVSectionKind.CERTIFICATIONS,
+                    heading="Certifications",
+                    entries=[
+                        CVEntry(
+                            entry_id="ent_optcrtok",
+                            section=CVSectionKind.CERTIFICATIONS,
+                            title=cert.title,
+                            subtitle=cert.issuer,
+                            date_range=cert.issue_date.isoformat(),
+                            url=cert.verification_url,
+                            status_badge="valid",
+                            source_entity_id=cert.id,
+                            selection_reason="test",
+                        )
+                    ],
+                )
+            ]
+        }
+    )
+    res_badge_ok = run_claim_grounding_gate(
+        rich_snap, cv_document=ok_cv_badge, evaluation_date=eval_day
+    )
+    assert res_badge_ok.status == QAGateStatus.PASS, res_badge_ok.finding_codes
+
+    # 5-9: Portfolio optional fields (image_ref, public_evidence_refs, category, cert status/cat,
+    # skill proficiency/project_ids, achievement issuer_or_context/summary, custom_sections)
+    proj_pub = next(p for p in rich_snap.projects if p.id == "proj_cvpub01")
+    bad_port_opt = PortfolioContent(
+        projects=[
+            PortfolioProject(
+                id=proj_pub.id,
+                title=proj_pub.title,
+                summary=proj_pub.summary or "Summary",
+                category="InvalidCategory",
+                image_ref="assets/unapproved.png",
+                public_evidence_refs=["ev_missing99"],
+            )
+        ],
+        certifications=[
+            PortfolioCertification(
+                id=cert.id,
+                title=cert.title,
+                issuer=cert.issuer,
+                issue_date=cert.issue_date.isoformat(),
+                verification_url=cert.verification_url,
+                status="expired",
+                category="FakeCategory",
+            )
+        ],
+        skills=[
+            PortfolioSkill(
+                id="skill_cvpy01",
+                name="Python",
+                category="language",
+                proficiency_label="strong",
+                project_ids=["proj_unlinked1"],
+            )
+        ],
+        achievements=[
+            PortfolioAchievement(
+                id=ach.id,
+                title=ach.title,
+                year=ach.achieved_date.year,
+                issuer_or_context="Wrong Issuer",
+                summary="Wrong Summary",
+            )
+        ],
+        custom_sections={"bio": "Unauthorized candidate section"},
+    )
+    res_port_opt = run_claim_grounding_gate(
+        rich_snap, portfolio_content=bad_port_opt, evaluation_date=eval_day
+    )
+    for code in (
+        "portfolio_project_field_mismatch",
+        "unsupported_portfolio_asset_ref",
+        "unsupported_portfolio_evidence_ref",
+        "portfolio_certification_field_mismatch",
+        "portfolio_certification_status_mismatch",
+        "unsupported_portfolio_proficiency",
+        "unsupported_portfolio_skill_project_link",
+        "portfolio_achievement_field_mismatch",
+        "unauthorized_portfolio_custom_section",
+    ):
+        assert code in res_port_opt.finding_codes
+
+    # Positive control: approved asset ref, public evidence ref, achievement opt fields,
+    # and authorized owner custom section all PASS
+    ok_port_opt = PortfolioContent(
+        projects=[
+            PortfolioProject(
+                id=proj_pub.id,
+                title=proj_pub.title,
+                summary=proj_pub.summary or "Summary",
+                category="Featured",
+                image_ref="assets/approved_hero.png",
+                public_evidence_refs=["ev_cvpub01"],
+            )
+        ],
+        certifications=[
+            PortfolioCertification(
+                id=cert.id,
+                title=cert.title,
+                issuer=cert.issuer,
+                issue_date=cert.issue_date.isoformat(),
+                verification_url=cert.verification_url,
+                status="active",
+                category="Certification",
+            )
+        ],
+        skills=[PortfolioSkill(id="skill_cvpy01", name="Python", category="language")],
+        achievements=[
+            PortfolioAchievement(
+                id=ach.id,
+                title=ach.title,
+                year=ach.achieved_date.year,
+                issuer_or_context=ach.issuer,
+                summary=ach.description,
+            )
+        ],
+        custom_sections={"bio": "Approved owner bio."},
+    )
+    res_port_ok = run_claim_grounding_gate(
+        rich_snap,
+        portfolio_content=ok_port_opt,
+        evaluation_date=eval_day,
+        allowed_asset_refs={"assets/approved_hero.png"},
+        authorized_custom_sections={"bio": "Approved owner bio."},
+    )
+    assert res_port_ok.status == QAGateStatus.PASS, res_port_ok.finding_codes

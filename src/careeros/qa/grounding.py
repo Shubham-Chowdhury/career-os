@@ -7,6 +7,11 @@ from datetime import date
 from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError
 
+from careeros.certificates.lifecycle import assess_certificate_lifecycle
+from careeros.certificates.models import (
+    CertificateLifecycleStatus,
+    CertificateProcessingPolicy,
+)
 from careeros.cv.eligibility import (
     index_approvals_by_target,
     is_evidence_eligible_for_audience,
@@ -51,12 +56,14 @@ from careeros.qa.models import (
     QASeverity,
 )
 
+_CERT_POLICY = CertificateProcessingPolicy()
 _DISALLOWED_STATES = frozenset(
     {VerificationState.DISPUTED, VerificationState.REVOKED, VerificationState.UNKNOWN}
 )
 _CONFIRMED_CERT_STATES = frozenset(
     {VerificationState.ISSUER_VERIFIED, VerificationState.OWNER_CONFIRMED}
 )
+_ALLOWED_PROJECT_CATEGORIES = frozenset({"Featured", "Engineering"})
 
 
 def _norm(val: str | None) -> str:
@@ -112,6 +119,7 @@ def _validate_cv_entry_fields(
     repos_by_id: dict[str, RepositoryRecord],
     skills_by_id: dict[str, SkillRecord],
     evidence_by_id: dict[str, EvidenceRecord],
+    evaluation_date: date | None = None,
 ) -> list[QAFinding]:
     findings: list[QAFinding] = []
     loc = f"cv.{section.value}.{ent.entry_id}"
@@ -126,6 +134,23 @@ def _validate_cv_entry_fields(
                 requirement_id="REQ-DEC-001",
                 detail=detail,
             )
+        )
+
+    if section in (CVSectionKind.PROJECTS, CVSectionKind.SKILLS):
+        if ent.subtitle is not None or ent.date_range is not None:
+            _add(
+                "cv_entry_unexpected_field",
+                "CV entry contains unsupported subtitle or date_range.",
+            )
+    if section != CVSectionKind.PROJECTS and ent.extra_urls:
+        _add(
+            "cv_entry_unexpected_field",
+            "CV entry contains unsupported extra_urls for this section.",
+        )
+    if section != CVSectionKind.CERTIFICATIONS and ent.status_badge is not None:
+        _add(
+            "cv_entry_status_badge_invalid",
+            "CV status_badge is permitted only on certifications.",
         )
 
     if section == CVSectionKind.PROJECTS:
@@ -233,6 +258,24 @@ def _validate_cv_entry_fields(
             _add("cv_entry_field_mismatch", "CV certification fields do not match snapshot.")
         if ent.url and (not is_safe_https_url(ent.url) or ent.url != cert.verification_url):
             _add("cv_entry_url_ungrounded", "CV certification URL does not match snapshot.")
+        if ent.status_badge is not None and evaluation_date is not None:
+            lc = assess_certificate_lifecycle(
+                cert.expiry_date,
+                evaluation_date=evaluation_date,
+                expiring_soon_days=_CERT_POLICY.expiring_soon_days,
+                explicit_no_expiry=(cert.expiry_date is None),
+            )
+            if lc.status == CertificateLifecycleStatus.EXPIRED:
+                expected_badge = "expired"
+            elif lc.status == CertificateLifecycleStatus.EXPIRING_SOON:
+                expected_badge = "expiring_soon"
+            else:
+                expected_badge = "valid"
+            if ent.status_badge != expected_badge:
+                _add(
+                    "cv_entry_status_badge_invalid",
+                    "CV certification status_badge does not match lifecycle status.",
+                )
         if audience == CVAudience.PUBLIC:
             appr = verify_destination_approval(
                 cert,
@@ -299,6 +342,9 @@ def _validate_portfolio_grounding(
     projects_by_id: dict[str, ProjectRecord],
     repos_by_id: dict[str, RepositoryRecord],
     skills_by_id: dict[str, SkillRecord],
+    evaluation_date: date | None = None,
+    allowed_asset_refs: set[str] | None = None,
+    authorized_custom_sections: dict[str, str] | None = None,
 ) -> list[QAFinding]:
     findings: list[QAFinding] = []
 
@@ -348,6 +394,33 @@ def _validate_portfolio_grounding(
                 loc,
                 "Portfolio project title does not match snapshot.",
             )
+        if proj.category not in _ALLOWED_PROJECT_CATEGORIES:
+            _add(
+                "portfolio_project_field_mismatch",
+                loc,
+                "Portfolio project category is not an authorized value.",
+            )
+        if proj.image_ref is not None and (
+            allowed_asset_refs is None or proj.image_ref not in allowed_asset_refs
+        ):
+            _add(
+                "unsupported_portfolio_asset_ref",
+                loc,
+                "Portfolio project image_ref is not in authorized asset allowlist.",
+            )
+        for ev_ref in proj.public_evidence_refs:
+            ev_rec = evidence_by_id.get(ev_ref)
+            if (
+                ev_rec is None
+                or ev_rec.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+                or not is_evidence_eligible_for_audience(ev_rec, audience=CVAudience.PUBLIC)
+            ):
+                _add(
+                    "unsupported_portfolio_evidence_ref",
+                    loc,
+                    "Portfolio public_evidence_ref lacks valid public snapshot evidence.",
+                )
+                break
         valid_claim_norms: set[str] = set()
         for claim in snapshot.claims:
             if claim.entity_id != proj.id or claim.archived:
@@ -449,6 +522,31 @@ def _validate_portfolio_grounding(
                 loc,
                 "Retained portfolio skill lacks valid current public evidence.",
             )
+        if portfolio_skill.proficiency_label != "unspecified" and source_skill.proficiency is None:
+            _add(
+                "unsupported_portfolio_proficiency",
+                loc,
+                "Portfolio skill proficiency_label lacks snapshot backing.",
+            )
+        for pid in portfolio_skill.project_ids:
+            linked_proj = projects_by_id.get(pid)
+            if (
+                linked_proj is None
+                or linked_proj.excluded
+                or source_skill.id not in linked_proj.skill_ids
+                or not _pub_port_ok(
+                    linked_proj,
+                    linked_proj.id,
+                    linked_proj.privacy_tier,
+                    linked_proj.archived,
+                )
+            ):
+                _add(
+                    "unsupported_portfolio_skill_project_link",
+                    loc,
+                    "Portfolio skill references an unapproved or unlinked project.",
+                )
+                break
 
     certs_by_id = {c.id: c for c in snapshot.certifications}
     for cert in portfolio_content.certifications:
@@ -483,6 +581,31 @@ def _validate_portfolio_grounding(
                 loc,
                 "Portfolio certification lacks current PUBLIC_PORTFOLIO approval.",
             )
+        if cert.category != "Certification":
+            _add(
+                "portfolio_certification_field_mismatch",
+                loc,
+                "Portfolio certification category is not an authorized value.",
+            )
+        if evaluation_date is not None:
+            lc = assess_certificate_lifecycle(
+                src_cert.expiry_date,
+                evaluation_date=evaluation_date,
+                expiring_soon_days=_CERT_POLICY.expiring_soon_days,
+                explicit_no_expiry=(src_cert.expiry_date is None),
+            )
+            if lc.status == CertificateLifecycleStatus.EXPIRED:
+                exp_status = "expired"
+            elif lc.status == CertificateLifecycleStatus.EXPIRING_SOON:
+                exp_status = "expiring_soon"
+            else:
+                exp_status = "active"
+            if cert.status != exp_status:
+                _add(
+                    "portfolio_certification_status_mismatch",
+                    loc,
+                    "Portfolio certification status does not match lifecycle assessment.",
+                )
 
     achs_by_id = {a.id: a for a in snapshot.achievements}
     for ach in portfolio_content.achievements:
@@ -500,6 +623,15 @@ def _validate_portfolio_grounding(
                 "portfolio_achievement_field_mismatch",
                 loc,
                 "Portfolio achievement fields do not match snapshot.",
+            )
+        if (
+            ach.issuer_or_context is not None
+            and _norm(ach.issuer_or_context) != _norm(src_ach.issuer)
+        ) or (ach.summary is not None and _norm(ach.summary) != _norm(src_ach.description)):
+            _add(
+                "portfolio_achievement_field_mismatch",
+                loc,
+                "Portfolio achievement optional fields do not match snapshot.",
             )
         if not _pub_port_ok(src_ach, src_ach.id, src_ach.privacy_tier, src_ach.archived):
             _add(
@@ -541,6 +673,15 @@ def _validate_portfolio_grounding(
                 "Portfolio education lacks current PUBLIC_PORTFOLIO approval.",
             )
 
+    for sec_key, sec_val in sorted(portfolio_content.custom_sections.items()):
+        if authorized_custom_sections is None or authorized_custom_sections.get(sec_key) != sec_val:
+            _add(
+                "unauthorized_portfolio_custom_section",
+                "portfolio.custom_sections",
+                "Portfolio custom section lacks matching owner authorization.",
+            )
+            break
+
     return findings
 
 
@@ -550,6 +691,9 @@ def run_claim_grounding_gate(
     cv_document: CVContentDocument | None = None,
     portfolio_content: PortfolioContent | None = None,
     candidate_digest: str | None = None,
+    evaluation_date: date | None = None,
+    allowed_asset_refs: set[str] | None = None,
+    authorized_custom_sections: dict[str, str] | None = None,
 ) -> QAGateResult:
     """Revalidate claims, bullet text, CV fields, and portfolio facts against snapshot."""
     findings: list[QAFinding] = []
@@ -579,6 +723,7 @@ def run_claim_grounding_gate(
                         repos_by_id=repos_by_id,
                         skills_by_id=skills_by_id,
                         evidence_by_id=evidence_by_id,
+                        evaluation_date=evaluation_date,
                     )
                 )
                 for bul in ent.bullets:
@@ -711,6 +856,9 @@ def run_claim_grounding_gate(
                 projects_by_id=projects_by_id,
                 repos_by_id=repos_by_id,
                 skills_by_id=skills_by_id,
+                evaluation_date=evaluation_date,
+                allowed_asset_refs=allowed_asset_refs,
+                authorized_custom_sections=authorized_custom_sections,
             )
         )
 

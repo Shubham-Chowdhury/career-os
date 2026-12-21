@@ -363,6 +363,7 @@ def run_core_qa(
             cv_document=eff_doc,
             portfolio_content=candidate.portfolio_content,
             candidate_digest=snap_digest,
+            evaluation_date=candidate.evaluation_date,
         ),
     )
     g_cv = _safe_execute(
