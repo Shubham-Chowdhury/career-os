@@ -135,3 +135,50 @@ def test_fix002_intent_schema_combinations() -> None:
     art_ok = next(g for g in r_po_ok.gates if g.gate_id == "qa_artifact_byte_integrity")
     assert schema_ok.status == QAGateStatus.PASS
     assert art_ok.status == QAGateStatus.PASS
+
+    # PORTFOLIO_ONLY with unexpected cv_template & resource digest fails (FIX-007)
+    po_tmpl = po_ok.model_copy(
+        update={
+            "cv_template": cand.cv_template,
+            "expected_template_resource_digest": f"sha256:{'a' * 64}",
+        }
+    )
+    r_po_tmpl = run_core_qa(po_tmpl, evaluated_at=_TS)
+    schema_po_tmpl = next(g for g in r_po_tmpl.gates if g.gate_id == "qa_schema_integrity")
+    assert "cv_context_unexpected_for_portfolio_only" in schema_po_tmpl.finding_codes
+
+    # CV_RELEASE with conflicting cv_document vs final_document & mismatched template fails
+    from careeros.cv.models import CVTemplateConfig
+    from careeros.cv.render_models import CVRenderResult
+    from careeros.knowledge.enums import PublicationDestination
+
+    assert cand.cv_document is not None and cand.cv_template is not None
+    diff_tmpl = CVTemplateConfig(paper_size="LETTER")
+    conf_doc = cand.cv_document.model_copy(update={"template": diff_tmpl})
+    fake_rr = CVRenderResult(
+        status="rendered",
+        audience=cand.cv_document.audience,
+        destination=PublicationDestination.PUBLIC_CV,
+        template_id=cand.cv_template.template_id,
+        template_version=cand.cv_template.template_version,
+        template_digest=f"sha256:{'b' * 64}",
+        final_document=conf_doc,
+        rendered_at=_TS,
+    )
+    cv_conf = cand.model_copy(
+        update={"intent": QACandidateIntent.CV_RELEASE, "cv_render_result": fake_rr}
+    )
+    r_conf = run_core_qa(cv_conf, evaluated_at=_TS)
+    schema_conf = next(g for g in r_conf.gates if g.gate_id == "qa_schema_integrity")
+    assert "cv_document_handoff_conflict" in schema_conf.finding_codes
+
+    cv_tm_bad = cand.model_copy(
+        update={
+            "intent": QACandidateIntent.CV_RELEASE,
+            "cv_template": diff_tmpl,
+            "cv_render_result": fake_rr.model_copy(update={"final_document": None}),
+        }
+    )
+    r_tm_bad = run_core_qa(cv_tm_bad, evaluated_at=_TS)
+    schema_tm_bad = next(g for g in r_tm_bad.gates if g.gate_id == "qa_schema_integrity")
+    assert "cv_document_template_mismatch" in schema_tm_bad.finding_codes

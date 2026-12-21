@@ -80,12 +80,26 @@ def _extract_expected_segments(
     return parts
 
 
+def _find_token_subsequence(
+    haystack: list[str],
+    needle: list[str],
+    start: int,
+) -> int:
+    """Return index of exact contiguous token subsequence in haystack, or -1."""
+    n_len = len(needle)
+    limit = len(haystack) - n_len + 1
+    for idx in range(start, limit):
+        if haystack[idx : idx + n_len] == needle:
+            return idx
+    return -1
+
+
 def _find_unexpected_visible_tokens(
     extracted_text: str,
     view: RendererSafeCVDocument,
     template: CVTemplateConfig,
 ) -> list[str]:
-    """Return unexpected Unicode/single-char tokens or out-of-order substantive text."""
+    """Return unexpected Unicode/single-char tokens or missing/out-of-order token sequences."""
     expected_segments = _extract_expected_segments(view, template)
     expected_bag: Counter[str] = Counter()
     for seg in expected_segments:
@@ -103,21 +117,18 @@ def _find_unexpected_visible_tokens(
     if unexpected:
         return sorted(set(unexpected))
 
-    # Ordered subsequence check: catches reordered words or swapped field associations
-    norm_actual = " ".join(actual_tokens)
+    # Exact token-boundary ordered subsequence check (including single-token fields)
     cursor = 0
     for seg in expected_segments:
         seg_toks = _tokenize_ordered(seg)
         if not seg_toks:
             continue
-        needle = " ".join(seg_toks)
-        pos = norm_actual.find(needle, cursor)
+        pos = _find_token_subsequence(actual_tokens, seg_toks, cursor)
         if pos == -1:
-            # Allow link label/URL ordering differences across Typst/DOCX layouts
-            if needle.startswith("https://") or len(seg_toks) == 1:
+            if seg_toks[0].startswith("https://"):
                 continue
             return [f"order_or_missing:{seg_toks[0]}"]
-        cursor = pos + len(needle)
+        cursor = pos + len(seg_toks)
     return []
 
 
@@ -170,7 +181,17 @@ def _verify_docx_physical_pagination(
         )
         return None, findings
 
-    if docx_report.page_count is not None and actual_pages != docx_report.page_count:
+    if docx_report.page_count is None:
+        findings.append(
+            QAFinding(
+                code="docx_declared_page_count_missing",
+                severity=QASeverity.CRITICAL,
+                location="artifacts.docx.pagination",
+                requirement_id="REQ-CON-010",
+                detail="DOCX RenderArtifactReport is missing declared page_count.",
+            )
+        )
+    elif actual_pages != docx_report.page_count:
         findings.append(
             QAFinding(
                 code="docx_page_count_mismatch",
@@ -418,7 +439,17 @@ def run_artifact_integrity_gate(
                         detail="PDF validation did not produce an observed page count.",
                     )
                 )
-            elif pdf_art.page_count is not None and pdf_val.page_count != pdf_art.page_count:
+            elif pdf_art.page_count is None:
+                findings.append(
+                    QAFinding(
+                        code="pdf_declared_page_count_missing",
+                        severity=QASeverity.CRITICAL,
+                        location="artifacts.pdf.pagination",
+                        requirement_id="REQ-CON-010",
+                        detail="PDF RenderArtifactReport is missing declared page_count.",
+                    )
+                )
+            elif pdf_val.page_count != pdf_art.page_count:
                 findings.append(
                     QAFinding(
                         code="pdf_page_count_mismatch",
@@ -456,6 +487,7 @@ def run_artifact_integrity_gate(
         actual_docx_sha: Sha256Digest = f"sha256:{hashlib.sha256(docx_bytes).hexdigest()}"
         actual_digests["docx"] = actual_docx_sha
         docx_art = art_by_fmt.get(RenderFormat.DOCX)
+        docx_safe_to_convert = bool(docx_bytes) and docx_art is not None
         if not docx_bytes:
             findings.append(
                 QAFinding(
@@ -478,6 +510,7 @@ def run_artifact_integrity_gate(
             )
         else:
             if len(docx_bytes) != docx_art.byte_size:
+                docx_safe_to_convert = False
                 findings.append(
                     QAFinding(
                         code="docx_byte_size_mismatch",
@@ -488,6 +521,7 @@ def run_artifact_integrity_gate(
                     )
                 )
             if actual_docx_sha != docx_art.sha256:
+                docx_safe_to_convert = False
                 findings.append(
                     QAFinding(
                         code="docx_sha256_mismatch",
@@ -498,12 +532,13 @@ def run_artifact_integrity_gate(
                     )
                 )
 
-        # Structural & security validation MUST run before invoking LibreOffice (QA-F03)
+        # Structural & security validation MUST pass before invoking LibreOffice (FIX-003)
         pre_val, docx_text = validate_docx_artifact(docx_bytes, view, template, limits=eff_limits)
         extracted_surfaces["cv.docx.text"] = docx_text
         if pre_val.valid:
             try:
                 if Document(BytesIO(docx_bytes)).tables:
+                    docx_safe_to_convert = False
                     findings.append(
                         QAFinding(
                             code="docx_unexpected_table",
@@ -514,6 +549,7 @@ def run_artifact_integrity_gate(
                         )
                     )
             except Exception:
+                docx_safe_to_convert = False
                 findings.append(
                     QAFinding(
                         code="docx_structure_recheck_failed",
@@ -523,7 +559,8 @@ def run_artifact_integrity_gate(
                         detail="Unable to inspect DOCX table structure.",
                     )
                 )
-        if not pre_val.valid:
+        else:
+            docx_safe_to_convert = False
             for err in sorted(set(pre_val.errors)):
                 findings.append(
                     QAFinding(
@@ -534,7 +571,7 @@ def run_artifact_integrity_gate(
                         detail="Independent DOCX validation failed.",
                     )
                 )
-        elif enforce_docx_pagination and docx_art is not None:
+        if enforce_docx_pagination and docx_safe_to_convert and docx_art is not None:
             observed_docx_pages, pg_findings = _verify_docx_physical_pagination(
                 docx_bytes, docx_art, template, eff_limits
             )

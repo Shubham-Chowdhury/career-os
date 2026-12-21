@@ -56,9 +56,10 @@ def test_grounded_public_cv_and_final_cv_gate_pass() -> None:
     assert g_ground.status == QAGateStatus.PASS
     g_cv = run_final_cv_gate(snap, cv_document=doc, template=CVTemplateConfig())
     assert g_cv.status == QAGateStatus.PASS
-    assert run_final_cv_gate(
-        snap, cv_document=None, intent=QACandidateIntent.PORTFOLIO_ONLY
-    ).status == QAGateStatus.PASS
+    assert (
+        run_final_cv_gate(snap, cv_document=None, intent=QACandidateIntent.PORTFOLIO_ONLY).status
+        == QAGateStatus.PASS
+    )
     assert (
         "cv_document_missing_for_release"
         in run_final_cv_gate(

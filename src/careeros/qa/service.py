@@ -121,7 +121,9 @@ def _run_schema_gate(candidate: QACandidateInput) -> QAGateResult:
             for x in (
                 candidate.cv_document,
                 candidate.cv_view,
+                candidate.cv_template,
                 candidate.cv_render_result,
+                candidate.expected_template_resource_digest,
                 candidate.pdf_bytes,
                 candidate.docx_bytes,
             )
@@ -164,6 +166,34 @@ def _run_schema_gate(candidate: QACandidateInput) -> QAGateResult:
                     location="candidate.cv_render_result",
                     requirement_id="REQ-CON-010",
                     detail="CV_RELEASE requires complete CVRenderResult provenance.",
+                )
+            )
+        elif (
+            candidate.cv_document is not None
+            and candidate.cv_render_result.final_document is not None
+            and candidate.cv_document != candidate.cv_render_result.final_document
+        ):
+            findings.append(
+                QAFinding(
+                    code="cv_document_handoff_conflict",
+                    severity=QASeverity.CRITICAL,
+                    location="candidate.cv_document",
+                    requirement_id="REQ-CON-010",
+                    detail="Supplied cv_document conflicts with render_result.final_document.",
+                )
+            )
+        if (
+            candidate.cv_template is not None
+            and eff_doc is not None
+            and eff_doc.template != candidate.cv_template
+        ):
+            findings.append(
+                QAFinding(
+                    code="cv_document_template_mismatch",
+                    severity=QASeverity.CRITICAL,
+                    location="candidate.cv_template",
+                    requirement_id="REQ-CON-010",
+                    detail="CV document template config differs from supplied cv_template.",
                 )
             )
     elif eff_doc is None and candidate.portfolio_content is None:
