@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), and **`T-602`** (`CI #66`) are **Cloud-Verified with synthetic fixtures**. **`T-701 Part 1`** (`MOD-07` Core QA Engine, `CI #77` **PASSED** at `ac7c518`: `382 passed, 1 warning`, `96%` overall, `95.54%` aggregate) is in **`Prompt 014-A2c2` hardening** (`QA-F05`/`F10`/residual `QA-F04`/`F08`/sanitized serialization implemented awaiting `CI #78`; `QA-F02` partial). `CP-6` and `CP-7` are **PENDING**; `T-701 Part 2` and `T-702` are **NOT STARTED**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Zero modifications have been made to `Portfolio-v2`.
+> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), and **`T-602`** (`CI #66`) are **Cloud-Verified with synthetic fixtures**. **`T-701 Part 1`** (`MOD-07` Core QA Engine, `CI #77` **PASSED**; `CI #78` **FAILED** at `dec3996` on 1 format, 2 mypy, 2 pytest, `portfolio.py` `81.57%`) is in **`Prompt 014-A2c2a` regression closure** (awaiting `CI #79`; residual trust-boundary backlog OPEN). `CP-6` and `CP-7` are **PENDING**; `T-701 Part 2` and `T-702` are **NOT STARTED**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. Zero modifications have been made to `Portfolio-v2`.
 
 ---
 

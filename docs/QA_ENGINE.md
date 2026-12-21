@@ -2,7 +2,7 @@
 
 **Module:** `MOD-07` (`src/careeros/qa/`)
 **Task:** `T-701 Part 1` (Core privacy, grounding, artifact, and portfolio QA)
-**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #77` PASSED at `ac7c518`: `382 passed, 1 warning`, `95.54%` aggregate; `Prompt 014-A2c2` implemented `QA-F05`/`F10`/residual `QA-F04`/`F08`/sanitized serialization awaiting `CI #78`)
+**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #78` FAILED at `dec3996`: `383 passed, 2 failed`, `portfolio.py` `81.57%`; `Prompt 014-A2c2a` awaiting `CI #79`)
 
 ---
 
@@ -62,4 +62,4 @@ It **must not**:
 - **`QA-F08` (Mandatory portfolio release context):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`CI #77` verified mandatory context; `Prompt 014-A2c2` adds `ChangePlan` digest/status/candidate ID, duplicate-op, `no_op` equality, and content-byte-length verification).
 - **`QA-F05` (Authentic inventory completeness):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2c2`: `AuthoritativeInventoryEvidence` over persisted `VaultStateBundle`/`VaultRevisionHandle`/`CollectionCycleSummary`; rejects uninitialized, manual preview, partial, pending continuation, inaccessible repos, stale evidence, and tampered manifests).
 - **`QA-F10` (Trusted QA execution boundary):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2c2`: `TrustedExecutionReceipt` & `verify_trusted_qa_report()` separating digest integrity from execution authenticity; production cryptographic signing remains pending `T-702`).
-- **Remaining:** `QA-F02` partially corrected (optional-field & semantic audit pending); CI #76/#77 Pydantic serializer warning addressed via `warnings="error"`.
+- **Remaining Residual Trust-Boundary Backlog (`OPEN`):** (A) `run_core_qa()` does not enforce `require_authoritative_evidence=True` by default; (B) `AuthoritativeInventoryEvidence` lacks verified storage provenance; (C) `verify_trusted_qa_report()` does not cryptographically authenticate `TrustedExecutionReceipt` issuer; (D) `ChangePlan`/`current_portfolio_content` remain optional; (E) `max_age_hours`/`evaluation_time` must originate from trusted policy; (F) `QA-F02` optional-field/semantic audit remains incomplete.

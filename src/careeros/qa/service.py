@@ -448,9 +448,7 @@ def run_core_qa(
         public_cv_semantic_digest=(
             pub_prov.cv_document.compute_semantic_digest() if pub_prov is not None else None
         ),
-        public_cv_renderer_safe_digest=(
-            pub_view.content_digest if pub_view is not None else None
-        ),
+        public_cv_renderer_safe_digest=(pub_view.content_digest if pub_view is not None else None),
         public_cv_projection_digest=(
             pub_view.compute_projection_digest() if pub_view is not None else None
         ),

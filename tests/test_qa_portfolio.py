@@ -402,9 +402,10 @@ def test_portfolio_gate_missing_repo_invalid_cert_ev_and_valid_full_bundle() -> 
     assert "portfolio_public_cv_provenance_missing" in no_prov_res.finding_codes
 
     # Without public_cv download link, full release context passes cleanly
+    content_without_cv = ok_content.model_copy(update={"public_cv": None})
     ok_res = run_portfolio_qa_gate(
         snap_full,
-        portfolio_content=ok_content.model_copy(update={"public_cv": None}),
+        portfolio_content=content_without_cv,
         evaluation_date=_EVAL,
         config=cfg,
         manifest=ok_manifest,
@@ -416,10 +417,8 @@ def test_portfolio_gate_missing_repo_invalid_cert_ev_and_valid_full_bundle() -> 
                         relative_path=cfg.content_path,
                         operation="write_json",
                         expected_current_digest=_SHA_A,
-                        new_sha256=ok_content.model_copy(
-                            update={"public_cv": None}
-                        ).compute_digest(),
-                        content_bytes_len=10,
+                        new_sha256=content_without_cv.compute_digest(),
+                        content_bytes_len=len(content_without_cv.canonical_json().encode("utf-8")),
                     )
                 ]
             }
@@ -716,6 +715,7 @@ def test_qa_f08_mandatory_context_and_patch_consistency() -> None:
 def test_qa_f05_authoritative_inventory_evidence() -> None:
     import json
     from datetime import timedelta
+    from typing import Literal
 
     from careeros.change_detection import SyncState
     from careeros.models.checkpoint import SynchronisationCheckpoint
@@ -738,7 +738,7 @@ def test_qa_f05_authoritative_inventory_evidence() -> None:
 
     def _make_bundle(
         *,
-        status: str = "completed",
+        status: Literal["initialized", "idle", "partial", "completed", "failed"] = "completed",
         trigger: TriggerType = TriggerType.SCHEDULE,
         last_full: datetime | None = _TS,
         pending: bool = False,
@@ -756,7 +756,7 @@ def test_qa_f05_authoritative_inventory_evidence() -> None:
             ),
             execution_state=ExecutionStateRecord(
                 run_id="run_qa_inv01",
-                status=status,  # type: ignore[arg-type]
+                status=status,
                 last_trigger=trigger,
                 last_collection_completed_at=_TS if last_full else None,
                 pending_continuation=pending,
@@ -776,7 +776,7 @@ def test_qa_f05_authoritative_inventory_evidence() -> None:
     ok_summary = CollectionCycleSummary(
         run_id="run_qa_inv01",
         executed=True,
-        reason=ReasonCode.SCHEDULED_DUE,
+        reason=ReasonCode.INTERVAL_ELAPSED,
         status="completed",
         complete_inventory=True,
         discovery_complete=True,
