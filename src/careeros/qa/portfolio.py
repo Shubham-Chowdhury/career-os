@@ -18,7 +18,15 @@ from careeros.cv.eligibility import (
     is_evidence_eligible_for_audience,
     verify_destination_approval,
 )
-from careeros.cv.models import CVAudience
+from careeros.cv.models import (
+    ContactDisclosurePolicy,
+    CVAudience,
+    CVContentDocument,
+    CVTemplateConfig,
+    RendererSafeCVDocument,
+)
+from careeros.cv.render_models import CVRenderResult, RenderLimits
+from careeros.cv.validation import strip_to_renderer_safe
 from careeros.knowledge.entities import Sha256Digest
 from careeros.knowledge.enums import (
     PrivacyClassification,
@@ -37,7 +45,16 @@ from careeros.portfolio.models import (
 )
 from careeros.portfolio.patching import validate_safe_relative_content_path
 from careeros.portfolio.service import validate_portfolio_content
-from careeros.qa.models import QAFinding, QAGateResult, QAGateStatus, QASeverity
+from careeros.qa.artifacts import run_artifact_integrity_gate
+from careeros.qa.grounding import run_claim_grounding_gate, run_final_cv_gate
+from careeros.qa.models import (
+    QACandidateIntent,
+    QAFinding,
+    QAGateResult,
+    QAGateStatus,
+    QASeverity,
+)
+from careeros.qa.privacy import derive_authorized_contacts, run_privacy_secret_gate
 
 _CERT_POLICY = CertificateProcessingPolicy()
 _DISALLOWED_STATES = frozenset(
@@ -54,6 +71,372 @@ class InventoryCompletenessProof(StrictBaseModel):
     collection_digest: Sha256Digest | None = None
 
 
+class PublicCVProvenance(StrictBaseModel):
+    """Independently revalidated provenance bundle for a portfolio-linked public CV PDF."""
+
+    cv_document: CVContentDocument
+    cv_view: RendererSafeCVDocument | None = None
+    cv_template: CVTemplateConfig
+    cv_render_result: CVRenderResult
+    pdf_bytes: bytes
+    docx_bytes: bytes
+    render_limits: RenderLimits | None = None
+    expected_template_resource_digest: StrictStr | None = None
+    require_verified_docx_page_count: bool = True
+    source_revision: StrictStr = Field(min_length=1, max_length=128)
+
+
+def _validate_public_cv_provenance(
+    snapshot: KnowledgeSnapshot,
+    *,
+    portfolio_content: PortfolioContent,
+    public_cv_pdf_bytes: bytes | None,
+    public_cv_provenance: PublicCVProvenance | None,
+    expected_source_revision: str | None,
+    owner_contact_policy: ContactDisclosurePolicy | None,
+    caller_emails: set[str] | None,
+    caller_phones: set[str] | None,
+    restricted_canaries: set[str] | None = None,
+    require_release_context: bool = False,
+) -> list[QAFinding]:
+    """Independently revalidate a portfolio-linked public CV PDF against authoritative inputs."""
+    findings: list[QAFinding] = []
+    pub_cv = portfolio_content.public_cv
+    if pub_cv is None:
+        return findings
+
+    def _add(code: str, detail: str) -> None:
+        findings.append(
+            QAFinding(
+                code=code,
+                severity=QASeverity.CRITICAL,
+                location="portfolio.public_cv",
+                requirement_id="REQ-CON-010",
+                detail=detail,
+            )
+        )
+
+    if public_cv_provenance is None:
+        if public_cv_pdf_bytes is None or not public_cv_pdf_bytes:
+            _add(
+                "portfolio_public_cv_bytes_missing",
+                "Actual public CV PDF bytes are required to verify portfolio link.",
+            )
+        else:
+            actual_sha = f"sha256:{hashlib.sha256(public_cv_pdf_bytes).hexdigest()}"
+            if actual_sha != pub_cv.sha256:
+                _add(
+                    "portfolio_public_cv_sha256_mismatch",
+                    "Public CV metadata SHA-256 does not match actual PDF bytes.",
+                )
+        _add(
+            "portfolio_public_cv_provenance_missing",
+            "Authoritative public CV provenance bundle is required for download verification.",
+        )
+        return findings
+
+    prov = public_cv_provenance
+    if not prov.pdf_bytes:
+        _add(
+            "portfolio_public_cv_bytes_missing",
+            "Actual public CV PDF bytes are required to verify portfolio link.",
+        )
+        return findings
+
+    actual_sha = f"sha256:{hashlib.sha256(prov.pdf_bytes).hexdigest()}"
+    if actual_sha != pub_cv.sha256:
+        _add(
+            "portfolio_public_cv_sha256_mismatch",
+            "Public CV metadata SHA-256 does not match actual PDF bytes.",
+        )
+    if public_cv_pdf_bytes is not None and public_cv_pdf_bytes != prov.pdf_bytes:
+        _add(
+            "portfolio_public_cv_bytes_conflict",
+            "Supplied public_cv_pdf_bytes conflicts with provenance PDF bytes.",
+        )
+    if expected_source_revision is not None and prov.source_revision != expected_source_revision:
+        _add(
+            "portfolio_public_cv_source_revision_mismatch",
+            "Public CV provenance source_revision does not match candidate revision.",
+        )
+    if (
+        prov.cv_document.audience != CVAudience.PUBLIC
+        or prov.cv_document.destination != PublicationDestination.PUBLIC_CV
+        or prov.cv_render_result.audience != CVAudience.PUBLIC
+        or prov.cv_render_result.destination != PublicationDestination.PUBLIC_CV
+    ):
+        _add(
+            "portfolio_public_cv_not_public",
+            "Portfolio-linked CV download must be strictly PUBLIC_CV audience and destination.",
+        )
+        return findings
+
+    g_ground = run_claim_grounding_gate(snapshot, cv_document=prov.cv_document)
+    if g_ground.status == QAGateStatus.FAIL:
+        _add(
+            "portfolio_public_cv_grounding_failed",
+            "Portfolio-linked public CV failed authoritative claim grounding.",
+        )
+
+    g_cv = run_final_cv_gate(
+        snapshot,
+        cv_document=prov.cv_document,
+        cv_view=prov.cv_view,
+        template=prov.cv_template,
+        render_result=prov.cv_render_result,
+        intent=QACandidateIntent.CV_RELEASE,
+        expected_template_resource_digest=prov.expected_template_resource_digest,
+    )
+    if g_cv.status == QAGateStatus.FAIL:
+        _add(
+            "portfolio_public_cv_final_cv_failed",
+            "Portfolio-linked public CV failed final semantic or template verification.",
+        )
+
+    reconstructed_view = strip_to_renderer_safe(prov.cv_document)
+    g_art, art_surfs, _ = run_artifact_integrity_gate(
+        view=reconstructed_view,
+        template=prov.cv_template,
+        render_result=prov.cv_render_result,
+        pdf_bytes=prov.pdf_bytes,
+        docx_bytes=prov.docx_bytes,
+        limits=prov.render_limits,
+        intent=QACandidateIntent.CV_RELEASE,
+        require_verified_docx_page_count=(
+            True if require_release_context else prov.require_verified_docx_page_count
+        ),
+    )
+    if g_art.status != QAGateStatus.PASS:
+        _add(
+            "portfolio_public_cv_artifact_failed",
+            "Portfolio-linked public CV failed independent artifact or parity verification.",
+        )
+
+    pub_surfaces = dict(art_surfs)
+    pub_surfaces["cv.renderer_safe"] = reconstructed_view.model_dump_json()
+    pub_emails, pub_phones = derive_authorized_contacts(
+        snapshot,
+        destination=PublicationDestination.PUBLIC_CV,
+        owner_contact_policy=owner_contact_policy,
+        caller_emails=caller_emails,
+        caller_phones=caller_phones,
+    )
+    g_priv = run_privacy_secret_gate(
+        surfaces=pub_surfaces,
+        allowed_emails=pub_emails,
+        allowed_phones=pub_phones,
+        restricted_canaries=restricted_canaries,
+    )
+    if g_priv.status == QAGateStatus.FAIL:
+        _add(
+            "portfolio_public_cv_privacy_failed",
+            "Portfolio-linked public CV failed public privacy or contact disclosure check.",
+        )
+    return findings
+
+
+def _validate_presentation_and_patch_context(
+    *,
+    portfolio_content: PortfolioContent,
+    cfg: AdapterConfig,
+    config: AdapterConfig | None,
+    manifest: AdapterManifest | None,
+    baseline: BaselineSnapshot | None,
+    patch_plan: CandidatePatchPlan | None,
+    expected_source_revision: str | None,
+    require_release_context: bool,
+) -> list[QAFinding]:
+    """Validate mandatory release context, presentation integrity, and patch bindings."""
+    findings: list[QAFinding] = []
+
+    def _add(code: str, location: str, detail: str, req: str = "REQ-CON-006") -> None:
+        findings.append(
+            QAFinding(
+                code=code,
+                severity=QASeverity.CRITICAL,
+                location=location,
+                requirement_id=req,
+                detail=detail,
+            )
+        )
+
+    if require_release_context:
+        if config is None:
+            _add("portfolio_config_missing", "portfolio.config", "AdapterConfig is required.")
+        if manifest is None:
+            _add("portfolio_manifest_missing", "portfolio.manifest", "AdapterManifest is required.")
+        if baseline is None:
+            _add(
+                "portfolio_baseline_missing",
+                "portfolio.baseline",
+                "BaselineSnapshot is required.",
+            )
+        if patch_plan is None:
+            _add(
+                "portfolio_patch_plan_missing",
+                "portfolio.patch_plan",
+                "CandidatePatchPlan is required.",
+                "REQ-CON-010",
+            )
+        if not expected_source_revision or not expected_source_revision.strip():
+            _add(
+                "portfolio_source_revision_missing",
+                "portfolio.source_revision",
+                "Authoritative source_revision is required.",
+                "REQ-CON-010",
+            )
+
+    if baseline is not None:
+        if baseline.adapter_id != cfg.adapter_id:
+            _add(
+                "portfolio_baseline_adapter_mismatch",
+                "portfolio.baseline",
+                "Baseline adapter_id does not match AdapterConfig.",
+            )
+        if baseline.content.compute_digest() != baseline.content_digest:
+            _add(
+                "portfolio_baseline_digest_tampered",
+                "portfolio.baseline",
+                "Baseline content_digest does not match canonical baseline content.",
+                "REQ-CON-010",
+            )
+        if require_release_context and not baseline.presentation_digests:
+            _add(
+                "portfolio_presentation_context_empty",
+                "portfolio.presentation",
+                "Baseline presentation_digests cannot be empty for release verification.",
+            )
+
+    if manifest is not None:
+        if manifest.adapter_id != cfg.adapter_id:
+            _add(
+                "portfolio_adapter_identity_mismatch",
+                "portfolio.manifest",
+                "AdapterManifest adapter_id does not match AdapterConfig.",
+            )
+        if manifest.status != AdapterStatus.READY:
+            _add(
+                "portfolio_adapter_not_ready",
+                "portfolio.manifest",
+                "Portfolio adapter manifest status is not READY.",
+            )
+        if "presentation_file_unreadable_or_oversized" in manifest.issues:
+            _add(
+                "portfolio_presentation_unverified",
+                "portfolio.presentation",
+                "Presentation file could not be read or verified within byte limits.",
+            )
+        for p_rel in sorted(cfg.presentation_paths):
+            if p_rel not in manifest.presentation_digests or (
+                baseline is not None and p_rel not in baseline.presentation_digests
+            ):
+                _add(
+                    "portfolio_presentation_digest_missing",
+                    f"portfolio.presentation.{p_rel}",
+                    "Configured presentation file digest is missing.",
+                )
+        if baseline is not None and baseline.presentation_digests:
+            for p_rel, old_dig in sorted(baseline.presentation_digests.items()):
+                cur_dig = manifest.presentation_digests.get(p_rel)
+                if cur_dig is None:
+                    _add(
+                        "portfolio_presentation_digest_missing",
+                        f"portfolio.presentation.{p_rel}",
+                        "Required presentation file digest is missing from manifest.",
+                    )
+                elif cur_dig != old_dig:
+                    _add(
+                        "portfolio_presentation_changed",
+                        f"portfolio.presentation.{p_rel}",
+                        "Protected presentation file digest differs from baseline.",
+                    )
+            for p_rel in sorted(manifest.presentation_digests):
+                if p_rel not in baseline.presentation_digests:
+                    _add(
+                        "portfolio_presentation_unexpected_path",
+                        f"portfolio.presentation.{p_rel}",
+                        "Manifest contains unexpected presentation path absent from baseline.",
+                    )
+
+    if patch_plan is not None:
+        if patch_plan.adapter_id != cfg.adapter_id:
+            _add(
+                "portfolio_patch_adapter_mismatch",
+                "portfolio.patch_plan",
+                "Patch plan adapter_id does not match AdapterConfig.",
+                "REQ-CON-010",
+            )
+        if (
+            expected_source_revision is not None
+            and expected_source_revision.strip()
+            and patch_plan.source_revision != expected_source_revision
+        ):
+            _add(
+                "portfolio_patch_revision_mismatch",
+                "portfolio.patch_plan",
+                "Patch plan source_revision does not match candidate revision.",
+                "REQ-CON-010",
+            )
+        if baseline is not None:
+            if patch_plan.baseline_digest != baseline.content_digest:
+                _add(
+                    "portfolio_patch_stale_baseline",
+                    "portfolio.patch_plan",
+                    "Patch plan baseline_digest does not match provided baseline.",
+                    "REQ-CON-010",
+                )
+            if patch_plan.ownership_policy_digest != baseline.ownership_policy_digest:
+                _add(
+                    "portfolio_patch_ownership_digest_mismatch",
+                    "portfolio.patch_plan",
+                    "Patch plan ownership_policy_digest differs from baseline.",
+                    "REQ-CON-010",
+                )
+        if patch_plan.status not in ("ready", "no_op"):
+            _add(
+                "portfolio_patch_not_ready",
+                "portfolio.patch_plan",
+                "CandidatePatchPlan status is not ready or no_op.",
+                "REQ-CON-010",
+            )
+        elif patch_plan.status == "no_op" and patch_plan.operations:
+            _add(
+                "portfolio_patch_contradictory_noop",
+                "portfolio.patch_plan",
+                "no_op patch plan must not contain write operations.",
+                "REQ-CON-010",
+            )
+        elif patch_plan.status == "ready" and not patch_plan.operations:
+            _add(
+                "portfolio_patch_contradictory_ready",
+                "portfolio.patch_plan",
+                "ready patch plan must contain at least one write operation.",
+                "REQ-CON-010",
+            )
+
+        allowlist = {cfg.content_path}
+        content_bytes = portfolio_content.canonical_json().encode("utf-8")
+        expected_content_sha = f"sha256:{hashlib.sha256(content_bytes).hexdigest()}"
+        for op in patch_plan.operations:
+            path_ok, _ = validate_safe_relative_content_path(
+                op.relative_path, allowlisted_paths=allowlist
+            )
+            if not path_ok:
+                _add(
+                    "portfolio_patch_path_forbidden",
+                    "portfolio.patch_plan.operations",
+                    "Patch targets an unauthorized or presentation path.",
+                )
+            elif op.relative_path == cfg.content_path and op.new_sha256 != expected_content_sha:
+                _add(
+                    "portfolio_patch_content_digest_mismatch",
+                    "portfolio.patch_plan.operations",
+                    "Patch operation digest does not match candidate portfolio content.",
+                    "REQ-CON-010",
+                )
+    return findings
+
+
 def run_portfolio_qa_gate(
     snapshot: KnowledgeSnapshot,
     *,
@@ -64,6 +447,13 @@ def run_portfolio_qa_gate(
     baseline: BaselineSnapshot | None = None,
     patch_plan: CandidatePatchPlan | None = None,
     public_cv_pdf_bytes: bytes | None = None,
+    public_cv_provenance: PublicCVProvenance | None = None,
+    expected_source_revision: str | None = None,
+    owner_contact_policy: ContactDisclosurePolicy | None = None,
+    caller_emails: set[str] | None = None,
+    caller_phones: set[str] | None = None,
+    restricted_canaries: set[str] | None = None,
+    require_release_context: bool = False,
 ) -> QAGateResult:
     """Validate final retained + proposed portfolio content, CV link, and presentation scope."""
     if portfolio_content is None:
@@ -276,113 +666,35 @@ def run_portfolio_qa_gate(
                 )
             )
 
-    # Public CV actual-bytes provenance binding
-    if portfolio_content.public_cv is not None:
-        if public_cv_pdf_bytes is None or not public_cv_pdf_bytes:
-            findings.append(
-                QAFinding(
-                    code="portfolio_public_cv_bytes_missing",
-                    severity=QASeverity.CRITICAL,
-                    location="portfolio.public_cv",
-                    requirement_id="REQ-CON-010",
-                    detail="Actual public CV PDF bytes are required to verify portfolio link.",
-                )
-            )
-        else:
-            actual_sha = f"sha256:{hashlib.sha256(public_cv_pdf_bytes).hexdigest()}"
-            if actual_sha != portfolio_content.public_cv.sha256:
-                findings.append(
-                    QAFinding(
-                        code="portfolio_public_cv_sha256_mismatch",
-                        severity=QASeverity.CRITICAL,
-                        location="portfolio.public_cv",
-                        requirement_id="REQ-CON-010",
-                        detail="Public CV metadata SHA-256 does not match actual PDF bytes.",
-                    )
-                )
+    # Public CV actual-bytes & authoritative provenance binding (QA-F04)
+    findings.extend(
+        _validate_public_cv_provenance(
+            snapshot,
+            portfolio_content=portfolio_content,
+            public_cv_pdf_bytes=public_cv_pdf_bytes,
+            public_cv_provenance=public_cv_provenance,
+            expected_source_revision=expected_source_revision,
+            owner_contact_policy=owner_contact_policy,
+            caller_emails=caller_emails,
+            caller_phones=caller_phones,
+            restricted_canaries=restricted_canaries,
+            require_release_context=require_release_context,
+        )
+    )
 
-    # Presentation integrity & patch scope (QA-006)
-    if manifest is not None:
-        if manifest.status != AdapterStatus.READY:
-            findings.append(
-                QAFinding(
-                    code="portfolio_adapter_not_ready",
-                    severity=QASeverity.CRITICAL,
-                    location="portfolio.manifest",
-                    requirement_id="REQ-CON-006",
-                    detail="Portfolio adapter manifest status is not READY.",
-                )
-            )
-        if "presentation_file_unreadable_or_oversized" in manifest.issues:
-            findings.append(
-                QAFinding(
-                    code="portfolio_presentation_unverified",
-                    severity=QASeverity.CRITICAL,
-                    location="portfolio.presentation",
-                    requirement_id="REQ-CON-006",
-                    detail="Presentation file could not be read or verified within byte limits.",
-                )
-            )
-        if baseline is not None and baseline.presentation_digests:
-            for p_rel, old_dig in sorted(baseline.presentation_digests.items()):
-                cur_dig = manifest.presentation_digests.get(p_rel)
-                if cur_dig is None:
-                    findings.append(
-                        QAFinding(
-                            code="portfolio_presentation_digest_missing",
-                            severity=QASeverity.CRITICAL,
-                            location=f"portfolio.presentation.{p_rel}",
-                            requirement_id="REQ-CON-006",
-                            detail="Required presentation file digest is missing from manifest.",
-                        )
-                    )
-                elif cur_dig != old_dig:
-                    findings.append(
-                        QAFinding(
-                            code="portfolio_presentation_changed",
-                            severity=QASeverity.CRITICAL,
-                            location=f"portfolio.presentation.{p_rel}",
-                            requirement_id="REQ-CON-006",
-                            detail="Protected presentation file digest differs from baseline.",
-                        )
-                    )
-
-    if patch_plan is not None:
-        if baseline is not None and patch_plan.baseline_digest != baseline.content_digest:
-            findings.append(
-                QAFinding(
-                    code="portfolio_patch_stale_baseline",
-                    severity=QASeverity.CRITICAL,
-                    location="portfolio.patch_plan",
-                    requirement_id="REQ-CON-010",
-                    detail="Patch plan baseline_digest does not match provided baseline.",
-                )
-            )
-        if patch_plan.status not in ("ready", "no_op"):
-            findings.append(
-                QAFinding(
-                    code="portfolio_patch_not_ready",
-                    severity=QASeverity.CRITICAL,
-                    location="portfolio.patch_plan",
-                    requirement_id="REQ-CON-010",
-                    detail="CandidatePatchPlan status is not ready or no_op.",
-                )
-            )
-        allowlist = {cfg.content_path}
-        for op in patch_plan.operations:
-            path_ok, _ = validate_safe_relative_content_path(
-                op.relative_path, allowlisted_paths=allowlist
-            )
-            if not path_ok:
-                findings.append(
-                    QAFinding(
-                        code="portfolio_patch_path_forbidden",
-                        severity=QASeverity.CRITICAL,
-                        location="portfolio.patch_plan.operations",
-                        requirement_id="REQ-CON-006",
-                        detail="Patch targets an unauthorized or presentation path.",
-                    )
-                )
+    # Mandatory release context, presentation integrity & patch scope (QA-F08 / QA-006)
+    findings.extend(
+        _validate_presentation_and_patch_context(
+            portfolio_content=portfolio_content,
+            cfg=cfg,
+            config=config,
+            manifest=manifest,
+            baseline=baseline,
+            patch_plan=patch_plan,
+            expected_source_revision=expected_source_revision,
+            require_release_context=require_release_context,
+        )
+    )
 
     findings.sort(key=lambda f: (f.location, f.code))
     return QAGateResult(

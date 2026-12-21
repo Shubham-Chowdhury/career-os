@@ -44,6 +44,7 @@ from careeros.qa.models import (
 )
 from careeros.qa.portfolio import (
     InventoryCompletenessProof,
+    PublicCVProvenance,
     run_inventory_completeness_gate,
     run_portfolio_qa_gate,
 )
@@ -77,6 +78,7 @@ class QACandidateInput(StrictBaseModel):
     portfolio_baseline: BaselineSnapshot | None = None
     portfolio_patch_plan: CandidatePatchPlan | None = None
     public_cv_pdf_bytes: bytes | None = None
+    public_cv_provenance: PublicCVProvenance | None = None
     inventory_proof: InventoryCompletenessProof | None = None
     allowed_public_emails: set[str] | None = None
     allowed_public_phones: set[str] | None = None
@@ -373,6 +375,13 @@ def run_core_qa(
             baseline=candidate.portfolio_baseline,
             patch_plan=candidate.portfolio_patch_plan,
             public_cv_pdf_bytes=candidate.public_cv_pdf_bytes,
+            public_cv_provenance=candidate.public_cv_provenance,
+            expected_source_revision=candidate.source_revision,
+            owner_contact_policy=owner_contact_policy,
+            caller_emails=candidate.allowed_public_emails,
+            caller_phones=candidate.allowed_public_phones,
+            restricted_canaries=candidate.restricted_canaries,
+            require_release_context=(candidate.intent != QACandidateIntent.SEMANTIC_PREVIEW),
         ),
     )
     g_inv = _safe_execute(

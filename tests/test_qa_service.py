@@ -135,8 +135,14 @@ def test_fix002_intent_schema_combinations() -> None:
     r_po_ok = run_core_qa(po_ok, owner_contact_policy=_POLICY, evaluated_at=_TS)
     schema_ok = next(g for g in r_po_ok.gates if g.gate_id == "qa_schema_integrity")
     art_ok = next(g for g in r_po_ok.gates if g.gate_id == "qa_artifact_byte_integrity")
+    port_ok = next(g for g in r_po_ok.gates if g.gate_id == "qa_portfolio_authorization")
     assert schema_ok.status == QAGateStatus.PASS
     assert art_ok.status == QAGateStatus.PASS
+    # PORTFOLIO_ONLY without release context MUST fail QA-F08 mandatory context checks
+    assert port_ok.status == QAGateStatus.FAIL
+    assert "portfolio_manifest_missing" in port_ok.finding_codes
+    assert "portfolio_baseline_missing" in port_ok.finding_codes
+    assert "portfolio_patch_plan_missing" in port_ok.finding_codes
 
     # PORTFOLIO_ONLY with unexpected cv_template & resource digest fails (FIX-007)
     po_tmpl = po_ok.model_copy(

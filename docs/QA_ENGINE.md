@@ -2,7 +2,7 @@
 
 **Module:** `MOD-07` (`src/careeros/qa/`)
 **Task:** `T-701 Part 1` (Core privacy, grounding, artifact, and portfolio QA)
-**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #74` at `548484f`: `375 passed, 1 failed`, `grounding.py` `83.57%`; `Prompt 014-A2b2` awaiting `CI #75`; `QA-F04`/`F05`/`F08`/`F10` OPEN)
+**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #76` PASSED at `72cdb49`: `380 passed, 1 warning`, `95.53%` aggregate; `Prompt 014-A2c1` implemented `QA-F04`/`F08` awaiting `CI #77`; `QA-F05`/`F10` OPEN)
 
 ---
 
@@ -55,7 +55,9 @@ It **must not**:
 - **`QA-F01` (Missing required CV artifacts):** `CLOUD-VERIFIED` (`CI #72`, `4f0c8d0`).
 - **`QA-F03` (DOCX page-count provenance):** `CLOUD-VERIFIED` (`CI #72`, `4f0c8d0`).
 - **`QA-F09` (Renderer-safe projection binding):** `CLOUD-VERIFIED` (`CI #72`, `4f0c8d0`).
-- **`QA-F02` (Authoritative CV/portfolio factual grounding):** `PARTIALLY CORRECTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2b2`: additive grounding fixtures preserving `cert_cv01` + independent Groups A–F tests; unused optional fields and full semantic normalization still tracked).
-- **`QA-F06` (Trusted contact disclosure boundary):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`CI #74`: `privacy.py` `97.83%`, `service.py` `98.84%`, all privacy/contact tests passed).
-- **`QA-F07` (Privacy scan-surface collision & bounds):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`CI #74`: all collision/bound tests passed).
-- **Remaining OPEN Release-Blocking Findings:** `QA-F04`, `QA-F05`, `QA-F08`, `QA-F10`.
+- **`QA-F02` (Authoritative CV/portfolio factual grounding):** `PARTIALLY CORRECTED` (`CI #76`: `grounding.py` `97.73%`; unused optional fields and full semantic normalization remain tracked).
+- **`QA-F06` (Trusted contact disclosure boundary):** `CI #76 VERIFIED` (`privacy.py` `97.83%`, `service.py` `98.84%`, all privacy/contact tests passed).
+- **`QA-F07` (Privacy scan-surface collision & bounds):** `CI #76 VERIFIED` (all collision/bound tests passed).
+- **`QA-F04` (Public CV download provenance):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2c1`: `PublicCVProvenance` independently reruns grounding, final CV, artifact, and `PUBLIC_CV` privacy checks; rejects arbitrary/private/stale/unapproved PDFs even with matching SHA-256).
+- **`QA-F08` (Mandatory portfolio release context):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2c1`: non-preview candidates require `AdapterConfig`, `AdapterManifest`, `BaselineSnapshot`, `CandidatePatchPlan`, `source_revision`, non-empty presentation digests, adapter identity, ownership digest, and patch plan consistency).
+- **Remaining OPEN Release-Blocking Findings:** `QA-F05`, `QA-F10` (plus CI #76 Pydantic serialization warning for malformed audience fixture).

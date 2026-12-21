@@ -371,7 +371,22 @@ def test_portfolio_gate_missing_repo_invalid_cert_ev_and_valid_full_bundle() -> 
         educations=[PortfolioEducation(id=edu.id, institution=edu.institution, program=edu.degree)],
         public_cv=PortfolioPublicCV(artifact_id="cvpub_qok", sha256=pdf_sha),
     )
-    ok_res = run_portfolio_qa_gate(
+    ok_patch = ok_patch.model_copy(
+        update={
+            "ownership_policy_digest": base.ownership_policy_digest,
+            "operations": [
+                PatchFileOperation(
+                    relative_path=cfg.content_path,
+                    operation="write_json",
+                    expected_current_digest=_SHA_A,
+                    new_sha256=ok_content.compute_digest(),
+                    content_bytes_len=len(ok_content.canonical_json().encode("utf-8")),
+                )
+            ],
+        }
+    )
+    # Without public_cv_provenance, matching SHA-256 alone MUST fail closed (QA-F04)
+    no_prov_res = run_portfolio_qa_gate(
         snap_full,
         portfolio_content=ok_content,
         evaluation_date=_EVAL,
@@ -380,5 +395,319 @@ def test_portfolio_gate_missing_repo_invalid_cert_ev_and_valid_full_bundle() -> 
         baseline=base,
         patch_plan=ok_patch,
         public_cv_pdf_bytes=pdf_bytes,
+        expected_source_revision="rev_ok",
+        require_release_context=True,
     )
-    assert ok_res.status == QAGateStatus.PASS
+    assert no_prov_res.status == QAGateStatus.FAIL
+    assert "portfolio_public_cv_provenance_missing" in no_prov_res.finding_codes
+
+    # Without public_cv download link, full release context passes cleanly
+    ok_res = run_portfolio_qa_gate(
+        snap_full,
+        portfolio_content=ok_content.model_copy(update={"public_cv": None}),
+        evaluation_date=_EVAL,
+        config=cfg,
+        manifest=ok_manifest,
+        baseline=base,
+        patch_plan=ok_patch.model_copy(
+            update={
+                "operations": [
+                    PatchFileOperation(
+                        relative_path=cfg.content_path,
+                        operation="write_json",
+                        expected_current_digest=_SHA_A,
+                        new_sha256=ok_content.model_copy(
+                            update={"public_cv": None}
+                        ).compute_digest(),
+                        content_bytes_len=10,
+                    )
+                ]
+            }
+        ),
+        expected_source_revision="rev_ok",
+        require_release_context=True,
+    )
+    assert ok_res.status == QAGateStatus.PASS, ok_res.finding_codes
+
+
+def test_qa_f04_public_cv_provenance_controls(monkeypatch: object) -> None:
+    import pytest
+
+    import careeros.qa.portfolio as qa_port
+    from careeros.cv.models import (
+        ContactDisclosurePolicy,
+        CVAudience,
+        CVGenerationRequest,
+        CVTemplateConfig,
+    )
+    from careeros.cv.render_models import CVRenderResult
+    from careeros.cv.render_pdf import load_packaged_typst_template
+    from careeros.cv.service import generate_cv_candidate
+    from careeros.cv.validation import strip_to_renderer_safe
+    from careeros.qa.portfolio import PublicCVProvenance
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    snap = build_synthetic_cv_snapshot()
+    policy = ContactDisclosurePolicy(include_public_emails=["public@example.dev"])
+    req = CVGenerationRequest(
+        audience=CVAudience.PUBLIC,
+        contact_policy=policy,
+        generated_at=_TS,
+    )
+    cv_res = generate_cv_candidate(snap, req, owner_contact_policy=policy)
+    assert cv_res.status == "ready" and cv_res.document is not None
+    doc = cv_res.document
+    view = strip_to_renderer_safe(doc)
+    tmpl = CVTemplateConfig()
+    _, res_sha = load_packaged_typst_template()
+    pdf_bytes = b"%PDF-1.4 genuine synthetic public cv"
+    docx_bytes = b"PK\x03\x04 synthetic docx"
+    pdf_sha = f"sha256:{hashlib.sha256(pdf_bytes).hexdigest()}"
+    rr = CVRenderResult(
+        status="rendered",
+        audience=CVAudience.PUBLIC,
+        destination=PublicationDestination.PUBLIC_CV,
+        template_id=tmpl.template_id,
+        template_version=tmpl.template_version,
+        template_digest=res_sha,
+        template_config_digest=tmpl.template_digest(),
+        final_semantic_digest=doc.compute_semantic_digest(),
+        final_content_digest=view.content_digest,
+        final_projection_digest=view.compute_projection_digest(),
+        rendered_at=_TS,
+    )
+    prov = PublicCVProvenance(
+        cv_document=doc,
+        cv_view=view,
+        cv_template=tmpl,
+        cv_render_result=rr,
+        pdf_bytes=pdf_bytes,
+        docx_bytes=docx_bytes,
+        source_revision="rev_cv01",
+    )
+    content = PortfolioContent(public_cv=PortfolioPublicCV(artifact_id="cvpub_p01", sha256=pdf_sha))
+
+    def _fake_art_pass(**_kw: object) -> tuple[object, dict[str, str], dict[str, str]]:
+        from careeros.qa.models import QAGateResult, QASeverity
+
+        return (
+            QAGateResult(
+                gate_id="qa_artifact_byte_integrity",
+                status=QAGateStatus.PASS,
+                severity=QASeverity.CRITICAL,
+            ),
+            {"cv.pdf.text": "public@example.dev", "cv.docx.text": "public@example.dev"},
+            {"pdf": pdf_sha},
+        )
+
+    monkeypatch.setattr(qa_port, "run_artifact_integrity_gate", _fake_art_pass)
+
+    # Group A: Valid provenance positive control passes
+    ok = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=content,
+        evaluation_date=_EVAL,
+        public_cv_provenance=prov,
+        public_cv_pdf_bytes=pdf_bytes,
+        expected_source_revision="rev_cv01",
+        owner_contact_policy=policy,
+    )
+    assert ok.status == QAGateStatus.PASS, ok.finding_codes
+
+    # Group B: Forged PDF bytes conflict, stale revision, missing policy (privacy leak), empty bytes
+    conflict = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=content,
+        evaluation_date=_EVAL,
+        public_cv_provenance=prov,
+        public_cv_pdf_bytes=b"%PDF-1.4 forged",
+        expected_source_revision="rev_stale",
+        owner_contact_policy=None,
+    )
+    assert "portfolio_public_cv_bytes_conflict" in conflict.finding_codes
+    assert "portfolio_public_cv_source_revision_mismatch" in conflict.finding_codes
+    assert "portfolio_public_cv_privacy_failed" in conflict.finding_codes
+
+    empty_pdf = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=content,
+        evaluation_date=_EVAL,
+        public_cv_provenance=prov.model_copy(update={"pdf_bytes": b""}),
+        expected_source_revision="rev_cv01",
+        owner_contact_policy=policy,
+    )
+    assert "portfolio_public_cv_bytes_missing" in empty_pdf.finding_codes
+
+    # Private CV passed as public fails closed
+    priv_doc = doc.model_copy(
+        update={"audience": CVAudience.PRIVATE, "destination": PublicationDestination.PRIVATE_CV}
+    )
+    priv_res = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=content,
+        evaluation_date=_EVAL,
+        public_cv_provenance=prov.model_copy(update={"cv_document": priv_doc}),
+        expected_source_revision="rev_cv01",
+        owner_contact_policy=policy,
+    )
+    assert "portfolio_public_cv_not_public" in priv_res.finding_codes
+
+    # Tampered template/projection fails grounding & final CV checks
+    bad_rr = rr.model_copy(update={"final_semantic_digest": _SHA_A})
+    tampered_res = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=content.model_copy(
+            update={"public_cv": PortfolioPublicCV(artifact_id="cvpub_p02", sha256=_SHA_B)}
+        ),
+        evaluation_date=_EVAL,
+        public_cv_provenance=prov.model_copy(update={"cv_render_result": bad_rr}),
+        expected_source_revision="rev_cv01",
+        owner_contact_policy=policy,
+    )
+    assert "portfolio_public_cv_sha256_mismatch" in tampered_res.finding_codes
+    assert "portfolio_public_cv_final_cv_failed" in tampered_res.finding_codes
+
+
+def test_qa_f08_mandatory_context_and_patch_consistency() -> None:
+    from careeros.portfolio.models import CandidatePatchPlan
+
+    snap = build_synthetic_cv_snapshot()
+    cfg = AdapterConfig(presentation_paths=["src/App.tsx"])
+    base = build_synthetic_portfolio_baseline().model_copy(
+        update={"presentation_digests": {"src/App.tsx": _SHA_A}}
+    )
+    content = PortfolioContent()
+
+    # Group C: Missing mandatory release context fails closed
+    missing = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=content,
+        evaluation_date=_EVAL,
+        require_release_context=True,
+    )
+    for code in (
+        "portfolio_config_missing",
+        "portfolio_manifest_missing",
+        "portfolio_baseline_missing",
+        "portfolio_patch_plan_missing",
+        "portfolio_source_revision_missing",
+    ):
+        assert code in missing.finding_codes
+
+    # Empty presentation_digests & mismatched adapter identity & unexpected path
+    empty_base = base.model_copy(
+        update={
+            "adapter_id": "adp_wrong01",
+            "content_digest": _SHA_B,
+            "presentation_digests": {},
+        }
+    )
+    bad_manifest = AdapterManifest(
+        adapter_id="adp_wrong02",
+        status=AdapterStatus.READY,
+        presentation_digests={"src/Extra.tsx": _SHA_A},
+        issues=[],
+    )
+    bad_patch = CandidatePatchPlan(
+        status="no_op",
+        adapter_id="adp_wrong03",
+        source_revision="rev_wrong",
+        baseline_digest=_SHA_B,
+        ownership_policy_digest=_SHA_B,
+        plan_digest=_SHA_A,
+        candidate_id="cand_bad02",
+        operations=[
+            PatchFileOperation(
+                relative_path=cfg.content_path,
+                operation="write_json",
+                expected_current_digest=_SHA_A,
+                new_sha256=_SHA_B,
+                content_bytes_len=5,
+            )
+        ],
+    )
+    res_bad = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=content,
+        evaluation_date=_EVAL,
+        config=cfg,
+        manifest=bad_manifest,
+        baseline=empty_base,
+        patch_plan=bad_patch,
+        expected_source_revision="rev_expected",
+        require_release_context=True,
+    )
+    for code in (
+        "portfolio_baseline_adapter_mismatch",
+        "portfolio_baseline_digest_tampered",
+        "portfolio_presentation_context_empty",
+        "portfolio_adapter_identity_mismatch",
+        "portfolio_presentation_digest_missing",
+        "portfolio_patch_adapter_mismatch",
+        "portfolio_patch_revision_mismatch",
+        "portfolio_patch_ownership_digest_mismatch",
+        "portfolio_patch_contradictory_noop",
+        "portfolio_patch_content_digest_mismatch",
+    ):
+        assert code in res_bad.finding_codes
+
+    # Unexpected presentation path in manifest & contradictory ready plan
+    unexp_manifest = AdapterManifest(
+        adapter_id=cfg.adapter_id,
+        status=AdapterStatus.READY,
+        presentation_digests={"src/App.tsx": _SHA_A, "src/Rogue.tsx": _SHA_B},
+        issues=[],
+    )
+    empty_ready = CandidatePatchPlan(
+        status="ready",
+        adapter_id=cfg.adapter_id,
+        source_revision="rev_ok",
+        baseline_digest=base.content_digest,
+        ownership_policy_digest=base.ownership_policy_digest,
+        plan_digest=_SHA_A,
+        candidate_id="cand_empty01",
+        operations=[],
+    )
+    res_unexp = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=content,
+        evaluation_date=_EVAL,
+        config=cfg,
+        manifest=unexp_manifest,
+        baseline=base,
+        patch_plan=empty_ready,
+        expected_source_revision="rev_ok",
+        require_release_context=True,
+    )
+    assert "portfolio_presentation_unexpected_path" in res_unexp.finding_codes
+    assert "portfolio_patch_contradictory_ready" in res_unexp.finding_codes
+
+    # Valid no_op positive control passes
+    ok_manifest = AdapterManifest(
+        adapter_id=cfg.adapter_id,
+        status=AdapterStatus.READY,
+        presentation_digests={"src/App.tsx": _SHA_A},
+        issues=[],
+    )
+    ok_noop = CandidatePatchPlan(
+        status="no_op",
+        adapter_id=cfg.adapter_id,
+        source_revision="rev_ok",
+        baseline_digest=base.content_digest,
+        ownership_policy_digest=base.ownership_policy_digest,
+        plan_digest=_SHA_A,
+        candidate_id="cand_noop01",
+        operations=[],
+    )
+    res_noop = run_portfolio_qa_gate(
+        snap,
+        portfolio_content=content,
+        evaluation_date=_EVAL,
+        config=cfg,
+        manifest=ok_manifest,
+        baseline=base,
+        patch_plan=ok_noop,
+        expected_source_revision="rev_ok",
+        require_release_context=True,
+    )
+    assert res_noop.status == QAGateStatus.PASS, res_noop.finding_codes
