@@ -565,22 +565,18 @@ def test_group_c_portfolio_full_entity_grounding_blocked() -> None:
         assert code in res.finding_codes
 
 
-def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
+def _build_rich_grounding_fixtures() -> dict[str, object]:
+    """Build clean additive positive-control snapshot & matching CV sections (no drops)."""
     from careeros.cv.models import CVBullet, CVContentDocument, CVEntry, CVSection, CVSectionKind
     from careeros.knowledge.entities import (
         AchievementRecord,
         CertificationRecord,
         CompetitionRecord,
         ExperienceRecord,
-        RepositoryRecord,
         ResearchPublication,
     )
     from careeros.knowledge.snapshot import KnowledgeSnapshot
-    from careeros.portfolio.models import (
-        PortfolioAchievement,
-        PortfolioCertification,
-        PortfolioEducation,
-    )
+    from careeros.models.common import StrictBaseModel
 
     snap, doc = _build_valid_public_cv()
     assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
@@ -645,6 +641,179 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
         updated_at=_TS,
     )
     edu = snap.educations[0]
+
+    def _appr(
+        aid: str, rec: StrictBaseModel, tid: str, dest: PublicationDestination
+    ) -> ApprovalRecord:
+        return ApprovalRecord(
+            id=aid,
+            target_id=tid,
+            target_digest=record_content_digest(rec),
+            destination=dest,
+            decision="approved",
+            approved_at=_TS,
+            approver="owner",
+            provenance=ProvenanceSource.OWNER_MANUAL,
+            created_at=_TS,
+            updated_at=_TS,
+        )
+
+    rich_snap = KnowledgeSnapshot.model_validate(
+        {
+            **snap.model_dump(mode="python"),
+            "experiences": [*snap.experiences, exp],
+            "certifications": [*snap.certifications, cert],
+            "achievements": [*snap.achievements, ach],
+            "competitions": [*snap.competitions, comp],
+            "publications": [*snap.publications, pub],
+            "approvals": [
+                *snap.approvals,
+                _appr("appr_qacvct1", cert, cert.id, PublicationDestination.PUBLIC_CV),
+                _appr("appr_qaptct1", cert, cert.id, PublicationDestination.PUBLIC_PORTFOLIO),
+                _appr("appr_qaptac1", ach, ach.id, PublicationDestination.PUBLIC_PORTFOLIO),
+                _appr("appr_qapted1", edu, edu.id, PublicationDestination.PUBLIC_PORTFOLIO),
+            ],
+        }
+    )
+
+    cert_entry = CVEntry(
+        entry_id="ent_crtok1",
+        section=CVSectionKind.CERTIFICATIONS,
+        title=cert.title,
+        subtitle=cert.issuer,
+        date_range="2026-01-15",
+        url=cert.verification_url,
+        source_entity_id=cert.id,
+        selection_reason="verified_certificate",
+    )
+    merged_sections: list[CVSection] = []
+    cert_merged = False
+    for sec in doc.sections:
+        if sec.section == CVSectionKind.CERTIFICATIONS:
+            merged_sections.append(sec.model_copy(update={"entries": [*sec.entries, cert_entry]}))
+            cert_merged = True
+        else:
+            merged_sections.append(sec)
+    if not cert_merged:
+        merged_sections.append(
+            CVSection(
+                section=CVSectionKind.CERTIFICATIONS,
+                heading="Certifications",
+                entries=[cert_entry],
+            )
+        )
+    merged_sections.extend(
+        [
+            CVSection(
+                section=CVSectionKind.EXPERIENCE,
+                heading="Experience",
+                entries=[
+                    CVEntry(
+                        entry_id="ent_expok1",
+                        section=CVSectionKind.EXPERIENCE,
+                        title=exp.role,
+                        subtitle=exp.organization,
+                        date_range="2025-06-01 - 2025-08-31",
+                        source_entity_id=exp.id,
+                        bullets=[
+                            CVBullet(
+                                bullet_id="bul_expok1",
+                                text="Built reproducible eval suite.",
+                                source_entity_id=exp.id,
+                                selection_reason="verified_experience",
+                            )
+                        ],
+                        selection_reason="verified_experience",
+                    )
+                ],
+            ),
+            CVSection(
+                section=CVSectionKind.ACHIEVEMENTS,
+                heading="Achievements",
+                entries=[
+                    CVEntry(
+                        entry_id="ent_achok1",
+                        section=CVSectionKind.ACHIEVEMENTS,
+                        title=ach.title,
+                        subtitle=ach.issuer,
+                        date_range="2026-05-01",
+                        description=ach.description,
+                        source_entity_id=ach.id,
+                        selection_reason="verified_achievement",
+                    )
+                ],
+            ),
+            CVSection(
+                section=CVSectionKind.COMPETITIONS,
+                heading="Competitions",
+                entries=[
+                    CVEntry(
+                        entry_id="ent_cmpok1",
+                        section=CVSectionKind.COMPETITIONS,
+                        title=comp.event_name,
+                        subtitle=comp.placement,
+                        date_range="2026-03-10",
+                        source_entity_id=comp.id,
+                        selection_reason="verified_competition",
+                    )
+                ],
+            ),
+            CVSection(
+                section=CVSectionKind.PUBLICATIONS,
+                heading="Publications",
+                entries=[
+                    CVEntry(
+                        entry_id="ent_pubok1",
+                        section=CVSectionKind.PUBLICATIONS,
+                        title=pub.title,
+                        subtitle=pub.venue,
+                        date_range="2026",
+                        url=pub.doi_or_url,
+                        source_entity_id=pub.id,
+                        selection_reason="verified_publication",
+                    )
+                ],
+            ),
+        ]
+    )
+    rich_doc = doc.model_copy(update={"sections": merged_sections})
+    return {
+        "snap": snap,
+        "doc": doc,
+        "rich_snap": rich_snap,
+        "rich_doc": rich_doc,
+        "exp": exp,
+        "cert": cert,
+        "ach": ach,
+        "comp": comp,
+        "pub": pub,
+        "edu": edu,
+    }
+
+
+def test_group_abcd_positive_controls_all_cv_sections() -> None:
+    from careeros.cv.models import CVContentDocument
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    fx = _build_rich_grounding_fixtures()
+    rich_snap = fx["rich_snap"]
+    rich_doc = fx["rich_doc"]
+    assert isinstance(rich_snap, KnowledgeSnapshot)
+    assert isinstance(rich_doc, CVContentDocument)
+    ok_cv = run_claim_grounding_gate(rich_snap, cv_document=rich_doc)
+    assert ok_cv.status == QAGateStatus.PASS, ok_cv.finding_codes
+
+
+def test_group_a_project_repo_edu_skill_negative_controls() -> None:
+    from careeros.cv.models import CVBullet, CVContentDocument, CVEntry, CVSection, CVSectionKind
+    from careeros.knowledge.entities import RepositoryRecord
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    fx = _build_rich_grounding_fixtures()
+    rich_snap = fx["rich_snap"]
+    doc = fx["doc"]
+    assert isinstance(rich_snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+
     priv_repo = RepositoryRecord(
         id="repo_qapriv1",
         github_node_id="R_qapriv1",
@@ -671,170 +840,29 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
         created_at=_TS,
         updated_at=_TS,
     )
-    proj_pub = next(p for p in snap.projects if p.id == "proj_cvpub01")
-    proj_multi = proj_pub.model_copy(
-        update={"repo_ids": [*proj_pub.repo_ids, priv_repo.id, arch_repo.id]}
+    no_url_repo = RepositoryRecord(
+        id="repo_qanour1",
+        github_node_id="R_qanour1",
+        name="no-url-repo",
+        visibility="public",
+        default_branch="main",
+        url=None,
+        privacy_tier=PrivacyClassification.PUBLIC_APPROVED,
+        provenance=ProvenanceSource.GITHUB_API,
+        created_at=_TS,
+        updated_at=_TS,
     )
-
-    def _appr(aid: str, rec: object, tid: str, dest: PublicationDestination) -> ApprovalRecord:
-        from careeros.models.common import StrictBaseModel
-
-        assert isinstance(rec, StrictBaseModel)
-        return ApprovalRecord(
-            id=aid,
-            target_id=tid,
-            target_digest=record_content_digest(rec),
-            destination=dest,
-            decision="approved",
-            approved_at=_TS,
-            approver="owner",
-            provenance=ProvenanceSource.OWNER_MANUAL,
-            created_at=_TS,
-            updated_at=_TS,
-        )
-
-    rich_snap = snap.model_copy(
-        update={
-            "repositories": [*snap.repositories, priv_repo, arch_repo],
-            "projects": [proj_multi, *[p for p in snap.projects if p.id != proj_pub.id]],
-            "experiences": [exp],
-            "certifications": [cert],
-            "achievements": [ach],
-            "competitions": [comp],
-            "publications": [pub],
-            "approvals": [
-                *snap.approvals,
-                _appr("appr_qacvct1", cert, cert.id, PublicationDestination.PUBLIC_CV),
-                _appr("appr_qaptct1", cert, cert.id, PublicationDestination.PUBLIC_PORTFOLIO),
-                _appr("appr_qaptac1", ach, ach.id, PublicationDestination.PUBLIC_PORTFOLIO),
-                _appr("appr_qapted1", edu, edu.id, PublicationDestination.PUBLIC_PORTFOLIO),
-            ],
+    proj_pub = next(p for p in rich_snap.projects if p.id == "proj_cvpub01")
+    proj_neg = proj_pub.model_copy(
+        update={"repo_ids": [*proj_pub.repo_ids, priv_repo.id, arch_repo.id, no_url_repo.id]}
+    )
+    neg_snap = KnowledgeSnapshot.model_validate(
+        {
+            **rich_snap.model_dump(mode="python"),
+            "repositories": [*rich_snap.repositories, priv_repo, arch_repo, no_url_repo],
+            "projects": [proj_neg, *[p for p in rich_snap.projects if p.id != proj_pub.id]],
         }
     )
-
-    extra_sections = [
-        CVSection(
-            section=CVSectionKind.EXPERIENCE,
-            heading="Experience",
-            entries=[
-                CVEntry(
-                    entry_id="ent_expok1",
-                    section=CVSectionKind.EXPERIENCE,
-                    title=exp.role,
-                    subtitle=exp.organization,
-                    date_range="2025-06-01 - 2025-08-31",
-                    source_entity_id=exp.id,
-                    bullets=[
-                        CVBullet(
-                            bullet_id="bul_expok1",
-                            text="Built reproducible eval suite.",
-                            source_entity_id=exp.id,
-                            selection_reason="verified_experience",
-                        )
-                    ],
-                    selection_reason="verified_experience",
-                )
-            ],
-        ),
-        CVSection(
-            section=CVSectionKind.CERTIFICATIONS,
-            heading="Certifications",
-            entries=[
-                CVEntry(
-                    entry_id="ent_crtok1",
-                    section=CVSectionKind.CERTIFICATIONS,
-                    title=cert.title,
-                    subtitle=cert.issuer,
-                    date_range="2026-01-15",
-                    url=cert.verification_url,
-                    source_entity_id=cert.id,
-                    selection_reason="verified_certificate",
-                )
-            ],
-        ),
-        CVSection(
-            section=CVSectionKind.ACHIEVEMENTS,
-            heading="Achievements",
-            entries=[
-                CVEntry(
-                    entry_id="ent_achok1",
-                    section=CVSectionKind.ACHIEVEMENTS,
-                    title=ach.title,
-                    subtitle=ach.issuer,
-                    date_range="2026-05-01",
-                    description=ach.description,
-                    source_entity_id=ach.id,
-                    selection_reason="verified_achievement",
-                )
-            ],
-        ),
-        CVSection(
-            section=CVSectionKind.COMPETITIONS,
-            heading="Competitions",
-            entries=[
-                CVEntry(
-                    entry_id="ent_cmpok1",
-                    section=CVSectionKind.COMPETITIONS,
-                    title=comp.event_name,
-                    subtitle=comp.placement,
-                    date_range="2026-03-10",
-                    source_entity_id=comp.id,
-                    selection_reason="verified_competition",
-                )
-            ],
-        ),
-        CVSection(
-            section=CVSectionKind.PUBLICATIONS,
-            heading="Publications",
-            entries=[
-                CVEntry(
-                    entry_id="ent_pubok1",
-                    section=CVSectionKind.PUBLICATIONS,
-                    title=pub.title,
-                    subtitle=pub.venue,
-                    date_range="2026",
-                    url=pub.doi_or_url,
-                    source_entity_id=pub.id,
-                    selection_reason="verified_publication",
-                )
-            ],
-        ),
-    ]
-    rich_doc = doc.model_copy(update={"sections": [*doc.sections, *extra_sections]})
-    ok_cv = run_claim_grounding_gate(rich_snap, cv_document=rich_doc)
-    assert ok_cv.status == QAGateStatus.PASS
-
-    # Positive portfolio controls for certifications, achievements, and educations
-    ok_port = run_claim_grounding_gate(
-        rich_snap,
-        portfolio_content=PortfolioContent(
-            certifications=[
-                PortfolioCertification(
-                    id=cert.id,
-                    title=cert.title,
-                    issuer=cert.issuer,
-                    issue_date=cert.issue_date.isoformat(),
-                    verification_url=cert.verification_url,
-                )
-            ],
-            achievements=[
-                PortfolioAchievement(id=ach.id, title=ach.title, year=ach.achieved_date.year)
-            ],
-            educations=[
-                PortfolioEducation(
-                    id=edu.id,
-                    institution=edu.institution,
-                    program=edu.degree,
-                    date_range=f"{edu.start_date.year}–{edu.end_date.year}"
-                    if edu.end_date
-                    else f"{edu.start_date.year}–Present",
-                )
-            ],
-        ),
-    )
-    assert ok_port.status == QAGateStatus.PASS
-
-    # Tampered fields & wrong bullet source_entity_id fail closed
     bad_sections = [
         CVSection(
             section=CVSectionKind.PROJECTS,
@@ -854,7 +882,16 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
                         )
                     ],
                     selection_reason="test",
-                )
+                ),
+                CVEntry(
+                    entry_id="ent_prjurl",
+                    section=CVSectionKind.PROJECTS,
+                    title=proj_pub.title,
+                    description=proj_pub.summary,
+                    url="https://github.com/example-synth/private-repo",
+                    source_entity_id=proj_pub.id,
+                    selection_reason="test",
+                ),
             ],
         ),
         CVSection(
@@ -883,10 +920,51 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
                 )
             ],
         ),
+    ]
+    res = run_claim_grounding_gate(
+        neg_snap, cv_document=doc.model_copy(update={"sections": bad_sections})
+    )
+    assert res.status == QAGateStatus.FAIL
+    for code in ("cv_entry_source_missing", "cv_entry_url_ungrounded", "wrong_claim_subject"):
+        assert code in res.finding_codes
+
+
+def test_group_bcd_experience_cert_ach_comp_pub_negative_controls() -> None:
+    from careeros.cv.models import CVBullet, CVContentDocument, CVEntry, CVSection, CVSectionKind
+    from careeros.knowledge.entities import (
+        AchievementRecord,
+        CertificationRecord,
+        CompetitionRecord,
+        ExperienceRecord,
+        ResearchPublication,
+    )
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    fx = _build_rich_grounding_fixtures()
+    rich_snap = fx["rich_snap"]
+    doc = fx["doc"]
+    exp = fx["exp"]
+    cert = fx["cert"]
+    ach = fx["ach"]
+    comp = fx["comp"]
+    pub = fx["pub"]
+    assert isinstance(rich_snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+    assert isinstance(exp, ExperienceRecord) and isinstance(cert, CertificationRecord)
+    assert isinstance(ach, AchievementRecord) and isinstance(comp, CompetitionRecord)
+    assert isinstance(pub, ResearchPublication)
+
+    bad_sections = [
         CVSection(
             section=CVSectionKind.EXPERIENCE,
             heading="Experience",
             entries=[
+                CVEntry(
+                    entry_id="ent_expmiss",
+                    section=CVSectionKind.EXPERIENCE,
+                    title="Missing",
+                    source_entity_id="exp_missing",
+                    selection_reason="test",
+                ),
                 CVEntry(
                     entry_id="ent_expbad",
                     section=CVSectionKind.EXPERIENCE,
@@ -903,13 +981,20 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
                         )
                     ],
                     selection_reason="test",
-                )
+                ),
             ],
         ),
         CVSection(
             section=CVSectionKind.CERTIFICATIONS,
             heading="Certifications",
             entries=[
+                CVEntry(
+                    entry_id="ent_crtmiss",
+                    section=CVSectionKind.CERTIFICATIONS,
+                    title="Missing",
+                    source_entity_id="cert_missing",
+                    selection_reason="test",
+                ),
                 CVEntry(
                     entry_id="ent_crtbad",
                     section=CVSectionKind.CERTIFICATIONS,
@@ -919,13 +1004,20 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
                     url="https://evil.example/cert",
                     source_entity_id=cert.id,
                     selection_reason="test",
-                )
+                ),
             ],
         ),
         CVSection(
             section=CVSectionKind.ACHIEVEMENTS,
             heading="Achievements",
             entries=[
+                CVEntry(
+                    entry_id="ent_achmiss",
+                    section=CVSectionKind.ACHIEVEMENTS,
+                    title="Missing",
+                    source_entity_id="ach_missing",
+                    selection_reason="test",
+                ),
                 CVEntry(
                     entry_id="ent_achbad",
                     section=CVSectionKind.ACHIEVEMENTS,
@@ -935,13 +1027,20 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
                     description="Wrong desc",
                     source_entity_id=ach.id,
                     selection_reason="test",
-                )
+                ),
             ],
         ),
         CVSection(
             section=CVSectionKind.COMPETITIONS,
             heading="Competitions",
             entries=[
+                CVEntry(
+                    entry_id="ent_cmpmiss",
+                    section=CVSectionKind.COMPETITIONS,
+                    title="Missing",
+                    source_entity_id="comp_missing",
+                    selection_reason="test",
+                ),
                 CVEntry(
                     entry_id="ent_cmpbad",
                     section=CVSectionKind.COMPETITIONS,
@@ -950,13 +1049,20 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
                     date_range="2020-01-01",
                     source_entity_id=comp.id,
                     selection_reason="test",
-                )
+                ),
             ],
         ),
         CVSection(
             section=CVSectionKind.PUBLICATIONS,
             heading="Publications",
             entries=[
+                CVEntry(
+                    entry_id="ent_pubmiss",
+                    section=CVSectionKind.PUBLICATIONS,
+                    title="Missing",
+                    source_entity_id="pub_missing",
+                    selection_reason="test",
+                ),
                 CVEntry(
                     entry_id="ent_pubbad",
                     section=CVSectionKind.PUBLICATIONS,
@@ -966,7 +1072,7 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
                     url="https://evil.example/paper",
                     source_entity_id=pub.id,
                     selection_reason="test",
-                )
+                ),
             ],
         ),
     ]
@@ -980,11 +1086,91 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
         "cv_entry_field_mismatch",
         "cv_entry_url_ungrounded",
         "cv_bullet_text_ungrounded",
-        "wrong_claim_subject",
     ):
         assert code in bad_res.finding_codes
 
-    # Tampered portfolio cert/achievement/education fields and missing approvals
+    # Unapproved public CV certification fails closed
+    no_cert_appr = rich_snap.model_copy(
+        update={"approvals": [a for a in rich_snap.approvals if a.target_id != cert.id]}
+    )
+    cert_only_doc = doc.model_copy(
+        update={
+            "sections": [
+                CVSection(
+                    section=CVSectionKind.CERTIFICATIONS,
+                    heading="Certifications",
+                    entries=[
+                        CVEntry(
+                            entry_id="ent_crtnoap",
+                            section=CVSectionKind.CERTIFICATIONS,
+                            title=cert.title,
+                            subtitle=cert.issuer,
+                            date_range=cert.issue_date.isoformat(),
+                            url=cert.verification_url,
+                            source_entity_id=cert.id,
+                            selection_reason="test",
+                        )
+                    ],
+                )
+            ]
+        }
+    )
+    unappr = run_claim_grounding_gate(no_cert_appr, cv_document=cert_only_doc)
+    assert "unauthorized_public_cv_entry" in unappr.finding_codes
+
+
+def test_group_e_portfolio_positive_and_negative_controls() -> None:
+    from careeros.knowledge.entities import (
+        AchievementRecord,
+        CertificationRecord,
+        EducationRecord,
+    )
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+    from careeros.portfolio.models import (
+        PortfolioAchievement,
+        PortfolioCertification,
+        PortfolioEducation,
+    )
+
+    fx = _build_rich_grounding_fixtures()
+    snap = fx["snap"]
+    rich_snap = fx["rich_snap"]
+    cert = fx["cert"]
+    ach = fx["ach"]
+    edu = fx["edu"]
+    assert isinstance(snap, KnowledgeSnapshot) and isinstance(rich_snap, KnowledgeSnapshot)
+    assert isinstance(cert, CertificationRecord) and isinstance(ach, AchievementRecord)
+    assert isinstance(edu, EducationRecord)
+
+    ok_port = run_claim_grounding_gate(
+        rich_snap,
+        portfolio_content=PortfolioContent(
+            certifications=[
+                PortfolioCertification(
+                    id=cert.id,
+                    title=cert.title,
+                    issuer=cert.issuer,
+                    issue_date=cert.issue_date.isoformat(),
+                    verification_url=cert.verification_url,
+                )
+            ],
+            achievements=[
+                PortfolioAchievement(id=ach.id, title=ach.title, year=ach.achieved_date.year)
+            ],
+            educations=[
+                PortfolioEducation(
+                    id=edu.id,
+                    institution=edu.institution,
+                    program=edu.degree,
+                    date_range=f"{edu.start_date.year}–{edu.end_date.year}"
+                    if edu.end_date
+                    else f"{edu.start_date.year}–Present",
+                )
+            ],
+        ),
+    )
+    assert ok_port.status == QAGateStatus.PASS, ok_port.finding_codes
+
     bad_port = run_claim_grounding_gate(
         snap,
         portfolio_content=PortfolioContent(
@@ -1017,7 +1203,6 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
     ):
         assert code in bad_port.finding_codes
 
-    # Also test unapproved cert/achievement field mismatch when present in snapshot
     bad_port_present = run_claim_grounding_gate(
         rich_snap.model_copy(update={"approvals": snap.approvals}),
         portfolio_content=PortfolioContent(
@@ -1041,3 +1226,57 @@ def test_fix005_all_cv_sections_and_portfolio_entity_branches() -> None:
         "unsupported_portfolio_achievement",
     ):
         assert code in bad_port_present.finding_codes
+
+
+def test_group_f_final_cv_gate_schema_and_digest_branches(monkeypatch: object) -> None:
+    import pytest
+
+    import careeros.qa.grounding as grounding_mod
+    from careeros.cv.models import CVContentDocument
+    from careeros.errors import CVRenderingError
+    from careeros.knowledge.snapshot import KnowledgeSnapshot
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    snap, doc = _build_valid_public_cv()
+    assert isinstance(snap, KnowledgeSnapshot) and isinstance(doc, CVContentDocument)
+    orig_view = strip_to_renderer_safe(doc)
+
+    # Unvalidated invalid CVContentDocument fails closed with cv_document_schema_invalid
+    bad_doc = doc.model_copy(update={"audience": "invalid_audience"})
+    assert (
+        "cv_document_schema_invalid"
+        in run_final_cv_gate(snap, cv_document=bad_doc).finding_codes
+    )
+
+    # Unvalidated invalid RendererSafeCVDocument fails closed with cv_view_schema_invalid
+    bad_view = orig_view.model_copy(update={"content_digest": "not-a-sha"})
+    assert (
+        "cv_view_schema_invalid"
+        in run_final_cv_gate(snap, cv_document=doc, cv_view=bad_view).finding_codes
+    )
+
+    # Final content and projection digest mismatches + template load failure
+    _, res_sha = load_packaged_typst_template()
+    rr_bad = CVRenderResult(
+        status="rendered",
+        audience=doc.audience,
+        destination=doc.destination,
+        template_id="tmpl_ats_neutral_v1",
+        template_version="1.0.0",
+        template_digest=res_sha,
+        template_config_digest=CVTemplateConfig().template_digest(),
+        final_semantic_digest=doc.compute_semantic_digest(),
+        final_content_digest=_SHA_A,
+        final_projection_digest=_SHA_B,
+        rendered_at=_TS,
+    )
+    rr_res = run_final_cv_gate(snap, cv_document=doc, template=None, render_result=rr_bad)
+    assert "cv_final_content_digest_mismatch" in rr_res.finding_codes
+    assert "cv_final_projection_digest_mismatch" in rr_res.finding_codes
+
+    def _boom_tmpl() -> tuple[str, str]:
+        raise CVRenderingError("missing template")
+
+    monkeypatch.setattr(grounding_mod, "load_packaged_typst_template", _boom_tmpl)
+    tmpl_err = run_final_cv_gate(snap, cv_document=doc, render_result=rr_bad)
+    assert "cv_template_resource_digest_mismatch" in tmpl_err.finding_codes

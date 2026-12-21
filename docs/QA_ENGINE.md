@@ -2,7 +2,7 @@
 
 **Module:** `MOD-07` (`src/careeros/qa/`)
 **Task:** `T-701 Part 1` (Core privacy, grounding, artifact, and portfolio QA)
-**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #72` PASSED; `CI #73` FAILED at `b761d79`; `Prompt 014-A2b1` corrected `QA-F02`/`F06`/`F07` awaiting `CI #74`; `QA-F04`/`F05`/`F08`/`F10` OPEN)
+**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #74` at `548484f`: `375 passed, 1 failed`, `grounding.py` `83.57%`; `Prompt 014-A2b2` awaiting `CI #75`; `QA-F04`/`F05`/`F08`/`F10` OPEN)
 
 ---
 
@@ -55,7 +55,7 @@ It **must not**:
 - **`QA-F01` (Missing required CV artifacts):** `CLOUD-VERIFIED` (`CI #72`, `4f0c8d0`).
 - **`QA-F03` (DOCX page-count provenance):** `CLOUD-VERIFIED` (`CI #72`, `4f0c8d0`).
 - **`QA-F09` (Renderer-safe projection binding):** `CLOUD-VERIFIED` (`CI #72`, `4f0c8d0`).
-- **`QA-F02` (Authoritative CV/portfolio factual grounding):** `PARTIALLY CORRECTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2b1`: fixed `sk` mypy conflict, added bullet `source_entity_id` check & full 8-section CV / 5-entity portfolio tests; unused optional fields and full semantic normalization still audited separately).
-- **`QA-F06` (Trusted contact disclosure boundary):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2b1`: fail-closed `_resolve_authoritative_profile()` over `KnowledgeSnapshot.profiles`, separate trusted `owner_contact_policy`, `None` vs `set()` narrowing, per-surface isolation, wrapped inside `_safe_execute()`).
-- **`QA-F07` (Privacy scan-surface collision & bounds):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2b1`: pre-sort surface-count bound, sanitized collision location, reserved `cv.pdf.text`/`cv.docx.text`/`cv.renderer_safe`/`portfolio.content` protection).
+- **`QA-F02` (Authoritative CV/portfolio factual grounding):** `PARTIALLY CORRECTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2b2`: additive grounding fixtures preserving `cert_cv01` + independent Groups A–F tests; unused optional fields and full semantic normalization still tracked).
+- **`QA-F06` (Trusted contact disclosure boundary):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`CI #74`: `privacy.py` `97.83%`, `service.py` `98.84%`, all privacy/contact tests passed).
+- **`QA-F07` (Privacy scan-surface collision & bounds):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`CI #74`: all collision/bound tests passed).
 - **Remaining OPEN Release-Blocking Findings:** `QA-F04`, `QA-F05`, `QA-F08`, `QA-F10`.
