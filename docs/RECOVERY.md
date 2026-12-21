@@ -44,3 +44,9 @@ CareerOS uses **no paid recovery infrastructure**. All recovery relies on Git co
 | 28 | **Unavailable hosting provider** | `VERIFYING` HTTP 5xx/timeout | Retry poll; if persistent $\rightarrow$ `RECOVERY_REQUIRED` | Yes | 5x backoff | Keep `ReleaseManifest` | Site down externally | Alert owner | Retry `VERIFYING` when host recovers | Live HTTP `200` |
 | 29 | **Broken downloadable CV** | Live CV URL $\ne 200$ or SHA mismatch | Immediate `Job 11` rollback | Yes | 1 retry verify then rollback | `RecoveryRecord` | Restored to prior CV | Alert owner | Revert portfolio commit | Live CV `200` + SHA match |
 | 30 | **Failed rollback** | `Job 11` push or verify fails | Transition $\rightarrow$ `RECOVERY_REQUIRED` | No | Manual only | Preserve logs | Manual intervention needed | **Critical alert** | Owner manually reverts portfolio repo | Live site + CV verified |
+
+---
+
+## 3. State-Machine Recovery Enforcement (`T-702 Part 1` — `Prompt 015-A`)
+
+- `src/careeros/release/state_machine.py` enforces explicit `ManualRecoveryContext` (operator, incident reference, live HTTP `200` verification evidence) for `RECOVERY_REQUIRED -> RESTORED`, rejects illegal transitions out of terminal states (`VALIDATION_FAILED`, `REJECTED`, `SUPERSEDED`, `PUBLISHED`, `RESTORED`), and preserves immutable `CandidateApprovalBinding` digests across rollback and recovery transitions. Live `Job 11` recovery execution remains pending in later `T-702` prompts.

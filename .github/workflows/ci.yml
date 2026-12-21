@@ -165,6 +165,7 @@ jobs:
               "src/careeros/cv/",
               "src/careeros/portfolio/",
               "src/careeros/qa/",
+              "src/careeros/release/",
           )
           exempt = {
               "src/careeros/certificates/__init__.py",
@@ -176,6 +177,7 @@ jobs:
               "src/careeros/portfolio/__init__.py",
               "src/careeros/qa/__init__.py",
               "src/careeros/ranking/__init__.py",
+              "src/careeros/release/__init__.py",
               "src/careeros/vault/__init__.py",
           }
           required_cert_modules = {
@@ -234,6 +236,9 @@ jobs:
               "src/careeros/qa/privacy.py",
               "src/careeros/qa/service.py",
               "src/careeros/qa/synthetic.py",
+              "src/careeros/release/approval.py",
+              "src/careeros/release/models.py",
+              "src/careeros/release/state_machine.py",
           }
           norm_files = {k.replace("\\", "/"): v for k, v in files.items()}
           missing = sorted(m for m in required_cert_modules if m not in norm_files)
@@ -255,7 +260,7 @@ jobs:
         id: aggregate_coverage
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' && (steps.pytest_suite.outcome == 'success' || steps.pytest_suite.outcome == 'failure') }}
         run: |
-          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*,src/careeros/ranking/*,src/careeros/learning/*,src/careeros/cv/*,src/careeros/portfolio/*,src/careeros/qa/*" --precision=2 --fail-under=90
+          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*,src/careeros/ranking/*,src/careeros/learning/*,src/careeros/cv/*,src/careeros/portfolio/*,src/careeros/qa/*,src/careeros/release/*" --precision=2 --fail-under=90
 
       - name: Run installed package & CLI smoke tests outside src/
         id: cli_smoke

@@ -76,3 +76,10 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 * **Preventing Incorrect Success Records & Timeout Re-runs:** `PUBLISHED` is written to `Job 10` **only after** `VERIFYING` confirms live HTTP `200` and matching `cv_live_sha256`. Timeouts preserve `pending_candidate_release` so retries resume `DEPLOYING` without regenerating AI/CVs.
 * **Preventing Restoration of Withdrawn Private Data:** Rollback restores from `career-vault/releases/<id>/` snapshots that already passed `MOD-07` `PUBLIC_APPROVED` filtering, and re-runs `MOD-07` privacy scan on the revert diff.
 * **Non-Atomic Hosting Caveat:** Because third-party static hosts (GitHub Pages/Vercel/Cloudflare) may not guarantee atomic multi-file deployment across repositories, CareerOS **must verify** the target hosting provider's capabilities before enabling automated deployment. An unsupported deployment model must use a versioned release strategy (e.g., single-commit Git release + `VERIFYING` live check + `ROLLING_BACK` revert) or remain blocked.
+
+---
+
+## 4. Implementation Status (`T-702 Part 1` — `Prompt 015-A`)
+
+- **`src/careeros/release/` (`IMPLEMENTED — AWAITING HOSTED CI`):** Implements the 13-state `ReleaseState` lifecycle (`state_machine.py`) with duplicate-event idempotency, stale/concurrent revision rejection, monotonic UTC timestamps, explicit `ManualRecoveryContext`, and `OQ-07` manual-approval default; the 12-field `ReleaseManifestV2` (`models.py`) with `CandidateApprovalBinding` separated from mutable `DeploymentRecord`, canonical SHA-256 integrity, safe public asset path validation, and strict stage-dependent validation; and read-only `CandidatePreview` + fail-closed `ApprovalVerifierProtocol` boundary (`approval.py`).
+- **Boundaries:** Digest integrity does not establish issuer authenticity. Synthetic QA and approval evidence never authorize production publication (`release_ready=False`). Durable persistence, trusted cryptographic signing, atomic deployment, live HTTP verification, and recovery execution remain pending in later `T-702` prompts.

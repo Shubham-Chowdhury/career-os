@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), and **`T-701 Part 1`** (`CI #82` at `df94382`: `387 passed`, `95%` overall, `95.50%` aggregate, `31` locked packages) are **Cloud-Verified with synthetic fixtures**. **`T-701 Part 2`** (Hosted Playwright Browser QA, `Prompt 014-B1`) is **corrected and awaiting hosted Foundation CI, `CareerOS Browser Dependencies (Bootstrap)` (`browser_qa/package-lock.json`), and Chromium CI execution** (`TEST-015`–`TEST-017` pending). `CP-6` and `CP-7` are **PENDING**; `T-702` is **NOT STARTED**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. `release_ready=False` remains enforced. Zero modifications have been made to `Portfolio-v2`.
+> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), and **`T-701` Parts 1 & 2** (`CI #85` at `5fa6015`: `393 passed`, `96%` overall, `95.59%` aggregate, `browser.py` `99.26%`, `31` locked packages; Browser QA #1 verified on original commit `15aa259`, Chromium `161.0.8219.4`) are **Cloud-Verified with synthetic fixtures** (live production & manual review pending). **`T-702 Part 1`** (pure release contracts, 13-state machine, 12-field manifest & approval boundary, `Prompt 015-A`) is **implemented and awaiting hosted CI**. `T-702 Part 2`, `T-703`, `CP-6`, and `CP-7` are **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). `release_ready=False` remains enforced. Zero modifications have been made to `Portfolio-v2`.
 
 ---
 

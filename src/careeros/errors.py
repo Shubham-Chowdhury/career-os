@@ -194,3 +194,9 @@ class QAValidationError(CareerOSError):
     """Raised when QA contract construction, binding, or verification fails."""
 
     default_code = "QA_VALIDATION_ERROR"
+
+
+class ReleaseError(CareerOSError):
+    """Raised when release manifest, state-machine, or approval invariants fail."""
+
+    default_code = "RELEASE_ERROR"
