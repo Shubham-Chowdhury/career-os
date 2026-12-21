@@ -49,6 +49,7 @@ from careeros.qa.portfolio import (
     InventoryCompletenessProof,
     InventoryFreshnessPolicy,
     PublicCVProvenance,
+    TrustedPortfolioContext,
     run_inventory_completeness_gate,
     run_portfolio_qa_gate,
 )
@@ -246,6 +247,7 @@ def run_core_qa(
     owner_contact_policy: ContactDisclosurePolicy | None = None,
     authoritative_storage: VaultStorage | None = None,
     freshness_policy: InventoryFreshnessPolicy | None = None,
+    trusted_portfolio_context: TrustedPortfolioContext | None = None,
     evaluated_at: datetime | None = None,
 ) -> QAReport:
     """Execute all 7 core QA gates and emit a fail-closed, browser-pending QAReport."""
@@ -375,39 +377,111 @@ def run_core_qa(
             expected_template_resource_digest=candidate.expected_template_resource_digest,
         ),
     )
-    g_port = _safe_execute(
-        "qa_portfolio_authorization",
-        lambda: run_portfolio_qa_gate(
+    is_release_intent = candidate.intent != QACandidateIntent.SEMANTIC_PREVIEW
+
+    def _run_port() -> QAGateResult:
+        eff_baseline = candidate.portfolio_baseline
+        eff_current = candidate.portfolio_current_content
+        eff_source_rev = candidate.source_revision
+        eff_file_dig: str | None = None
+        if candidate.portfolio_content is not None and is_release_intent:
+            if trusted_portfolio_context is None:
+                return QAGateResult(
+                    gate_id="qa_portfolio_authorization",
+                    status=QAGateStatus.FAIL,
+                    severity=QASeverity.CRITICAL,
+                    finding_codes=["portfolio_trusted_context_missing"],
+                    findings=[
+                        QAFinding(
+                            code="portfolio_trusted_context_missing",
+                            severity=QASeverity.CRITICAL,
+                            location="portfolio.trusted_context",
+                            requirement_id="REQ-CON-006",
+                            detail=(
+                                "Trusted orchestration portfolio context is required for release."
+                            ),
+                        )
+                    ],
+                    requirement_ids=["REQ-CON-006", "REQ-CON-010"],
+                )
+            if (
+                eff_current is not None
+                and eff_current.compute_digest()
+                != trusted_portfolio_context.current_content.compute_digest()
+            ):
+                return QAGateResult(
+                    gate_id="qa_portfolio_authorization",
+                    status=QAGateStatus.FAIL,
+                    severity=QASeverity.CRITICAL,
+                    finding_codes=["portfolio_current_content_conflict"],
+                    findings=[
+                        QAFinding(
+                            code="portfolio_current_content_conflict",
+                            severity=QASeverity.CRITICAL,
+                            location="portfolio.current_content",
+                            requirement_id="REQ-CON-010",
+                            detail=(
+                                "Candidate current portfolio content differs from trusted state."
+                            ),
+                        )
+                    ],
+                    requirement_ids=["REQ-CON-006", "REQ-CON-010"],
+                )
+            eff_baseline = trusted_portfolio_context.baseline
+            eff_current = trusted_portfolio_context.current_content
+            eff_source_rev = trusted_portfolio_context.source_revision
+            eff_file_dig = trusted_portfolio_context.current_file_digest
+        return run_portfolio_qa_gate(
             candidate.snapshot,
             portfolio_content=candidate.portfolio_content,
             evaluation_date=candidate.evaluation_date,
             config=candidate.portfolio_config,
             manifest=candidate.portfolio_manifest,
-            baseline=candidate.portfolio_baseline,
+            baseline=eff_baseline,
             patch_plan=candidate.portfolio_patch_plan,
             change_plan=candidate.portfolio_change_plan,
-            current_portfolio_content=candidate.portfolio_current_content,
+            current_portfolio_content=eff_current,
+            trusted_current_file_digest=eff_file_dig,
             public_cv_pdf_bytes=candidate.public_cv_pdf_bytes,
             public_cv_provenance=candidate.public_cv_provenance,
-            expected_source_revision=candidate.source_revision,
+            expected_source_revision=eff_source_rev,
             owner_contact_policy=owner_contact_policy,
             caller_emails=candidate.allowed_public_emails,
             caller_phones=candidate.allowed_public_phones,
             restricted_canaries=candidate.restricted_canaries,
-            require_release_context=(candidate.intent != QACandidateIntent.SEMANTIC_PREVIEW),
-        ),
-    )
-    is_release_intent = candidate.intent != QACandidateIntent.SEMANTIC_PREVIEW
+            require_release_context=is_release_intent,
+        )
+
+    g_port = _safe_execute("qa_portfolio_authorization", _run_port)
 
     def _run_inv() -> QAGateResult:
         eff_evidence = candidate.inventory_evidence
         eff_vault_rev = candidate.expected_vault_revision
+        if is_release_intent and authoritative_storage is None:
+            return QAGateResult(
+                gate_id="qa_inventory_completeness",
+                status=QAGateStatus.FAIL,
+                severity=QASeverity.CRITICAL,
+                finding_codes=["inventory_authoritative_storage_missing"],
+                findings=[
+                    QAFinding(
+                        code="inventory_authoritative_storage_missing",
+                        severity=QASeverity.CRITICAL,
+                        location="inventory.vault",
+                        requirement_id="REQ-NFR-001",
+                        detail="Authoritative VaultStorage provider is required for release QA.",
+                    )
+                ],
+                requirement_ids=["REQ-NFR-001"],
+            )
         if authoritative_storage is not None:
             stored_bundle, stored_handle = authoritative_storage.load_bundle()
             if eff_evidence is not None and (
                 eff_evidence.revision_handle != stored_handle
                 or eff_evidence.bundle.knowledge.compute_digest()
                 != stored_bundle.knowledge.compute_digest()
+                or eff_evidence.bundle.compute_file_digests()
+                != stored_bundle.compute_file_digests()
             ):
                 return QAGateResult(
                     gate_id="qa_inventory_completeness",
@@ -421,17 +495,17 @@ def run_core_qa(
                             location="inventory.vault",
                             requirement_id="REQ-NFR-001",
                             detail=(
-                                "Candidate inventory evidence does not match authoritative "
-                                "storage."
+                                "Candidate inventory evidence does not match authoritative storage."
                             ),
                         )
                     ],
                     requirement_ids=["REQ-NFR-001"],
                 )
+            # Never trust candidate-supplied CollectionCycleSummary as authoritative proof
             eff_evidence = AuthoritativeInventoryEvidence(
                 bundle=stored_bundle,
                 revision_handle=stored_handle,
-                summary=(eff_evidence.summary if eff_evidence is not None else None),
+                summary=None,
             )
             eff_vault_rev = stored_handle.revision_id
         return run_inventory_completeness_gate(
@@ -442,7 +516,7 @@ def run_core_qa(
             expected_vault_revision=eff_vault_rev,
             freshness_policy=freshness_policy,
             require_authoritative_evidence=is_release_intent,
-            require_freshness_policy=(is_release_intent and authoritative_storage is not None),
+            require_freshness_policy=is_release_intent,
         )
 
     g_inv = _safe_execute("qa_inventory_completeness", _run_inv)

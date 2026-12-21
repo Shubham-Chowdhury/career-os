@@ -88,6 +88,19 @@ class InventoryFreshnessPolicy(StrictBaseModel):
     max_age_hours: StrictInt = Field(default=DEFAULT_RECONCILIATION_INTERVAL_HOURS, ge=1, le=720)
 
 
+class TrustedPortfolioContext(StrictBaseModel):
+    """Orchestration-supplied authoritative portfolio state (`FIX-006`).
+
+    Distinct from candidate-owned proposal fields; `current_file_digest` is the actual
+    managed-file byte digest, separate from canonical JSON content digests.
+    """
+
+    current_content: PortfolioContent
+    current_file_digest: Sha256Digest
+    baseline: BaselineSnapshot
+    source_revision: StrictStr = Field(min_length=1, max_length=128)
+
+
 class AuthoritativeInventoryEvidence(StrictBaseModel):
     """Persisted vault-backed collection evidence verifying inventory completeness (`QA-F05`)."""
 
@@ -441,6 +454,7 @@ def _validate_presentation_and_patch_context(
     patch_plan: CandidatePatchPlan | None,
     change_plan: ChangePlan | None = None,
     current_portfolio_content: PortfolioContent | None = None,
+    trusted_current_file_digest: str | None = None,
     expected_source_revision: str | None,
     require_release_context: bool,
 ) -> list[QAFinding]:
@@ -663,6 +677,20 @@ def _validate_presentation_and_patch_context(
                     "ChangePlan merged_digest does not match merged content.",
                     "REQ-CON-010",
                 )
+            if cur_sha is not None and change_plan.current_digest != cur_sha:
+                _add(
+                    "portfolio_change_plan_current_digest_mismatch",
+                    "portfolio.change_plan",
+                    "ChangePlan current_digest does not match authoritative current content.",
+                    "REQ-CON-010",
+                )
+            if change_plan.merged_digest != expected_content_sha:
+                _add(
+                    "portfolio_change_plan_merged_candidate_mismatch",
+                    "portfolio.change_plan",
+                    "ChangePlan merged_digest does not match candidate portfolio content.",
+                    "REQ-CON-010",
+                )
             if baseline is not None and change_plan.baseline_digest != baseline.content_digest:
                 _add(
                     "portfolio_change_plan_baseline_mismatch",
@@ -738,7 +766,21 @@ def _validate_presentation_and_patch_context(
                         "Patch operation omits expected_current_digest for existing content.",
                         "REQ-CON-010",
                     )
-                elif cur_sha is not None and op.expected_current_digest != cur_sha:
+                elif (
+                    trusted_current_file_digest is not None
+                    and op.expected_current_digest != trusted_current_file_digest
+                ):
+                    _add(
+                        "portfolio_patch_current_file_digest_mismatch",
+                        "portfolio.patch_plan.operations",
+                        "Patch expected_current_digest differs from actual managed-file digest.",
+                        "REQ-CON-010",
+                    )
+                elif (
+                    trusted_current_file_digest is None
+                    and cur_sha is not None
+                    and op.expected_current_digest != cur_sha
+                ):
                     _add(
                         "portfolio_patch_current_digest_mismatch",
                         "portfolio.patch_plan.operations",
@@ -759,6 +801,7 @@ def run_portfolio_qa_gate(
     patch_plan: CandidatePatchPlan | None = None,
     change_plan: ChangePlan | None = None,
     current_portfolio_content: PortfolioContent | None = None,
+    trusted_current_file_digest: str | None = None,
     public_cv_pdf_bytes: bytes | None = None,
     public_cv_provenance: PublicCVProvenance | None = None,
     expected_source_revision: str | None = None,
@@ -1006,6 +1049,7 @@ def run_portfolio_qa_gate(
             patch_plan=patch_plan,
             change_plan=change_plan,
             current_portfolio_content=current_portfolio_content,
+            trusted_current_file_digest=trusted_current_file_digest,
             expected_source_revision=expected_source_revision,
             require_release_context=require_release_context,
         )

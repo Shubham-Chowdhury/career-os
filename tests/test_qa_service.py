@@ -138,11 +138,9 @@ def test_fix002_intent_schema_combinations() -> None:
     port_ok = next(g for g in r_po_ok.gates if g.gate_id == "qa_portfolio_authorization")
     assert schema_ok.status == QAGateStatus.PASS
     assert art_ok.status == QAGateStatus.PASS
-    # PORTFOLIO_ONLY without release context MUST fail QA-F08 mandatory context checks
+    # PORTFOLIO_ONLY without trusted portfolio context MUST fail QA-F08 checks
     assert port_ok.status == QAGateStatus.FAIL
-    assert "portfolio_manifest_missing" in port_ok.finding_codes
-    assert "portfolio_baseline_missing" in port_ok.finding_codes
-    assert "portfolio_patch_plan_missing" in port_ok.finding_codes
+    assert "portfolio_trusted_context_missing" in port_ok.finding_codes
 
     # PORTFOLIO_ONLY with unexpected cv_template & resource digest fails (FIX-007)
     po_tmpl = po_ok.model_copy(
@@ -264,13 +262,14 @@ def test_qa_a2d_authoritative_storage_and_release_inventory() -> None:
     cand = build_synthetic_qa_candidate()
     rel_cand = cand.model_copy(update={"intent": QACandidateIntent.PORTFOLIO_ONLY})
 
-    # Release intent without authoritative storage or evidence MUST fail closed
+    # Release intent without authoritative storage MUST fail closed (even with candidate proof)
     r_miss = run_core_qa(rel_cand, owner_contact_policy=_POLICY, evaluated_at=_TS)
     inv_miss = next(g for g in r_miss.gates if g.gate_id == "qa_inventory_completeness")
     assert inv_miss.status == QAGateStatus.FAIL
-    assert "inventory_authoritative_evidence_missing" in inv_miss.finding_codes
+    assert "inventory_authoritative_storage_missing" in inv_miss.finding_codes
     assert r_miss.core_qa_passed is False
     assert r_miss.release_ready is False
+    assert r_miss.bindings.public_cv_provenance_verified is None
 
     # Valid authoritative InMemoryVaultStorage positive control passes inventory gate
     bundle = VaultStateBundle.build_validated(
@@ -295,9 +294,7 @@ def test_qa_a2d_authoritative_storage_and_release_inventory() -> None:
     )
     store = InMemoryVaultStorage()
     rev_handle = store.commit_bundle(bundle, expected_revision="0")
-    fresh_pol = InventoryFreshnessPolicy(
-        evaluation_time=_TS + timedelta(hours=1), max_age_hours=24
-    )
+    fresh_pol = InventoryFreshnessPolicy(evaluation_time=_TS + timedelta(hours=1), max_age_hours=24)
     r_ok = run_core_qa(
         rel_cand,
         owner_contact_policy=_POLICY,
@@ -307,6 +304,18 @@ def test_qa_a2d_authoritative_storage_and_release_inventory() -> None:
     )
     inv_ok = next(g for g in r_ok.gates if g.gate_id == "qa_inventory_completeness")
     assert inv_ok.status == QAGateStatus.PASS, inv_ok.finding_codes
+
+    # Release intent WITH storage but WITHOUT freshness_policy MUST fail closed
+    r_no_fp = run_core_qa(
+        rel_cand,
+        owner_contact_policy=_POLICY,
+        authoritative_storage=store,
+        freshness_policy=None,
+        evaluated_at=_TS,
+    )
+    inv_no_fp = next(g for g in r_no_fp.gates if g.gate_id == "qa_inventory_completeness")
+    assert inv_no_fp.status == QAGateStatus.FAIL
+    assert "inventory_freshness_policy_missing" in inv_no_fp.finding_codes
 
     # Forged candidate inventory_evidence conflicting with authoritative storage fails closed
     forged_ev = AuthoritativeInventoryEvidence(
@@ -323,3 +332,27 @@ def test_qa_a2d_authoritative_storage_and_release_inventory() -> None:
     inv_forg = next(g for g in r_forg.gates if g.gate_id == "qa_inventory_completeness")
     assert inv_forg.status == QAGateStatus.FAIL
     assert "inventory_storage_evidence_mismatch" in inv_forg.finding_codes
+
+    # Conflicting candidate portfolio_current_content vs trusted_portfolio_context fails closed
+    from careeros.portfolio.models import PortfolioContent
+    from careeros.portfolio.synthetic import build_synthetic_portfolio_baseline
+    from careeros.qa.portfolio import TrustedPortfolioContext
+
+    base = build_synthetic_portfolio_baseline()
+    t_ctx = TrustedPortfolioContext(
+        current_content=PortfolioContent(),
+        current_file_digest=f"sha256:{'c' * 64}",
+        baseline=base,
+        source_revision="rev_trusted_1",
+    )
+    r_port_conf = run_core_qa(
+        rel_cand.model_copy(update={"portfolio_current_content": cand.portfolio_content}),
+        owner_contact_policy=_POLICY,
+        authoritative_storage=store,
+        freshness_policy=fresh_pol,
+        trusted_portfolio_context=t_ctx,
+        evaluated_at=_TS,
+    )
+    port_conf = next(g for g in r_port_conf.gates if g.gate_id == "qa_portfolio_authorization")
+    assert port_conf.status == QAGateStatus.FAIL
+    assert "portfolio_current_content_conflict" in port_conf.finding_codes

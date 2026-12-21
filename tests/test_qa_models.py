@@ -183,9 +183,49 @@ def test_qa_f10_trusted_execution_verification_boundary() -> None:
 
     # Matching digest alone WITHOUT receipt or verifier fails closed
     ok_no_rec, errs_no_rec = verify_trusted_qa_report(
-        r_rel, expected_bindings=r_rel.bindings, execution_receipt=None, allow_synthetic=True
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=None,
+        expected_candidate_id="cand_001",
+        allow_synthetic=True,
     )
     assert not ok_no_rec and "missing_trusted_execution_receipt" in errs_no_rec
+
+    # Missing expected_candidate_id fails closed
+    ok_no_exp_cid, errs_no_exp_cid = verify_trusted_qa_report(
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=receipt,
+        receipt_verifier=ok_verifier,
+        expected_candidate_id=None,
+        allow_synthetic=True,
+    )
+    assert not ok_no_exp_cid and "missing_expected_candidate_id" in errs_no_exp_cid
+
+    # Missing receipt.candidate_id fails closed
+    no_cid_rec = receipt.model_copy(update={"candidate_id": None})
+    ok_no_rcid, errs_no_rcid = verify_trusted_qa_report(
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=no_cid_rec,
+        receipt_verifier=ok_verifier,
+        expected_candidate_id="cand_001",
+        allow_synthetic=True,
+    )
+    assert not ok_no_rcid and "missing_receipt_candidate_id" in errs_no_rcid
+
+    # Malformed receipt via model_copy fails closed with zero leaked canary
+    bad_rec_schema = receipt.model_copy(update={"verifier_kind": "CANARY_BAD_VERIFIER"})
+    ok_rschema, errs_rschema = verify_trusted_qa_report(
+        r_rel,
+        expected_bindings=r_rel.bindings,
+        execution_receipt=bad_rec_schema,
+        receipt_verifier=ok_verifier,
+        expected_candidate_id="cand_001",
+        allow_synthetic=True,
+    )
+    assert not ok_rschema and "execution_receipt_schema_invalid" in errs_rschema
+    assert "CANARY_BAD_VERIFIER" not in str(errs_rschema)
 
     # Receipt with matching digests WITHOUT trusted receipt_verifier fails closed
     ok_no_ver, errs_no_ver = verify_trusted_qa_report(

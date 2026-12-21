@@ -1015,18 +1015,21 @@ def test_qa_f08_change_plan_noop_and_duplicate_ops() -> None:
         patch_plan=bad_ready,
         change_plan=bad_cp,
         current_portfolio_content=cur_content,
+        trusted_current_file_digest=_SHA_A,
         expected_source_revision="rev_ok",
         require_release_context=True,
     )
     for code in (
         "portfolio_change_plan_digest_tampered",
         "portfolio_change_plan_merged_digest_tampered",
+        "portfolio_change_plan_current_digest_mismatch",
+        "portfolio_change_plan_merged_candidate_mismatch",
         "portfolio_change_plan_baseline_mismatch",
         "portfolio_change_plan_not_ready",
         "portfolio_patch_plan_digest_mismatch",
         "portfolio_patch_candidate_id_mismatch",
         "portfolio_patch_duplicate_operation",
         "portfolio_patch_content_length_mismatch",
-        "portfolio_patch_current_digest_mismatch",
+        "portfolio_patch_current_file_digest_mismatch",
     ):
         assert code in res_cp.finding_codes

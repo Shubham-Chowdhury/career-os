@@ -285,21 +285,33 @@ def verify_trusted_qa_report(
             errors.append("required_gate_not_passing")
             break
 
+    if not expected_candidate_id or not expected_candidate_id.strip():
+        errors.append("missing_expected_candidate_id")
+
     if execution_receipt is None:
         errors.append("missing_trusted_execution_receipt")
     else:
-        if execution_receipt.report_digest != validated.report_digest:
+        try:
+            validated_receipt = TrustedExecutionReceipt.model_validate(
+                execution_receipt.model_dump(mode="python", warnings="error")
+            )
+        except (ValidationError, PydanticSerializationError):
+            errors.append("execution_receipt_schema_invalid")
+            return False, sorted(set(errors))
+        if validated_receipt.report_digest != validated.report_digest:
             errors.append("execution_receipt_digest_mismatch")
-        if execution_receipt.snapshot_digest != expected_bindings.snapshot_digest:
+        if validated_receipt.snapshot_digest != expected_bindings.snapshot_digest:
             errors.append("execution_receipt_snapshot_mismatch")
-        if (
+        if not validated_receipt.candidate_id:
+            errors.append("missing_receipt_candidate_id")
+        elif (
             expected_candidate_id is not None
-            and execution_receipt.candidate_id != expected_candidate_id
+            and validated_receipt.candidate_id != expected_candidate_id
         ):
             errors.append("execution_receipt_candidate_mismatch")
         if not allow_synthetic and (
             validated.evidence_classification != "production"
-            or execution_receipt.evidence_classification != "production"
+            or validated_receipt.evidence_classification != "production"
         ):
             errors.append("synthetic_evidence_not_production_authorized")
         if receipt_verifier is None:
@@ -307,7 +319,7 @@ def verify_trusted_qa_report(
         else:
             try:
                 issuer_ok = receipt_verifier.verify_receipt(
-                    execution_receipt,
+                    validated_receipt,
                     expected_bindings=expected_bindings,
                     evidence_classification=validated.evidence_classification,
                 )

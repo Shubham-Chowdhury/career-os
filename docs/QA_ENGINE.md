@@ -2,7 +2,7 @@
 
 **Module:** `MOD-07` (`src/careeros/qa/`)
 **Task:** `T-701 Part 1` (Core privacy, grounding, artifact, and portfolio QA)
-**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #79` PASSED at `e4ae754`: `385 passed`, `95.49%` aggregate; `Prompt 014-A2d` awaiting `CI #80`)
+**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #80` failed 2 Ruff format lines only at `86ad31d`: `386 passed`, `95.56%` aggregate; `Prompt 014-A2d1` awaiting `CI #81`)
 
 ---
 
@@ -62,5 +62,21 @@ It **must not**:
 - **`QA-F08` (Mandatory portfolio release context):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`CI #77` verified mandatory context; `Prompt 014-A2c2` adds `ChangePlan` digest/status/candidate ID, duplicate-op, `no_op` equality, and content-byte-length verification).
 - **`QA-F05` (Authentic inventory completeness):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2c2`: `AuthoritativeInventoryEvidence` over persisted `VaultStateBundle`/`VaultRevisionHandle`/`CollectionCycleSummary`; rejects uninitialized, manual preview, partial, pending continuation, inaccessible repos, stale evidence, and tampered manifests).
 - **`QA-F10` (Trusted QA execution boundary):** `IMPLEMENTED — AWAITING HOSTED CLOUD VERIFICATION` (`Prompt 014-A2c2`: `TrustedExecutionReceipt` & `verify_trusted_qa_report()` separating digest integrity from execution authenticity; production cryptographic signing remains pending `T-702`).
-- **Implemented (`Prompt 014-A2d`, awaiting `CI #80`):** Mandatory `require_authoritative_evidence=True` for release intents in `run_core_qa()`, trusted `authoritative_storage: VaultStorage`, trusted `InventoryFreshnessPolicy` (overrides candidate time/age, rejects future checkpoints), `ReceiptVerifierProtocol` + `candidate_id` replay protection in `verify_trusted_qa_report()`, mandatory `change_plan`/`current_portfolio_content` when `require_release_context=True`, and `public_cv_provenance_verified` on `QAReportBindings`.
-- **Remaining:** `QA-F02` partially corrected (optional-field/semantic normalization audit pending); live cryptographic receipt issuer and production `VaultStorage` wiring remain pending `T-702`.
+- **Implemented (`Prompt 014-A2d1`, awaiting `CI #81`):** Mandatory `authoritative_storage: VaultStorage` for release intents (candidate `summary` excluded), unconditional `require_freshness_policy=is_release_intent`, mandatory `expected_candidate_id` + `receipt.candidate_id` + explicit `TrustedExecutionReceipt` revalidation, `TrustedPortfolioContext` (separating managed-file byte digest from canonical content digest) + `ChangePlan.current_digest`/`merged_digest` checks.
+- **Remaining:** Live cryptographic receipt issuer and production `VaultStorage`/`Portfolio-v2` wiring remain pending `T-702`.
+
+---
+
+## 6. `QA-F02` Residual Optional-Field Grounding Audit (`OPEN`)
+
+| Model | Field | Public Output | Existing Validation | Missing Grounding Requirement | Affects Output? |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `CVEntry` | `subtitle` (on `PROJECTS`/`SKILLS`) | CV PDF/DOCX | Checked on `EDUCATION`/`EXPERIENCE`/`CERTIFICATIONS`/`ACHIEVEMENTS`/`COMPETITIONS`/`PUBLICATIONS` | Require absent on `PROJECTS`/`SKILLS` | Yes (if populated) |
+| `CVEntry` | `date_range` (on `PROJECTS`/`SKILLS`) | CV PDF/DOCX | Checked on dated sections | Require absent on `PROJECTS`/`SKILLS` | Yes (if populated) |
+| `CVEntry` | `extra_urls` (non-`PROJECTS`) | CV PDF/DOCX | Checked on `PROJECTS` | Require empty on non-`PROJECTS` | Yes (if populated) |
+| `CVEntry` | `status_badge` | CV PDF/DOCX | Rendered if set | Bind deterministically to cert lifecycle | Yes (if populated) |
+| `PortfolioProject` | `image_ref`, `public_evidence_refs`, `category` | Portfolio JSON | Schema/safety checks | Bind against allowlisted asset manifest | Yes (if populated) |
+| `PortfolioCertification` | `status`, `category`, `display_order` | Portfolio JSON | Schema checks | Bind `status` to lifecycle assessment | Yes (if populated) |
+| `PortfolioSkill` | `proficiency_label`, `project_ids` | Portfolio JSON | Name/category/evidence checked | Bind `project_ids` to approved linked projects | Yes (if populated) |
+| `PortfolioAchievement` | `issuer_or_context`, `summary` | Portfolio JSON | `title`/`year` checked | Match `AchievementRecord.issuer`/`description` | Yes (if populated) |
+| `PortfolioContent` | `custom_sections` | Portfolio JSON | Schema checks | Explicit owner approval allowlist per key | Yes (if populated) |
