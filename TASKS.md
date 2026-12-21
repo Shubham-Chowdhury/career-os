@@ -54,7 +54,7 @@
 *Dependencies: `CP-4`, `CP-6`.*
 - [-] `T-701`: Implement `MOD-07` QA gates:
   - **Part 1 (Core Privacy, Grounding, Artifact & Portfolio QA):** [x] `HOSTED CI #82 VERIFIED (SYNTHETIC)` (`df94382`, `runs/50869303544`, `387 passed`, `95.50%` aggregate; live `T-702` receipt signing/storage and remaining grounding notes pending).
-  - **Part 2 (Hosted Playwright Visual, Mobile, A11y & Link QA):** `IMPLEMENTED — AWAITING HOSTED PACKAGE-LOCK BOOTSTRAP & CHROMIUM CI` (`Prompt 014-B`; `TEST-015`/`TEST-016`/`TEST-017` `PENDING` actual hosted Chromium execution).
+  - **Part 2 (Hosted Playwright Visual, Mobile, A11y & Link QA):** `CORRECTED — AWAITING HOSTED CI & BROWSER DEPENDENCY BOOTSTRAP` (`Prompt 014-B1`; `CI #83` `browser.py` `97.38%`, 1 test expectation fixed; `CareerOS Browser Dependencies (Bootstrap)` ready; `TEST-015`/`TEST-016`/`TEST-017` `PENDING` actual hosted Chromium execution).
 - [ ] `T-702`: Implement `MOD-08` release manifests, candidate preview, atomic deploy, and rollback manager.
 - [ ] `T-703`: Implement daily lightweight GitHub Actions check + 240-hour reconciliation + `workflow_dispatch` controls.
 - **Checkpoint `CP-7`:** Full end-to-end dry run (`preview` + simulated `publish` + simulated `rollback`) passes in CI.

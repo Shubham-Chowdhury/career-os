@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), and **`T-701 Part 1`** (`CI #82` at `df94382`: `387 passed`, `95%` overall, `95.50%` aggregate, `31` locked packages) are **Cloud-Verified with synthetic fixtures**. **`T-701 Part 2`** (Hosted Playwright Browser QA, `Prompt 014-B`) is **implemented and awaiting hosted `browser_qa/package-lock.json` bootstrap and Chromium CI execution**. `CP-6` and `CP-7` are **PENDING**; `T-702` is **NOT STARTED**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. `release_ready=False` remains enforced. Zero modifications have been made to `Portfolio-v2`.
+> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), and **`T-701 Part 1`** (`CI #82` at `df94382`: `387 passed`, `95%` overall, `95.50%` aggregate, `31` locked packages) are **Cloud-Verified with synthetic fixtures**. **`T-701 Part 2`** (Hosted Playwright Browser QA, `Prompt 014-B1`) is **corrected and awaiting hosted Foundation CI, `CareerOS Browser Dependencies (Bootstrap)` (`browser_qa/package-lock.json`), and Chromium CI execution** (`TEST-015`–`TEST-017` pending). `CP-6` and `CP-7` are **PENDING**; `T-702` is **NOT STARTED**; `OQ-05` is **PENDING OWNER CV TEMPLATE INPUT**. `release_ready=False` remains enforced. Zero modifications have been made to `Portfolio-v2`.
 
 ---
 

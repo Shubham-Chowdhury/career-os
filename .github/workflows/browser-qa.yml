@@ -23,6 +23,14 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Verify lockfiles exist and install locked Python dependencies
+        run: |
+          test -f requirements-build.lock
+          test -f requirements-ci.lock
+          python -m pip install --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-build-isolation --no-deps .
+
       - name: Set up Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -38,27 +46,76 @@ jobs:
           npm ci --ignore-scripts
           npx playwright install --with-deps chromium
 
-      - name: Start synthetic fixture server and run Playwright QA
+      - name: Start synthetic fixture server, run Playwright QA, and bind evidence
         run: |
           python -c '
-          import subprocess, sys
-          from careeros.qa.browser import start_synthetic_browser_fixture_server
+          import hashlib, json, os, subprocess, sys
+          from datetime import UTC, datetime
+          from pathlib import Path
+          from careeros.qa.browser import (
+              BrowserQABinding,
+              SYNTHETIC_PDF_SHA256,
+              build_browser_evidence_from_report,
+              render_synthetic_portfolio_html,
+              start_synthetic_browser_fixture_server,
+          )
+          out_dir = Path("browser_qa_artifacts")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          content_bytes = render_synthetic_portfolio_html(variant="valid").encode("utf-8")
+          content_digest = f"sha256:{hashlib.sha256(content_bytes).hexdigest()}"
           server, thread, url = start_synthetic_browser_fixture_server()
           try:
-              env = {"CAREEROS_FIXTURE_URL": url, "CAREEROS_BROWSER_QA_OUT": "browser_qa_artifacts"}
-              import os
-              full_env = {**os.environ, **env}
+              full_env = {
+                  **os.environ,
+                  "CAREEROS_FIXTURE_URL": url,
+                  "CAREEROS_BROWSER_QA_OUT": str(out_dir),
+                  "CAREEROS_EXPECTED_CV_SHA256": SYNTHETIC_PDF_SHA256,
+              }
               res = subprocess.run(
                   ["node", "browser_qa/run_playwright_qa.mjs"],
                   env=full_env,
                   timeout=300,
                   check=False,
               )
-              sys.exit(res.returncode)
+              if res.returncode != 0:
+                  sys.exit(res.returncode)
           finally:
               server.shutdown()
               server.server_close()
               thread.join(timeout=5)
+          report_path = out_dir / "browser_qa_report.json"
+          report = json.loads(report_path.read_text(encoding="utf-8"))
+          binding = BrowserQABinding(
+              candidate_id="cand_synth_browser_qa",
+              source_revision=os.environ.get("GITHUB_SHA", "local-unknown"),
+              content_digest=content_digest,
+              artifact_digest=SYNTHETIC_PDF_SHA256,
+              fixture_id="synth_portfolio_v1",
+              browser_version=str(report.get("browser_version", "")),
+              evaluated_at=datetime.now(UTC),
+              evidence_classification="synthetic",
+          )
+          evidence, gates, errors = build_browser_evidence_from_report(
+              report,
+              binding=binding,
+              expected_cv_sha256=SYNTHETIC_PDF_SHA256,
+              evaluation_time=datetime.now(UTC),
+              allow_synthetic=True,
+          )
+          bound_out = {
+              "evidence": evidence.model_dump(mode="json") if evidence else None,
+              "gates": [g.model_dump(mode="json") for g in gates],
+              "errors": errors,
+              "release_ready": False,
+          }
+          (out_dir / "browser_qa_bound_evidence.json").write_text(
+              json.dumps(bound_out, indent=2),
+              encoding="utf-8",
+          )
+          if errors:
+              print("Browser QA evidence verification failed:", errors, file=sys.stderr)
+              sys.exit(1)
+          print("Hosted synthetic Playwright QA evidence verified (release_ready=False).")
           '
 
       - name: Upload sanitized browser QA report and screenshots
@@ -69,4 +126,3 @@ jobs:
           path: browser_qa_artifacts/
           retention-days: 7
           if-no-files-found: ignore
-

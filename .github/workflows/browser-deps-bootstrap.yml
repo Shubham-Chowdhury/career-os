@@ -1,0 +1,91 @@
+name: CareerOS Browser Dependencies (Bootstrap)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap-browser-lock:
+    name: Generate Hosted npm Lockfile for Browser QA
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Generate package-lock.json without running install scripts
+        working-directory: browser_qa
+        run: |
+          npm install --package-lock-only --ignore-scripts
+
+      - name: Validate lockfile versions, registry sources, integrity and checksum
+        run: |
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = "browser_qa/package-lock.json";
+            const raw = fs.readFileSync(path);
+            const sha256 = crypto.createHash("sha256").update(raw).digest("hex").toUpperCase();
+            const lock = JSON.parse(raw.toString("utf8"));
+            if (lock.lockfileVersion < 2) {
+              throw new Error(`Unexpected lockfileVersion: ${lock.lockfileVersion}`);
+            }
+            const packages = lock.packages || {};
+            const rootDeps = packages[""]?.devDependencies || {};
+            const expectedRoot = { "axe-core": "4.14.1", playwright: "1.66.1" };
+            for (const [name, ver] of Object.entries(expectedRoot)) {
+              if (rootDeps[name] !== ver) {
+                throw new Error(`Root devDependency mismatch for ${name}: ${rootDeps[name]} !== ${ver}`);
+              }
+              const entry = packages[`node_modules/${name}`];
+              if (!entry || entry.version !== ver) {
+                throw new Error(`Locked version mismatch for ${name}: ${entry?.version} !== ${ver}`);
+              }
+            }
+            let count = 0;
+            for (const [key, pkg] of Object.entries(packages)) {
+              if (key === "") continue;
+              count += 1;
+              if (!pkg.resolved || !pkg.resolved.startsWith("https://registry.npmjs.org/")) {
+                throw new Error(`Unexpected registry URL for ${key}: ${pkg.resolved}`);
+              }
+              if (!pkg.integrity || !pkg.integrity.startsWith("sha512-")) {
+                throw new Error(`Missing sha512 integrity for ${key}`);
+              }
+            }
+            console.log(`Validated ${count} locked npm packages.`);
+            console.log(`SHA-256: ${sha256}`);
+            const summary = process.env.GITHUB_STEP_SUMMARY;
+            if (summary) {
+              fs.appendFileSync(
+                summary,
+                [
+                  "### Browser QA npm Lockfile Bootstrap",
+                  `- Packages validated: **${count}**`,
+                  `- \`playwright\`: \`1.66.1\``,
+                  `- \`axe-core\`: \`4.14.1\``,
+                  `- Registry: \`https://registry.npmjs.org/\` (all entries \`sha512-\` verified)`,
+                  `- SHA-256: \`${sha256}\``,
+                  "- Next step: download artifact `browser-qa-package-lock`, verify SHA-256, and commit as `browser_qa/package-lock.json`.",
+                ].join("\n") + "\n"
+              );
+            }
+          '
+
+      - name: Upload genuine package-lock.json artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: browser-qa-package-lock
+          path: browser_qa/package-lock.json
+          retention-days: 7
+          if-no-files-found: error

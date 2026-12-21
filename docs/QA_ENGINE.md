@@ -2,7 +2,7 @@
 
 **Module:** `MOD-07` (`src/careeros/qa/`)
 **Task:** `T-701 Part 1` (Core QA) & `T-701 Part 2` (Hosted Playwright Browser QA)
-**Status:** `T-701 Part 1` `HOSTED CI #82 VERIFIED (SYNTHETIC)` (`df94382`: `387 passed`, `95.50%` aggregate); `T-701 Part 2` `IMPLEMENTED — AWAITING HOSTED PACKAGE-LOCK BOOTSTRAP & CHROMIUM CI`
+**Status:** `T-701 Part 1` `HOSTED CI #82 VERIFIED (SYNTHETIC)` (`df94382`: `387 passed`, `95.50%` aggregate); `T-701 Part 2` `CORRECTED — AWAITING HOSTED CI & BROWSER DEPENDENCY BOOTSTRAP` (`Prompt 014-B1`)
 
 ---
 
@@ -84,9 +84,11 @@ It **must not**:
 
 ---
 
-## 7. Hosted Playwright Browser QA (`T-701 Part 2` — `Prompt 014-B`)
+## 7. Hosted Playwright Browser QA (`T-701 Part 2` — `Prompt 014-B1`)
 
-- **Harness:** `browser_qa/run_playwright_qa.mjs` runs headless Chromium across `desktop` (`1440x900`), `tablet` (`768x1024`), and `mobile` (`375x812`) with `reducedMotion: "reduce"`, `animations: "disabled"`, `axe-core` automated accessibility checks (`manual_review_required: true`), controlled `page.route` origin interception, `/cv/resume.pdf` byte/MIME/SHA-256 verification, and negative controls (`/negative/{overflow,broken-link,missing-image,a11y,unsafe-link,bad-cv}`).
-- **Workflow:** `.github/workflows/browser-qa.yml` (`workflow_dispatch`, `permissions: contents: read`, hash-verified Python lock install, Node 22, `retention-days: 7`). Fails cleanly until `browser_qa/package-lock.json` is generated and committed on hosted CI.
-- **Contracts:** `src/careeros/qa/browser.py` enforces strict `BrowserGateEvidence` digest/binding/freshness/classification checks (`synthetic` rejected for production) and exact-origin `validate_browser_url_policy()`.
+- **Dependencies & Bootstrap:** `browser_qa/package.json` pins exact `playwright` (`1.66.1`) and `axe-core` (`4.14.1`) for Node 22. `.github/workflows/browser-deps-bootstrap.yml` (`CareerOS Browser Dependencies (Bootstrap)`) generates a genuine `browser_qa/package-lock.json` via hosted `npm install --package-lock-only --ignore-scripts`, validates registry URLs and `sha512-` integrity, prints SHA-256 and package count, and uploads a 7-day artifact (no auto-commits to `main`).
+- **Harness:** `browser_qa/run_playwright_qa.mjs` runs headless Chromium across `desktop` (`1440x900`), `tablet` (`768x1024`), and `mobile` (`375x812`) with `reducedMotion: "reduce"`, `animations: "disabled"`, actual `browser.version()`, shared `inspectPageMetrics()` helper across positive and 6 negative controls (`/negative/{overflow,broken-link,missing-image,a11y,unsafe-link,bad-cv}`), real DOM alt/label/landmark/heading/focus/tap-target checks, `axe-core` (`manual_review_required: true`), exact-origin `page.route` interception, and `/cv/resume.pdf` byte/MIME/SHA-256 verification against `CAREEROS_EXPECTED_CV_SHA256`.
+- **Workflow & Evidence Binding:** `.github/workflows/browser-qa.yml` installs hash-verified Python lockfiles (`requirements-build.lock`, `requirements-ci.lock`, `--no-build-isolation --no-deps .`), runs `npm ci --ignore-scripts`, executes the harness, and validates the emitted JSON via `build_browser_evidence_from_report()` (`release_ready=False`).
+- **Contracts:** `src/careeros/qa/browser.py` enforces exact viewport matrix dimensions/uniqueness/completeness, non-contradictory `PASS` statuses, required screenshot & CV digests, placeholder browser-version rejection, freshness, and `synthetic` rejection for production.
+- **CI #83 Baseline & Status:** `a6d4a2b` (`runs/50874275878`) passed Ruff/mypy/locks/coverage (`browser.py` `97.38%`, `95.53%` aggregate) with 1 pytest assertion failure (`test_browser_url_policy_controls`), now fixed. `TEST-015`–`TEST-017` remain pending hosted bootstrap & Chromium CI.
 - **Remaining Limitations:** Numeric `proficiency` (1..5) to `proficiency_label` mapping, unverified portfolio `display_order` policy, lifecycle validation without authoritative `evaluation_date` on direct `run_claim_grounding_gate()` calls, live owner-approved assets & `custom_sections` authorization, live cryptographic `ReceiptVerifierProtocol` issuer, `VaultStorage` (`career-vault`) wiring, `Portfolio-v2` adapter integration, and `T-702`.

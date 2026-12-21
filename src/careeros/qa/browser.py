@@ -8,7 +8,7 @@ import ipaddress
 import json
 import threading
 from datetime import datetime
-from typing import Final, Literal
+from typing import Any, Final, Literal
 from urllib.parse import urlparse
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationError
@@ -28,9 +28,28 @@ VIEWPORT_MATRIX: Final[tuple[tuple[str, int, int], ...]] = (
     ("tablet", 768, 1024),
     ("mobile", 375, 812),
 )
+_VIEWPORT_SPEC: Final[dict[str, tuple[int, int]]] = {
+    name: (width, height) for name, width, height in VIEWPORT_MATRIX
+}
+REQUIRED_NEGATIVE_CONTROLS: Final[frozenset[str]] = frozenset(
+    {
+        "overflow_detected",
+        "broken_link_detected",
+        "missing_image_detected",
+        "a11y_defect_detected",
+        "unsafe_link_detected",
+        "bad_cv_detected",
+    }
+)
+_PLACEHOLDER_BROWSER_VERSIONS: Final[frozenset[str]] = frozenset(
+    {"", "chromium-playwright", "unknown"}
+)
 
 _ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"https"})
 _SYNTHETIC_PDF_BYTES: Final[bytes] = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
+SYNTHETIC_PDF_SHA256: Final[Sha256Digest] = (
+    f"sha256:{hashlib.sha256(_SYNTHETIC_PDF_BYTES).hexdigest()}"
+)
 
 
 class BrowserViewportResult(StrictBaseModel):
@@ -125,6 +144,39 @@ class BrowserGateEvidence(StrictBaseModel):
     result_digest: Sha256Digest
 
 
+def _has_visual_defect(viewports: list[BrowserViewportResult]) -> bool:
+    return any(
+        v.horizontal_overflow
+        or v.broken_images > 0
+        or v.clipped_primary
+        or v.missing_required_sections
+        for v in viewports
+    )
+
+
+def _has_a11y_defect(a11y: BrowserA11yResult) -> bool:
+    return (
+        a11y.violations_count > 0
+        or bool(a11y.violation_ids)
+        or a11y.missing_alt_images > 0
+        or a11y.missing_form_labels > 0
+        or a11y.missing_landmarks
+        or a11y.heading_skip_detected
+        or not a11y.keyboard_focus_visible
+        or a11y.tap_target_violations > 0
+    )
+
+
+def _has_link_defect(links: BrowserLinkResult) -> bool:
+    return (
+        links.broken_internal_links > 0
+        or links.unsafe_url_schemes > 0
+        or links.unexpected_external_requests > 0
+        or links.private_document_exposed
+        or not links.cv_download_ok
+    )
+
+
 def validate_browser_url_policy(
     raw_url: str,
     *,
@@ -195,6 +247,8 @@ def verify_browser_evidence(
     evaluation_time: datetime,
     max_age_hours: int = 24,
     allow_synthetic: bool = False,
+    expected_cv_sha256: Sha256Digest | None = None,
+    require_real_browser_version: bool = False,
 ) -> tuple[bool, list[str]]:
     """Independently verify browser QA evidence bindings, freshness, and gate outcomes."""
     if evidence is None:
@@ -230,6 +284,12 @@ def verify_browser_evidence(
         errors.append("browser_artifact_digest_mismatch")
     if b.fixture_id != expected_binding.fixture_id:
         errors.append("browser_fixture_id_mismatch")
+    if b.browser_version != expected_binding.browser_version:
+        errors.append("browser_version_mismatch")
+    if require_real_browser_version and b.browser_version.strip().lower() in (
+        _PLACEHOLDER_BROWSER_VERSIONS
+    ):
+        errors.append("browser_version_placeholder_rejected")
 
     elapsed = (evaluation_time - b.evaluated_at).total_seconds()
     if elapsed < 0:
@@ -240,9 +300,35 @@ def verify_browser_evidence(
     if not allow_synthetic and b.evidence_classification != "production":
         errors.append("synthetic_browser_evidence_not_production_authorized")
 
-    vp_names = {v.name for v in validated.viewports}
-    if not {"desktop", "tablet", "mobile"}.issubset(vp_names):
-        errors.append("browser_viewport_matrix_incomplete")
+    seen_names: set[str] = set()
+    matrix_invalid = len(validated.viewports) != len(VIEWPORT_MATRIX)
+    missing_measurement = False
+    for vp in validated.viewports:
+        if vp.name in seen_names:
+            matrix_invalid = True
+        seen_names.add(vp.name)
+        expected_dims = _VIEWPORT_SPEC.get(vp.name)
+        if expected_dims is None or (vp.width, vp.height) != expected_dims:
+            matrix_invalid = True
+        if vp.screenshot_sha256 is None:
+            missing_measurement = True
+    if seen_names != set(_VIEWPORT_SPEC) or matrix_invalid:
+        errors.append("browser_viewport_matrix_invalid")
+
+    if validated.links.cv_download_ok and validated.links.cv_sha256 is None:
+        missing_measurement = True
+    if missing_measurement:
+        errors.append("browser_missing_measurement")
+
+    if expected_cv_sha256 is not None and validated.links.cv_sha256 != expected_cv_sha256:
+        errors.append("browser_cv_digest_mismatch")
+
+    if (
+        (validated.visual_status == QAGateStatus.PASS and _has_visual_defect(validated.viewports))
+        or (validated.a11y_status == QAGateStatus.PASS and _has_a11y_defect(validated.a11y))
+        or (validated.links_status == QAGateStatus.PASS and _has_link_defect(validated.links))
+    ):
+        errors.append("browser_contradictory_pass_status")
 
     if (
         validated.visual_status != QAGateStatus.PASS
@@ -305,7 +391,12 @@ def build_browser_gate_results(
 
     a11y_findings: list[QAFinding] = []
     a = evidence.a11y
-    if a.violations_count > 0 or a.missing_alt_images > 0 or a.missing_form_labels > 0:
+    if (
+        a.violations_count > 0
+        or a.violation_ids
+        or a.missing_alt_images > 0
+        or a.missing_form_labels > 0
+    ):
         a11y_findings.append(
             QAFinding(
                 code="browser_a11y_violation",
@@ -400,6 +491,83 @@ def build_browser_gate_results(
             requirement_ids=["REQ-CON-006", "REQ-TST-001"],
         ),
     ]
+
+
+def build_browser_evidence_from_report(
+    report: dict[str, Any],
+    *,
+    binding: BrowserQABinding,
+    expected_cv_sha256: Sha256Digest | None = None,
+    evaluation_time: datetime | None = None,
+    allow_synthetic: bool = False,
+) -> tuple[BrowserGateEvidence | None, list[QAGateResult], list[str]]:
+    """Build and verify BrowserGateEvidence directly from Playwright JSON output."""
+    if not isinstance(report, dict):
+        return None, build_browser_gate_results(None), ["browser_report_malformed"]
+
+    raw_neg = report.get("negative_checks")
+    neg_errors: list[str] = []
+    if not isinstance(raw_neg, dict):
+        neg_errors.append("browser_negative_controls_missing")
+    else:
+        for key in sorted(REQUIRED_NEGATIVE_CONTROLS):
+            if raw_neg.get(key) is not True:
+                neg_errors.append(f"browser_negative_control_failed:{key}")
+
+    try:
+        viewports = [BrowserViewportResult.model_validate(v) for v in report.get("viewports", [])]
+        a11y = BrowserA11yResult.model_validate(report.get("a11y"))
+        links = BrowserLinkResult.model_validate(report.get("links"))
+    except (ValidationError, TypeError):
+        return (
+            None,
+            build_browser_gate_results(None),
+            sorted(set(["browser_report_schema_invalid", *neg_errors])),
+        )
+
+    if not a11y.manual_review_required:
+        neg_errors.append("browser_manual_a11y_review_flag_missing")
+
+    raw_ver = str(report.get("browser_version", ""))
+    raw_fixture = str(report.get("fixture_id", ""))
+    if raw_ver != binding.browser_version:
+        neg_errors.append("browser_report_version_mismatch")
+    if raw_fixture != binding.fixture_id:
+        neg_errors.append("browser_report_fixture_mismatch")
+
+    visual_status = QAGateStatus.FAIL if _has_visual_defect(viewports) else QAGateStatus.PASS
+    a11y_status = QAGateStatus.FAIL if _has_a11y_defect(a11y) else QAGateStatus.PASS
+    links_status = QAGateStatus.FAIL if _has_link_defect(links) else QAGateStatus.PASS
+
+    digest = compute_browser_result_digest(
+        binding=binding,
+        viewports=viewports,
+        a11y=a11y,
+        links=links,
+        visual_status=visual_status,
+        a11y_status=a11y_status,
+        links_status=links_status,
+    )
+    evidence = BrowserGateEvidence(
+        binding=binding,
+        viewports=viewports,
+        a11y=a11y,
+        links=links,
+        visual_status=visual_status,
+        a11y_status=a11y_status,
+        links_status=links_status,
+        result_digest=digest,
+    )
+    _, verify_errors = verify_browser_evidence(
+        evidence,
+        expected_binding=binding,
+        evaluation_time=evaluation_time or binding.evaluated_at,
+        allow_synthetic=allow_synthetic,
+        expected_cv_sha256=expected_cv_sha256,
+        require_real_browser_version=True,
+    )
+    all_errors = sorted(set([*verify_errors, *neg_errors]))
+    return evidence, build_browser_gate_results(evidence), all_errors
 
 
 def render_synthetic_portfolio_html(*, variant: str = "valid") -> str:
