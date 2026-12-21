@@ -215,6 +215,14 @@ def _build_parser() -> argparse.ArgumentParser:
     port_sub.add_parser("demo", help="Run a synthetic zero-network portfolio merge demo.")
     port_val = port_sub.add_parser("validate", help="Validate a portfolio content JSON file.")
     port_val.add_argument("--repo-root", required=True, help="Path to portfolio directory.")
+    port_val.add_argument(
+        "--allowed-cv-download-path",
+        default=None,
+        help=(
+            "Operator-approved relative PDF download path for public CV metadata "
+            "(validation only; never inferred from portfolio JSON)."
+        ),
+    )
     port_insp = port_sub.add_parser("inspect", help="Inspect portfolio adapter readiness.")
     port_insp.add_argument("--repo-root", required=True, help="Path to portfolio directory.")
 
@@ -527,7 +535,10 @@ def _handle_portfolio(args: argparse.Namespace) -> str:
         return json.dumps(manifest.model_dump(mode="json"), indent=2)
     if sub == "validate":
         content, digest = extract_portfolio_content(Path(args.repo_root))
-        valid, errs = validate_portfolio_content(content)
+        valid, errs = validate_portfolio_content(
+            content,
+            allowed_cv_download_path=args.allowed_cv_download_path,
+        )
         return json.dumps(
             {"status": "valid" if valid else "invalid", "digest": digest, "errors": errs},
             indent=2,

@@ -1440,3 +1440,61 @@ def test_group_b_c_d_extra_branch_coverage(tmp_path: Path) -> None:
             patch_plan=pp,
             change_plan=plan_ready.model_copy(update={"plan_digest": _SHA_B}),
         )
+
+
+def test_fix001_discovery_preserves_presentation_diagnostics(tmp_path: Path) -> None:
+    cfg = AdapterConfig(presentation_paths=["src/App.tsx"], max_content_bytes=1024)
+    base = build_synthetic_portfolio_baseline()
+
+    # A. Oversized presentation + missing content -> both diagnostics survive
+    d_miss = tmp_path / "pres_miss"
+    a_miss = d_miss / "src" / "App.tsx"
+    a_miss.parent.mkdir(parents=True)
+    a_miss.write_text("z" * 2048, encoding="utf-8")
+    m_miss = discover_portfolio_adapter(d_miss, cfg)
+    assert m_miss.status == AdapterStatus.MISSING_CONTENT_FILE
+    assert m_miss.issues == ["presentation_file_unreadable_or_oversized", "content_file_not_found"]
+
+    # B. Oversized presentation + valid content -> warning remains visible
+    d_valid = tmp_path / "pres_valid"
+    a_valid = d_valid / "src" / "App.tsx"
+    a_valid.parent.mkdir(parents=True)
+    a_valid.write_text("z" * 2048, encoding="utf-8")
+    c_valid = d_valid / DEFAULT_CONTENT_PATH
+    c_valid.parent.mkdir(parents=True)
+    c_valid.write_text(base.content.canonical_json(), encoding="utf-8")
+    m_valid = discover_portfolio_adapter(d_valid, cfg)
+    assert m_valid.status == AdapterStatus.READY
+    assert "presentation_file_unreadable_or_oversized" in m_valid.issues
+    assert "src/App.tsx" not in m_valid.presentation_digests
+
+    # C. Oversized presentation + invalid content -> both diagnostics survive
+    d_inv = tmp_path / "pres_invalid"
+    a_inv = d_inv / "src" / "App.tsx"
+    a_inv.parent.mkdir(parents=True)
+    a_inv.write_text("z" * 2048, encoding="utf-8")
+    c_inv = d_inv / DEFAULT_CONTENT_PATH
+    c_inv.parent.mkdir(parents=True)
+    c_inv.write_text(
+        f'{{"schema_version":"{PORTFOLIO_SCHEMA_VERSION}","projects":"bad"}}',
+        encoding="utf-8",
+    )
+    m_inv = discover_portfolio_adapter(d_inv, cfg)
+    assert m_inv.status == AdapterStatus.INVALID_CONTENT
+    assert m_inv.issues == [
+        "presentation_file_unreadable_or_oversized",
+        "content_schema_validation_failed",
+    ]
+
+    # D. Normal valid content + valid presentation -> ready with presentation digest
+    d_ok = tmp_path / "pres_ok"
+    a_ok = d_ok / "src" / "App.tsx"
+    a_ok.parent.mkdir(parents=True)
+    a_ok.write_text("export default function App() { return null; }", encoding="utf-8")
+    c_ok = d_ok / DEFAULT_CONTENT_PATH
+    c_ok.parent.mkdir(parents=True)
+    c_ok.write_text(base.content.canonical_json(), encoding="utf-8")
+    m_ok = discover_portfolio_adapter(d_ok, cfg)
+    assert m_ok.status == AdapterStatus.READY
+    assert m_ok.issues == []
+    assert "src/App.tsx" in m_ok.presentation_digests

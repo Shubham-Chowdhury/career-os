@@ -20,6 +20,7 @@ from careeros.portfolio.discovery import discover_portfolio_adapter, extract_por
 from careeros.portfolio.merge import plan_three_way_changes
 from careeros.portfolio.models import (
     DEFAULT_CONTENT_PATH,
+    DEFAULT_PUBLIC_CV_PATH,
     AdapterConfig,
     AdapterStatus,
     PortfolioContent,
@@ -308,13 +309,111 @@ def test_group_j_cli_portfolio_commands(tmp_path: Path) -> None:
     )
     assert json.loads(out_i.getvalue())["status"] == "ready"
 
+    # A. Valid portfolio with public CV metadata + exact matching allowlist -> valid
     out_v, err_v = StringIO(), StringIO()
     assert (
         cli_main(
-            ["portfolio", "validate", "--repo-root", str(repo_dir)],
+            [
+                "portfolio",
+                "validate",
+                "--repo-root",
+                str(repo_dir),
+                "--allowed-cv-download-path",
+                DEFAULT_PUBLIC_CV_PATH,
+            ],
             stdout=out_v,
             stderr=err_v,
         )
         == 0
     )
     assert json.loads(out_v.getvalue())["status"] == "valid"
+
+    # B. Same portfolio without allowlist -> invalid (fail-closed)
+    out_na, err_na = StringIO(), StringIO()
+    assert (
+        cli_main(
+            ["portfolio", "validate", "--repo-root", str(repo_dir)],
+            stdout=out_na,
+            stderr=err_na,
+        )
+        == 0
+    )
+    na_res = json.loads(out_na.getvalue())
+    assert na_res["status"] == "invalid"
+    assert "unsafe_public_cv_path" in na_res["errors"]
+
+    # C. Same portfolio with mismatching allowlist -> invalid
+    out_mm, err_mm = StringIO(), StringIO()
+    assert (
+        cli_main(
+            [
+                "portfolio",
+                "validate",
+                "--repo-root",
+                str(repo_dir),
+                "--allowed-cv-download-path",
+                "public/cv/other.pdf",
+            ],
+            stdout=out_mm,
+            stderr=err_mm,
+        )
+        == 0
+    )
+    mm_res = json.loads(out_mm.getvalue())
+    assert mm_res["status"] == "invalid"
+    assert "unsafe_public_cv_path" in mm_res["errors"]
+
+    # D. Portfolio without public CV metadata and without allowlist -> valid
+    no_cv_dir = tmp_path / "cli_no_cv"
+    nc_file = no_cv_dir / DEFAULT_CONTENT_PATH
+    nc_file.parent.mkdir(parents=True)
+    nc_file.write_text(
+        build_synthetic_portfolio_baseline()
+        .content.model_copy(update={"public_cv": None})
+        .canonical_json(),
+        encoding="utf-8",
+    )
+    out_nc, err_nc = StringIO(), StringIO()
+    assert (
+        cli_main(
+            ["portfolio", "validate", "--repo-root", str(no_cv_dir)],
+            stdout=out_nc,
+            stderr=err_nc,
+        )
+        == 0
+    )
+    assert json.loads(out_nc.getvalue())["status"] == "valid"
+
+    # E. Unsafe path cannot be authorized by passing the same unsafe value as allowlist
+    unsafe_dir = tmp_path / "cli_unsafe_cv"
+    uf_file = unsafe_dir / DEFAULT_CONTENT_PATH
+    uf_file.parent.mkdir(parents=True)
+    uf_content = build_synthetic_portfolio_baseline().content.model_copy(
+        update={
+            "public_cv": PortfolioPublicCV(
+                artifact_id="cvpub_u01",
+                download_path="../evil.pdf",
+                sha256=f"sha256:{'a' * 64}",
+            )
+        }
+    )
+    uf_file.write_text(uf_content.canonical_json(), encoding="utf-8")
+    out_uf, err_uf = StringIO(), StringIO()
+    assert (
+        cli_main(
+            [
+                "portfolio",
+                "validate",
+                "--repo-root",
+                str(unsafe_dir),
+                "--allowed-cv-download-path",
+                "../evil.pdf",
+            ],
+            stdout=out_uf,
+            stderr=err_uf,
+        )
+        == 0
+    )
+    uf_res = json.loads(out_uf.getvalue())
+    assert uf_res["status"] == "invalid"
+    assert "unsafe_public_cv_path" in uf_res["errors"]

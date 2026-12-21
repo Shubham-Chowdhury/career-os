@@ -106,7 +106,7 @@ def discover_portfolio_adapter(
             return AdapterManifest(
                 adapter_id=cfg.adapter_id,
                 status=AdapterStatus.INVALID_CONTENT,
-                issues=["presentation_path_is_symlink"],
+                issues=[*issues, "presentation_path_is_symlink"],
             )
         if p_full.is_file():
             try:
@@ -121,7 +121,7 @@ def discover_portfolio_adapter(
             status=AdapterStatus.INVALID_CONTENT,
             content_path=cfg.content_path,
             presentation_digests=presentation_digests,
-            issues=["content_file_is_symlink"],
+            issues=[*issues, "content_file_is_symlink"],
         )
 
     if not content_file.is_file():
@@ -133,6 +133,7 @@ def discover_portfolio_adapter(
                 framework_detected="react_vite_hardcoded_tsx",
                 presentation_digests=presentation_digests,
                 issues=[
+                    *issues,
                     "hardcoded_tsx_component_detected",
                     "owner_approved_content_decoupling_required",
                 ],
@@ -151,14 +152,14 @@ def discover_portfolio_adapter(
                 adapter_id=cfg.adapter_id,
                 status=AdapterStatus.MOVED_CONTENT_FILE,
                 presentation_digests=presentation_digests,
-                issues=[f"content_file_moved:{moved_hits[0]}"],
+                issues=[*issues, f"content_file_moved:{moved_hits[0]}"],
             )
         return AdapterManifest(
             adapter_id=cfg.adapter_id,
             status=AdapterStatus.MISSING_CONTENT_FILE,
             content_path=cfg.content_path,
             presentation_digests=presentation_digests,
-            issues=["content_file_not_found"],
+            issues=[*issues, "content_file_not_found"],
         )
 
     try:
@@ -171,7 +172,7 @@ def discover_portfolio_adapter(
             status=AdapterStatus.INVALID_CONTENT,
             content_path=cfg.content_path,
             presentation_digests=presentation_digests,
-            issues=["content_json_invalid_or_oversized"],
+            issues=[*issues, "content_json_invalid_or_oversized"],
         )
     except (OSError, UnicodeDecodeError):
         return AdapterManifest(
@@ -179,7 +180,7 @@ def discover_portfolio_adapter(
             status=AdapterStatus.INVALID_CONTENT,
             content_path=cfg.content_path,
             presentation_digests=presentation_digests,
-            issues=["content_file_unreadable"],
+            issues=[*issues, "content_file_unreadable"],
         )
 
     schema_ver = parsed.get("schema_version")
@@ -189,7 +190,7 @@ def discover_portfolio_adapter(
             status=AdapterStatus.CONTRACT_CHANGED,
             content_path=cfg.content_path,
             presentation_digests=presentation_digests,
-            issues=["unsupported_schema_version"],
+            issues=[*issues, "unsupported_schema_version"],
         )
 
     try:
@@ -200,7 +201,7 @@ def discover_portfolio_adapter(
             status=AdapterStatus.INVALID_CONTENT,
             content_path=cfg.content_path,
             presentation_digests=presentation_digests,
-            issues=["content_schema_validation_failed"],
+            issues=[*issues, "content_schema_validation_failed"],
         )
 
     detected_fw = (
