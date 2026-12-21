@@ -1244,8 +1244,7 @@ def test_group_f_final_cv_gate_schema_and_digest_branches(monkeypatch: object) -
     # Unvalidated invalid CVContentDocument fails closed with cv_document_schema_invalid
     bad_doc = doc.model_copy(update={"audience": "invalid_audience"})
     assert (
-        "cv_document_schema_invalid"
-        in run_final_cv_gate(snap, cv_document=bad_doc).finding_codes
+        "cv_document_schema_invalid" in run_final_cv_gate(snap, cv_document=bad_doc).finding_codes
     )
 
     # Unvalidated invalid RendererSafeCVDocument fails closed with cv_view_schema_invalid
