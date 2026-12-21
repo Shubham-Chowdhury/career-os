@@ -1443,26 +1443,33 @@ def test_group_b_c_d_extra_branch_coverage(tmp_path: Path) -> None:
 
 
 def test_fix001_discovery_preserves_presentation_diagnostics(tmp_path: Path) -> None:
-    cfg = AdapterConfig(presentation_paths=["src/App.tsx"], max_content_bytes=1024)
     base = build_synthetic_portfolio_baseline()
+    valid_json = base.content.canonical_json()
+    valid_size = len(valid_json.encode("utf-8"))
+    byte_limit = max(1024, valid_size)
+    cfg = AdapterConfig(presentation_paths=["src/App.tsx"], max_content_bytes=byte_limit)
+    oversized_presentation = "z" * (byte_limit + 1)
+
+    assert len(valid_json.encode("utf-8")) <= cfg.max_content_bytes
+    assert len(oversized_presentation.encode("utf-8")) > cfg.max_content_bytes
 
     # A. Oversized presentation + missing content -> both diagnostics survive
     d_miss = tmp_path / "pres_miss"
     a_miss = d_miss / "src" / "App.tsx"
     a_miss.parent.mkdir(parents=True)
-    a_miss.write_text("z" * 2048, encoding="utf-8")
+    a_miss.write_text(oversized_presentation, encoding="utf-8")
     m_miss = discover_portfolio_adapter(d_miss, cfg)
     assert m_miss.status == AdapterStatus.MISSING_CONTENT_FILE
     assert m_miss.issues == ["presentation_file_unreadable_or_oversized", "content_file_not_found"]
 
-    # B. Oversized presentation + valid content -> warning remains visible
+    # B. Oversized presentation + valid bounded content -> warning remains visible
     d_valid = tmp_path / "pres_valid"
     a_valid = d_valid / "src" / "App.tsx"
     a_valid.parent.mkdir(parents=True)
-    a_valid.write_text("z" * 2048, encoding="utf-8")
+    a_valid.write_text(oversized_presentation, encoding="utf-8")
     c_valid = d_valid / DEFAULT_CONTENT_PATH
     c_valid.parent.mkdir(parents=True)
-    c_valid.write_text(base.content.canonical_json(), encoding="utf-8")
+    c_valid.write_text(valid_json, encoding="utf-8")
     m_valid = discover_portfolio_adapter(d_valid, cfg)
     assert m_valid.status == AdapterStatus.READY
     assert "presentation_file_unreadable_or_oversized" in m_valid.issues
@@ -1472,7 +1479,7 @@ def test_fix001_discovery_preserves_presentation_diagnostics(tmp_path: Path) -> 
     d_inv = tmp_path / "pres_invalid"
     a_inv = d_inv / "src" / "App.tsx"
     a_inv.parent.mkdir(parents=True)
-    a_inv.write_text("z" * 2048, encoding="utf-8")
+    a_inv.write_text(oversized_presentation, encoding="utf-8")
     c_inv = d_inv / DEFAULT_CONTENT_PATH
     c_inv.parent.mkdir(parents=True)
     c_inv.write_text(
@@ -1493,8 +1500,25 @@ def test_fix001_discovery_preserves_presentation_diagnostics(tmp_path: Path) -> 
     a_ok.write_text("export default function App() { return null; }", encoding="utf-8")
     c_ok = d_ok / DEFAULT_CONTENT_PATH
     c_ok.parent.mkdir(parents=True)
-    c_ok.write_text(base.content.canonical_json(), encoding="utf-8")
+    c_ok.write_text(valid_json, encoding="utf-8")
     m_ok = discover_portfolio_adapter(d_ok, cfg)
     assert m_ok.status == AdapterStatus.READY
     assert m_ok.issues == []
     assert "src/App.tsx" in m_ok.presentation_digests
+
+    # E. Oversized valid JSON + oversized presentation -> both diagnostics preserved
+    oversized_json = valid_json + (" " * (byte_limit - valid_size + 1))
+    assert len(oversized_json.encode("utf-8")) > cfg.max_content_bytes
+    d_big = tmp_path / "pres_big_json"
+    a_big = d_big / "src" / "App.tsx"
+    a_big.parent.mkdir(parents=True)
+    a_big.write_text(oversized_presentation, encoding="utf-8")
+    c_big = d_big / DEFAULT_CONTENT_PATH
+    c_big.parent.mkdir(parents=True)
+    c_big.write_text(oversized_json, encoding="utf-8")
+    m_big = discover_portfolio_adapter(d_big, cfg)
+    assert m_big.status == AdapterStatus.INVALID_CONTENT
+    assert m_big.issues == [
+        "presentation_file_unreadable_or_oversized",
+        "content_json_invalid_or_oversized",
+    ]

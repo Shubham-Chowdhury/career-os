@@ -47,7 +47,7 @@
 - [x] `T-601`: Implement CV Generator (`MOD-06A`):
   - **Part 1 (Content Generation, Privacy, Tailoring, Budget, Semantic Diff):** [x] `CLOUD VERIFIED` (`CI #54`, `d9a4ba1`, `runs/50650169874`, `276 passed`, `95.21%` protected coverage, CV modules `95.10%`–`100.00%`).
   - **Part 2 (Typst PDF & `python-docx` Rendering & Validation):** [x] `CLOUD VERIFIED` (`CI #59`, `c398abe`, `runs/50675135050`, `290 passed`, `95.40%` protected aggregate, rendering modules `95.25%`–`100.00%`; `OQ-05`: `PENDING OWNER CV TEMPLATE INPUT`).
-- [-] `T-602`: Implement content-only Portfolio Adapter (`MOD-06B`): `IMPLEMENTED — AWAITING FINAL HOSTED CLOUD VERIFICATION` (`Prompt 013-E` resolved the 2 remaining CI #64 pytest failures; all module coverage gates `>= 91.98%` passed in CI #64; zero modifications to `Portfolio-v2`).
+- [-] `T-602`: Implement content-only Portfolio Adapter (`MOD-06B`): `IMPLEMENTED — AWAITING FINAL HOSTED CLOUD VERIFICATION` (`Prompt 013-F` corrected the sole CI #65 fixture size boundary in `test_fix001_discovery_preserves_presentation_diagnostics` and added Scenario E; all module coverage gates `>= 91.98%` passed in CI #65; zero `src/` or `Portfolio-v2` changes).
 - [ ] **Checkpoint `CP-6`:** **PENDING** — Awaiting hosted CI verification for `T-602` (`MOD-06B`), owner-approved portfolio decoupling migration, and Playwright visual verification (`TEST-015`).
 
 ## Phase 7 — Quality Assurance, Automation & Release Recovery (`MOD-07`, `MOD-08`)
