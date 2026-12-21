@@ -118,6 +118,7 @@ flowchart TB
 | **Dependency Compromise** | Pin `career-os` dependencies with hashes (`pip` hash-checking / lockfile) and Dependabot/audit in CI. |
 | **Credential Leakage** | Job-level secret scoping (e.g., `Job 2` never sees Gemini/Deploy keys); `MOD-07` entropy/regex secret scan before any commit. |
 | **Untrusted Workflow Artifacts** | Verify SHA-256 digests against `release_manifest.json` before `Job 9` consumes artifacts from earlier jobs. |
+| **Browser QA Origin & SSRF Isolation (`T-701 Part 2`)** | Loopback fixture server bound strictly to `127.0.0.1:0`, `page.route` blocks unexpected external origins, `validate_browser_url_policy()` enforces exact-origin HTTPS (allowing loopback HTTP only when explicitly matched), rejects credentials/private IPs/unsafe schemes, and `verify_browser_evidence()` rejects `synthetic` evidence for production. |
 | **Insecure Pull Request Execution** | Never use `pull_request_target` with untrusted forks; workflows run on `pull_request` without secrets or via `workflow_dispatch` on `main`. |
 | **Excessive Write Permissions** | `permissions: contents: read` default at workflow top-level; grant `contents: write` only to `Job 9`, `Job 10`, and `Job 11`. |
 | **Unapproved Public Disclosure** | `MOD-07` privacy gate blocks any `PRIVATE`/`CONFIDENTIAL`/`RESTRICTED`/`UNKNOWN` field or portfolio layout diff from reaching `Job 9`. |

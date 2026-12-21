@@ -1,8 +1,8 @@
 # Core Quality Assurance Engine (`docs/QA_ENGINE.md`)
 
 **Module:** `MOD-07` (`src/careeros/qa/`)
-**Task:** `T-701 Part 1` (Core privacy, grounding, artifact, and portfolio QA)
-**Status:** `HARDENING IN PROGRESS — AWAITING HOSTED CLOUD VERIFICATION` (`CI #81` PASSED at `bd56809`: `386 passed`, `95.53%` aggregate; `Prompt 014-A2e` awaiting `CI #82`)
+**Task:** `T-701 Part 1` (Core QA) & `T-701 Part 2` (Hosted Playwright Browser QA)
+**Status:** `T-701 Part 1` `HOSTED CI #82 VERIFIED (SYNTHETIC)` (`df94382`: `387 passed`, `95.50%` aggregate); `T-701 Part 2` `IMPLEMENTED — AWAITING HOSTED PACKAGE-LOCK BOOTSTRAP & CHROMIUM CI`
 
 ---
 
@@ -29,6 +29,7 @@ It **must not**:
 | `artifacts.py` | `QA-004`: actual PDF/DOCX byte integrity, SHA-256 verification, page-count verification, and parity |
 | `portfolio.py` | `QA-005`–`QA-007`: retained portfolio authorization, presentation/patch scope, and inventory completeness |
 | `service.py` | Fail-closed orchestration (`run_core_qa`) catching gate exceptions into sanitized `FAIL` outcomes |
+| `browser.py` | `T-701 Part 2`: viewport/a11y/link contracts, URL/origin/SSRF policy, digest verification, loopback fixture server |
 | `synthetic.py` | Zero-network synthetic demo (`careeros qa demo`) with redacted canary negative probe |
 
 ---
@@ -36,9 +37,9 @@ It **must not**:
 ## 3. Core QA Passed vs. Release Ready
 
 - **Required Core Gates (7):** `qa_schema_integrity`, `qa_privacy_secret_scan`, `qa_claim_evidence_grounding`, `qa_final_cv_integrity`, `qa_artifact_byte_integrity`, `qa_portfolio_authorization`, `qa_inventory_completeness`.
-- **Required Browser Gates (3, pending `Prompt 014-B`):** `qa_playwright_visual`, `qa_playwright_a11y`, `qa_playwright_links`.
+- **Required Browser Gates (3, `Prompt 014-B`):** `qa_playwright_visual`, `qa_playwright_a11y`, `qa_playwright_links`.
 - `core_qa_passed=True` (`QAStatus.CORE_PASSED`) means all 7 core gates passed on the bound digests.
-- `release_ready` is **always `False`** in `T-701 Part 1` because the 3 mandatory browser gates are `QAGateStatus.NOT_RUN`.
+- `release_ready` is **always `False`** until hosted Playwright browser QA runs cleanly with a committed `browser_qa/package-lock.json` and live `T-702` trust roots are wired.
 
 ---
 
@@ -67,7 +68,7 @@ It **must not**:
 
 ---
 
-## 6. `QA-F02` Optional-Field Grounding Audit (`IMPLEMENTED — AWAITING HOSTED CI #82`)
+## 6. `QA-F02` Optional-Field Grounding Audit (`HOSTED CI #82 VERIFIED (SYNTHETIC)` at `df94382`)
 
 | Model | Field | Public Output | Status (`Prompt 014-A2e`) | Enforced Check |
 | :--- | :--- | :--- | :--- | :--- |
@@ -80,3 +81,12 @@ It **must not**:
 | `PortfolioSkill` | `proficiency_label`, `project_ids` | Portfolio JSON | Implemented | Reject unsupported proficiency; bind `project_ids` to approved linked projects |
 | `PortfolioAchievement` | `issuer_or_context`, `summary` | Portfolio JSON | Implemented | Match `AchievementRecord.issuer`/`description` when populated |
 | `PortfolioContent` | `custom_sections` | Portfolio JSON | Implemented | Fail closed without matching `authorized_custom_sections` entry |
+
+---
+
+## 7. Hosted Playwright Browser QA (`T-701 Part 2` — `Prompt 014-B`)
+
+- **Harness:** `browser_qa/run_playwright_qa.mjs` runs headless Chromium across `desktop` (`1440x900`), `tablet` (`768x1024`), and `mobile` (`375x812`) with `reducedMotion: "reduce"`, `animations: "disabled"`, `axe-core` automated accessibility checks (`manual_review_required: true`), controlled `page.route` origin interception, `/cv/resume.pdf` byte/MIME/SHA-256 verification, and negative controls (`/negative/{overflow,broken-link,missing-image,a11y,unsafe-link,bad-cv}`).
+- **Workflow:** `.github/workflows/browser-qa.yml` (`workflow_dispatch`, `permissions: contents: read`, hash-verified Python lock install, Node 22, `retention-days: 7`). Fails cleanly until `browser_qa/package-lock.json` is generated and committed on hosted CI.
+- **Contracts:** `src/careeros/qa/browser.py` enforces strict `BrowserGateEvidence` digest/binding/freshness/classification checks (`synthetic` rejected for production) and exact-origin `validate_browser_url_policy()`.
+- **Remaining Limitations:** Numeric `proficiency` (1..5) to `proficiency_label` mapping, unverified portfolio `display_order` policy, lifecycle validation without authoritative `evaluation_date` on direct `run_claim_grounding_gate()` calls, live owner-approved assets & `custom_sections` authorization, live cryptographic `ReceiptVerifierProtocol` issuer, `VaultStorage` (`career-vault`) wiring, `Portfolio-v2` adapter integration, and `T-702`.

@@ -1,0 +1,72 @@
+name: CareerOS Browser QA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser-qa:
+    name: Hosted Playwright Visual, A11y & Link QA (Synthetic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Install Playwright and axe-core (requires hosted lockfile bootstrap)
+        run: |
+          if [ ! -f browser_qa/package-lock.json ]; then
+            echo "Pending hosted bootstrap: browser_qa/package-lock.json not yet committed."
+            exit 1
+          fi
+          cd browser_qa
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium
+
+      - name: Start synthetic fixture server and run Playwright QA
+        run: |
+          python -c '
+          import subprocess, sys
+          from careeros.qa.browser import start_synthetic_browser_fixture_server
+          server, thread, url = start_synthetic_browser_fixture_server()
+          try:
+              env = {"CAREEROS_FIXTURE_URL": url, "CAREEROS_BROWSER_QA_OUT": "browser_qa_artifacts"}
+              import os
+              full_env = {**os.environ, **env}
+              res = subprocess.run(
+                  ["node", "browser_qa/run_playwright_qa.mjs"],
+                  env=full_env,
+                  timeout=300,
+                  check=False,
+              )
+              sys.exit(res.returncode)
+          finally:
+              server.shutdown()
+              server.server_close()
+              thread.join(timeout=5)
+          '
+
+      - name: Upload sanitized browser QA report and screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: browser-qa-synthetic-artifacts
+          path: browser_qa_artifacts/
+          retention-days: 7
+          if-no-files-found: ignore
+
