@@ -24,7 +24,11 @@ from careeros.release.models import (
     sha256_bytes,
     verify_manifest_integrity,
 )
-from careeros.release.receipts import AuthenticatedReceiptEnvelope, HmacReceiptAuthority
+from careeros.release.receipts import (
+    MAX_CLOCK_SKEW_SECONDS,
+    AuthenticatedReceiptEnvelope,
+    HmacReceiptAuthority,
+)
 
 
 class ReleaseAuditEntry(StrictBaseModel):
@@ -203,6 +207,7 @@ def transition_release_state(
     expected_issuer_id: str | None = None,
     expected_payload_digest: Sha256Digest | None = None,
     trusted_evaluation_time: datetime | None = None,
+    max_clock_skew_seconds: int = 60,
     recovery_context: RecoveryVerificationContext | None = None,
 ) -> ReleaseLifecycleRecord:
     """Apply a validated, fail-closed transition returning a new immutable lifecycle record.
@@ -266,15 +271,46 @@ def transition_release_state(
             code="MANUAL_APPROVAL_REQUIRED",
         )
 
-    eval_time = (
-        trusted_evaluation_time if trusted_evaluation_time is not None else event.occurred_at
-    )
+    # FIX-001 / FIX-003: Mandatory trusted evaluation clock & expected operation digest
+    # for protected approval and deployment transitions (zero caller-controlled fallbacks).
+    is_protected_auth_transition = (
+        validated.state == ReleaseState.AWAITING_APPROVAL
+        and event.to_state == ReleaseState.APPROVED
+    ) or (validated.state == ReleaseState.APPROVED and event.to_state == ReleaseState.DEPLOYING)
+    if is_protected_auth_transition:
+        if trusted_evaluation_time is None:
+            raise ReleaseError(
+                "Protected transition requires trusted_evaluation_time.",
+                code="TRUSTED_EVALUATION_TIME_REQUIRED",
+            )
+        if trusted_evaluation_time.tzinfo is None or trusted_evaluation_time.utcoffset() is None:
+            raise ReleaseError(
+                "trusted_evaluation_time must be timezone-aware UTC.",
+                code="TRUSTED_EVALUATION_TIME_REQUIRED",
+            )
+        if max_clock_skew_seconds < 0 or max_clock_skew_seconds > MAX_CLOCK_SKEW_SECONDS:
+            raise ReleaseError(
+                "max_clock_skew_seconds must be within permitted bounds.",
+                code="INVALID_CLOCK_SKEW",
+            )
+        if (event.occurred_at - trusted_evaluation_time).total_seconds() > max_clock_skew_seconds:
+            raise ReleaseError(
+                "Transition event timestamp exceeds permitted future clock skew.",
+                code="RELEASE_EVENT_IN_FUTURE",
+            )
+        if expected_payload_digest is None:
+            raise ReleaseError(
+                "Protected transition requires independent expected_payload_digest.",
+                code="EXPECTED_PAYLOAD_DIGEST_REQUIRED",
+            )
 
     # FIX-001: AWAITING_APPROVAL -> APPROVED requires authenticated approval token + HMAC verify.
     if (
         validated.state == ReleaseState.AWAITING_APPROVAL
         and event.to_state == ReleaseState.APPROVED
     ):
+        assert trusted_evaluation_time is not None
+        assert expected_payload_digest is not None
         if approval_authorization is None:
             raise ReleaseError(
                 "AWAITING_APPROVAL -> APPROVED requires authenticated approval authorization.",
@@ -289,9 +325,10 @@ def transition_release_state(
             approval_authorization.purpose != "release_approval"
             or approval_authorization.release_id != validated.release_id
             or approval_authorization.binding_digest != validated.binding_digest
+            or approval_authorization.expected_payload_digest != expected_payload_digest
         ):
             raise ReleaseError(
-                "Approval authorization does not match release binding.",
+                "Approval authorization does not match release binding or operation context.",
                 code="APPROVAL_AUTHORIZATION_MISMATCH",
             )
         if receipt_authority is None or not expected_issuer_id:
@@ -299,28 +336,15 @@ def transition_release_state(
                 "Trusted receipt_authority and expected_issuer_id are required for approval.",
                 code="APPROVAL_RECEIPT_VERIFIER_REQUIRED",
             )
-        expected_appr_payload = (
-            expected_payload_digest
-            if expected_payload_digest is not None
-            else (approval_authorization.expected_payload_digest or validated.binding_digest)
-        )
-        if (
-            expected_payload_digest is not None
-            and approval_authorization.expected_payload_digest is not None
-            and approval_authorization.expected_payload_digest != expected_payload_digest
-        ):
-            raise ReleaseError(
-                "Approval authorization payload digest does not match expected context.",
-                code="APPROVAL_AUTHORIZATION_MISMATCH",
-            )
         ok_env, env_errs = receipt_authority.verify_envelope(
             approval_authorization.receipt_envelope,
             expected_purpose="release_approval",
             expected_issuer_id=expected_issuer_id,
             expected_release_id=validated.release_id,
-            expected_payload_digest=expected_appr_payload,
-            evaluation_time=eval_time,
+            expected_payload_digest=expected_payload_digest,
+            evaluation_time=trusted_evaluation_time,
             allow_synthetic=True,
+            max_clock_skew_seconds=max_clock_skew_seconds,
         )
         if not ok_env:
             raise ReleaseError(
@@ -330,6 +354,8 @@ def transition_release_state(
 
     # FIX-002: APPROVED -> DEPLOYING requires authenticated deployment token + HMAC verify.
     if validated.state == ReleaseState.APPROVED and event.to_state == ReleaseState.DEPLOYING:
+        assert trusted_evaluation_time is not None
+        assert expected_payload_digest is not None
         if deployment_authorization is None:
             raise ReleaseError(
                 "APPROVED -> DEPLOYING requires authenticated deployment authorization.",
@@ -344,9 +370,10 @@ def transition_release_state(
             deployment_authorization.purpose != "deployment_authorization"
             or deployment_authorization.release_id != validated.release_id
             or deployment_authorization.binding_digest != validated.binding_digest
+            or deployment_authorization.expected_payload_digest != expected_payload_digest
         ):
             raise ReleaseError(
-                "Deployment authorization does not match release binding.",
+                "Deployment authorization does not match release binding or operation context.",
                 code="DEPLOYMENT_AUTHORIZATION_MISMATCH",
             )
         if receipt_authority is None or not expected_issuer_id:
@@ -354,28 +381,15 @@ def transition_release_state(
                 "Trusted receipt_authority and expected_issuer_id are required for deployment.",
                 code="DEPLOYMENT_RECEIPT_VERIFIER_REQUIRED",
             )
-        expected_dep_payload = (
-            expected_payload_digest
-            if expected_payload_digest is not None
-            else (deployment_authorization.expected_payload_digest or validated.binding_digest)
-        )
-        if (
-            expected_payload_digest is not None
-            and deployment_authorization.expected_payload_digest is not None
-            and deployment_authorization.expected_payload_digest != expected_payload_digest
-        ):
-            raise ReleaseError(
-                "Deployment authorization payload digest does not match expected context.",
-                code="DEPLOYMENT_AUTHORIZATION_MISMATCH",
-            )
         ok_env, env_errs = receipt_authority.verify_envelope(
             deployment_authorization.receipt_envelope,
             expected_purpose="deployment_authorization",
             expected_issuer_id=expected_issuer_id,
             expected_release_id=validated.release_id,
-            expected_payload_digest=expected_dep_payload,
-            evaluation_time=eval_time,
+            expected_payload_digest=expected_payload_digest,
+            evaluation_time=trusted_evaluation_time,
             allow_synthetic=True,
+            max_clock_skew_seconds=max_clock_skew_seconds,
         )
         if not ok_env:
             raise ReleaseError(

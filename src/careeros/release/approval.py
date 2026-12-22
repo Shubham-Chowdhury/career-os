@@ -1,4 +1,4 @@
-"""Read-only candidate preview and trusted approval/deployment boundary (`MOD-08`, `T-702`)."""
+"""Read-only candidate preview and mandatory trusted authorization (`MOD-08`, `T-702`)."""
 
 from __future__ import annotations
 
@@ -6,10 +6,12 @@ import hashlib
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, Protocol
 
-from pydantic import Field, StrictBool, StrictInt, StrictStr
+from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationError
+from pydantic_core import PydanticSerializationError
 
 from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel, UtcDatetime
+from careeros.portfolio.models import PortfolioContent
 from careeros.qa.models import (
     QAReport,
     QAReportBindings,
@@ -87,36 +89,84 @@ def verify_designated_artifact_bytes(
     designated_content_path: str,
     expected_content_bytes: bytes | None = None,
 ) -> tuple[bool, list[str]]:
-    """Independently verify exact inventory, designated CV bytes, and content bytes (`REL-F04`)."""
+    """Independently verify exact inventory, actual CV bytes, and canonical portfolio bytes.
+
+    `expected_content_bytes`, when provided, acts ONLY as an additional constraint and never
+    substitutes for the actual bytes at `artifact_bytes[designated_content_path]`.
+    """
+    try:
+        validated_binding = CandidateApprovalBinding.model_validate(
+            binding.model_dump(mode="python", warnings="error")
+        )
+    except (ValidationError, PydanticSerializationError):
+        return False, ["candidate_binding_schema_invalid"]
+
     _, errors = verify_artifact_inventory(
-        binding.public_asset_digests,
+        validated_binding.public_asset_digests,
         artifact_bytes,
         require_bytes=True,
     )
     if artifact_bytes is None:
         return False, errors
 
+    if designated_cv_path == designated_content_path:
+        errors.append("designated_paths_must_be_distinct")
+
     ok_cv_p, cv_reason = validate_safe_public_asset_path(designated_cv_path)
     if not ok_cv_p:
         errors.append(f"designated_cv_path_invalid:{cv_reason}")
     else:
         cv_raw = artifact_bytes.get(designated_cv_path)
-        if cv_raw is None or sha256_bytes(cv_raw) != binding.cv_pdf_digest:
+        if cv_raw is None or sha256_bytes(cv_raw) != validated_binding.cv_pdf_digest:
             errors.append("designated_cv_bytes_mismatch")
 
     ok_cnt_p, cnt_reason = validate_safe_public_asset_path(designated_content_path)
     if not ok_cnt_p:
         errors.append(f"designated_content_path_invalid:{cnt_reason}")
     else:
-        cnt_raw = (
-            expected_content_bytes
-            if expected_content_bytes is not None
-            else artifact_bytes.get(designated_content_path)
-        )
-        if cnt_raw is None or sha256_bytes(cnt_raw) != binding.approved_content_digest:
-            errors.append("designated_content_bytes_mismatch")
+        actual_cnt_raw = artifact_bytes.get(designated_content_path)
+        if actual_cnt_raw is None:
+            errors.append("designated_content_bytes_missing")
+        else:
+            try:
+                parsed_content = PortfolioContent.model_validate_json(
+                    actual_cnt_raw.decode("utf-8")
+                )
+            except (UnicodeDecodeError, ValidationError):
+                errors.append("designated_content_schema_invalid")
+            else:
+                if parsed_content.compute_digest() != validated_binding.approved_content_digest:
+                    errors.append("designated_content_canonical_digest_mismatch")
+            if expected_content_bytes is not None and sha256_bytes(
+                expected_content_bytes
+            ) != sha256_bytes(actual_cnt_raw):
+                errors.append("expected_content_bytes_mismatch")
 
     return not errors, sorted(set(errors))
+
+
+def _check_required_qa_bindings(
+    qa_report: QAReport,
+    binding: CandidateApprovalBinding,
+) -> list[str]:
+    """Reject absent or mismatched authoritative QA bindings for combined candidates."""
+    errors: list[str] = []
+    b = qa_report.bindings
+    if b.snapshot_digest != binding.input_snapshot_digest:
+        errors.append("qa_snapshot_digest_mismatch")
+    if b.source_revision is None:
+        errors.append("qa_source_revision_missing")
+    elif b.source_revision != binding.expected_portfolio_revision:
+        errors.append("qa_source_revision_mismatch")
+    if b.portfolio_content_digest is None:
+        errors.append("qa_portfolio_content_digest_missing")
+    elif b.portfolio_content_digest != binding.approved_content_digest:
+        errors.append("qa_portfolio_content_digest_mismatch")
+    if b.public_cv_pdf_digest is None:
+        errors.append("qa_public_cv_pdf_digest_missing")
+    elif b.public_cv_pdf_digest != binding.cv_pdf_digest:
+        errors.append("qa_public_cv_pdf_digest_mismatch")
+    return errors
 
 
 class CandidatePreview(StrictBaseModel):
@@ -345,19 +395,22 @@ def authorize_approval_transition(
     authority: HmacReceiptAuthority,
     key_id: str,
     issuer_id: str,
-    evaluation_time: datetime,
+    auth_context: TrustedAuthorizationContext | None,
+    expected_lifecycle_revision: int | None,
+    event_digest: Sha256Digest | None = None,
+    expected_content_bytes: bytes | None = None,
     ttl_minutes: int = 30,
     for_production: bool = True,
-    auth_context: TrustedAuthorizationContext | None = None,
-    expected_content_bytes: bytes | None = None,
-    expected_lifecycle_revision: int | None = None,
-    event_digest: Sha256Digest | None = None,
 ) -> tuple[AuthenticatedTransitionToken | None, list[str]]:
-    """Verify full approval + authoritative QA receipt + artifact bytes before issuing token."""
+    """Verify full approval, authoritative QA bindings, actual bytes, and operation context."""
     if for_production:
         return None, ["production_publishing_disabled"]
+    if auth_context is None:
+        return None, ["trusted_auth_context_required"]
+    if expected_lifecycle_revision is None or expected_lifecycle_revision < 0:
+        return None, ["expected_lifecycle_revision_required"]
 
-    eff_time = auth_context.evaluation_time if auth_context is not None else evaluation_time
+    eff_time = auth_context.evaluation_time
     ok, errors = verify_release_approval(
         binding=binding,
         current_state=current_state,
@@ -374,40 +427,38 @@ def authorize_approval_transition(
         artifact_bytes=artifact_bytes,
         require_artifact_bytes=True,
     )
-    if auth_context is not None:
-        _, byte_errors = verify_designated_artifact_bytes(
-            binding,
-            artifact_bytes=artifact_bytes,
-            designated_cv_path=auth_context.designated_cv_path,
-            designated_content_path=auth_context.designated_content_path,
-            expected_content_bytes=expected_content_bytes,
-        )
-        errors.extend(byte_errors)
-        ok = ok and not byte_errors
+    if qa_report is not None:
+        errors.extend(_check_required_qa_bindings(qa_report, binding))
 
-    if not ok or approval is None or qa_report is None or execution_receipt is None:
+    _, byte_errors = verify_designated_artifact_bytes(
+        binding,
+        artifact_bytes=artifact_bytes,
+        designated_cv_path=auth_context.designated_cv_path,
+        designated_content_path=auth_context.designated_content_path,
+        expected_content_bytes=expected_content_bytes,
+    )
+    errors.extend(byte_errors)
+
+    if errors or not ok or approval is None or qa_report is None or execution_receipt is None:
         return None, sorted(set(errors))
 
     binding_digest = compute_candidate_binding_digest(binding)
-    payload_digest = binding_digest
-    if expected_lifecycle_revision is not None and auth_context is not None:
-        op_ctx = AuthorizationPayloadContext(
-            purpose="release_approval",
-            release_id=binding.release_id,
-            binding_digest=binding_digest,
-            approval_id=approval.approval_id,
-            approval_digest=compute_approval_digest(approval),
-            qa_report_digest=qa_report.report_digest,
-            qa_receipt_execution_id=execution_receipt.execution_id,
-            from_state=ReleaseState.AWAITING_APPROVAL,
-            to_state=ReleaseState.APPROVED,
-            expected_lifecycle_revision=expected_lifecycle_revision,
-            expected_portfolio_revision=binding.expected_portfolio_revision,
-            event_digest=event_digest,
-            policy_version=auth_context.policy_version,
-        )
-        payload_digest = compute_authorization_payload_digest(op_ctx)
-
+    op_ctx = AuthorizationPayloadContext(
+        purpose="release_approval",
+        release_id=binding.release_id,
+        binding_digest=binding_digest,
+        approval_id=approval.approval_id,
+        approval_digest=compute_approval_digest(approval),
+        qa_report_digest=qa_report.report_digest,
+        qa_receipt_execution_id=execution_receipt.execution_id,
+        from_state=ReleaseState.AWAITING_APPROVAL,
+        to_state=ReleaseState.APPROVED,
+        expected_lifecycle_revision=expected_lifecycle_revision,
+        expected_portfolio_revision=binding.expected_portfolio_revision,
+        event_digest=event_digest,
+        policy_version=auth_context.policy_version,
+    )
+    payload_digest = compute_authorization_payload_digest(op_ctx)
     envelope = authority.issue_receipt(
         receipt_id=f"rcpt_appr_{approval.approval_id.removeprefix('appr_')}",
         purpose="release_approval",
@@ -439,6 +490,8 @@ def authorize_deployment_transition(
     current_portfolio_revision: str,
     deployment_target: str,
     approval_envelope: AuthenticatedReceiptEnvelope | None,
+    original_approval: ReleaseApprovalSubmission | None,
+    approval_issuer_verifier: ApprovalVerifierProtocol | None,
     qa_report: QAReport | None,
     expected_qa_bindings: QAReportBindings,
     execution_receipt: TrustedExecutionReceipt | None,
@@ -448,24 +501,25 @@ def authorize_deployment_transition(
     authority: HmacReceiptAuthority,
     expected_issuer_id: str,
     key_id: str,
-    evaluation_time: datetime,
-    ttl_minutes: int = 15,
-    for_production: bool = True,
-    original_approval: ReleaseApprovalSubmission | None = None,
-    approval_issuer_verifier: ApprovalVerifierProtocol | None = None,
-    auth_context: TrustedAuthorizationContext | None = None,
-    expected_content_bytes: bytes | None = None,
-    expected_lifecycle_revision: int | None = None,
-    deployment_identifier: str | None = None,
+    auth_context: TrustedAuthorizationContext | None,
+    expected_lifecycle_revision: int | None,
+    deployment_identifier: str | None,
     event_digest: Sha256Digest | None = None,
     expected_approval_payload_digest: Sha256Digest | None = None,
+    expected_content_bytes: bytes | None = None,
+    ttl_minutes: int = 15,
+    for_production: bool = True,
 ) -> tuple[AuthenticatedTransitionToken | None, list[str]]:
-    """Re-verify approval receipt, QA receipt, target, and exact artifacts before deployment."""
-    errors: list[str] = []
+    """Re-verify original approval, QA bindings, actual bytes, and exact operation context."""
     if for_production:
         return None, ["production_publishing_disabled"]
+    if auth_context is None:
+        return None, ["trusted_auth_context_required"]
+    if expected_lifecycle_revision is None or expected_lifecycle_revision < 0:
+        return None, ["expected_lifecycle_revision_required"]
 
-    eff_time = auth_context.evaluation_time if auth_context is not None else evaluation_time
+    errors: list[str] = []
+    eff_time = auth_context.evaluation_time
 
     if current_state != ReleaseState.APPROVED:
         errors.append("release_not_approved_for_deploy")
@@ -474,104 +528,95 @@ def authorize_deployment_transition(
     if deployment_target not in policy.allowed_deployment_targets:
         errors.append("unauthorized_deployment_target")
     if (
-        auth_context is not None
-        and auth_context.expected_deployment_target is not None
+        auth_context.expected_deployment_target is not None
         and deployment_target != auth_context.expected_deployment_target
     ):
         errors.append("deployment_target_mismatch")
+    if not deployment_identifier:
+        errors.append("deployment_identifier_required")
 
-    if auth_context is not None:
-        _, inv_errors = verify_designated_artifact_bytes(
-            binding,
-            artifact_bytes=artifact_bytes,
-            designated_cv_path=auth_context.designated_cv_path,
-            designated_content_path=auth_context.designated_content_path,
-            expected_content_bytes=expected_content_bytes,
-        )
-    else:
-        _, inv_errors = verify_artifact_inventory(
-            binding.public_asset_digests,
-            artifact_bytes,
-            require_bytes=True,
-        )
+    _, inv_errors = verify_designated_artifact_bytes(
+        binding,
+        artifact_bytes=artifact_bytes,
+        designated_cv_path=auth_context.designated_cv_path,
+        designated_content_path=auth_context.designated_content_path,
+        expected_content_bytes=expected_content_bytes,
+    )
     errors.extend(inv_errors)
 
-    binding_digest = compute_candidate_binding_digest(binding)
-    exp_appr_digest = expected_approval_payload_digest or binding_digest
-    _, appr_env_errors = authority.verify_envelope(
-        approval_envelope,
-        expected_purpose="release_approval",
-        expected_issuer_id=expected_issuer_id,
-        expected_release_id=binding.release_id,
-        expected_payload_digest=exp_appr_digest,
+    if original_approval is None:
+        errors.append("original_approval_required")
+    if approval_issuer_verifier is None:
+        errors.append("approval_issuer_verifier_missing")
+
+    # Mandatory revalidation of original approval identity, revocation, expiry & QA receipt
+    _, orig_errs = verify_release_approval(
+        binding=binding,
+        current_state=ReleaseState.AWAITING_APPROVAL,
+        current_portfolio_revision=current_portfolio_revision,
+        qa_report=qa_report,
+        approval=original_approval,
+        policy=policy,
+        issuer_verifier=approval_issuer_verifier,
         evaluation_time=eff_time,
-        allow_synthetic=True,
+        for_production=False,
+        expected_qa_bindings=expected_qa_bindings,
+        execution_receipt=execution_receipt,
+        receipt_verifier=receipt_verifier,
+        artifact_bytes=artifact_bytes,
+        require_artifact_bytes=True,
     )
-    errors.extend(appr_env_errors)
+    errors.extend(orig_errs)
 
-    # REL-F02: Revalidate original approval identity, revocation, and expiry when supplied.
-    if original_approval is not None:
-        _, orig_errs = verify_release_approval(
-            binding=binding,
-            current_state=ReleaseState.AWAITING_APPROVAL,
-            current_portfolio_revision=current_portfolio_revision,
-            qa_report=qa_report,
-            approval=original_approval,
-            policy=policy,
-            issuer_verifier=approval_issuer_verifier,
-            evaluation_time=eff_time,
-            for_production=False,
-            expected_qa_bindings=expected_qa_bindings,
-            execution_receipt=execution_receipt,
-            receipt_verifier=receipt_verifier,
-            artifact_bytes=artifact_bytes,
-            require_artifact_bytes=True,
-        )
-        errors.extend(orig_errs)
-
-    if qa_report is None:
-        errors.append("qa_report_missing")
-    else:
-        # REL-F02: Independently match QA report digest against approved candidate QA digest.
+    if qa_report is not None:
         if qa_report.report_digest != binding.qa_report_digest:
             errors.append("qa_report_digest_mismatch")
-        _, qa_errors = verify_trusted_qa_report(
-            qa_report,
-            expected_bindings=expected_qa_bindings,
-            execution_receipt=execution_receipt,
-            receipt_verifier=receipt_verifier,
-            expected_candidate_id=binding.release_id,
-            allow_synthetic=True,
-        )
-        errors.extend(qa_errors)
+        errors.extend(_check_required_qa_bindings(qa_report, binding))
 
-    if errors or qa_report is None or execution_receipt is None or approval_envelope is None:
+    binding_digest = compute_candidate_binding_digest(binding)
+    if expected_approval_payload_digest is None:
+        errors.append("expected_approval_payload_digest_required")
+    else:
+        _, appr_env_errors = authority.verify_envelope(
+            approval_envelope,
+            expected_purpose="release_approval",
+            expected_issuer_id=expected_issuer_id,
+            expected_release_id=binding.release_id,
+            expected_payload_digest=expected_approval_payload_digest,
+            evaluation_time=eff_time,
+            allow_synthetic=True,
+            max_clock_skew_seconds=auth_context.max_clock_skew_seconds,
+        )
+        errors.extend(appr_env_errors)
+
+    if (
+        errors
+        or qa_report is None
+        or execution_receipt is None
+        or approval_envelope is None
+        or original_approval is None
+    ):
         return None, sorted(set(errors))
 
-    payload_digest = binding_digest
-    if expected_lifecycle_revision is not None and auth_context is not None:
-        op_ctx = AuthorizationPayloadContext(
-            purpose="deployment_authorization",
-            release_id=binding.release_id,
-            binding_digest=binding_digest,
-            approval_id=original_approval.approval_id if original_approval else None,
-            approval_digest=(
-                compute_approval_digest(original_approval) if original_approval else None
-            ),
-            approval_receipt_id=approval_envelope.receipt_id,
-            qa_report_digest=qa_report.report_digest,
-            qa_receipt_execution_id=execution_receipt.execution_id,
-            from_state=ReleaseState.APPROVED,
-            to_state=ReleaseState.DEPLOYING,
-            expected_lifecycle_revision=expected_lifecycle_revision,
-            expected_portfolio_revision=binding.expected_portfolio_revision,
-            deployment_target=deployment_target,
-            deployment_identifier=deployment_identifier,
-            event_digest=event_digest,
-            policy_version=auth_context.policy_version,
-        )
-        payload_digest = compute_authorization_payload_digest(op_ctx)
-
+    op_ctx = AuthorizationPayloadContext(
+        purpose="deployment_authorization",
+        release_id=binding.release_id,
+        binding_digest=binding_digest,
+        approval_id=original_approval.approval_id,
+        approval_digest=compute_approval_digest(original_approval),
+        approval_receipt_id=approval_envelope.receipt_id,
+        qa_report_digest=qa_report.report_digest,
+        qa_receipt_execution_id=execution_receipt.execution_id,
+        from_state=ReleaseState.APPROVED,
+        to_state=ReleaseState.DEPLOYING,
+        expected_lifecycle_revision=expected_lifecycle_revision,
+        expected_portfolio_revision=binding.expected_portfolio_revision,
+        deployment_target=deployment_target,
+        deployment_identifier=deployment_identifier,
+        event_digest=event_digest,
+        policy_version=auth_context.policy_version,
+    )
+    payload_digest = compute_authorization_payload_digest(op_ctx)
     envelope = authority.issue_receipt(
         receipt_id=f"rcpt_dep_{binding.release_id.removeprefix('rel_')}",
         purpose="deployment_authorization",

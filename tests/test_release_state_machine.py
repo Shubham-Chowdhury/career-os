@@ -18,7 +18,7 @@ from careeros.release.models import (
     compute_candidate_binding_digest,
     compute_manifest_digest,
 )
-from careeros.release.receipts import HmacReceiptAuthority
+from careeros.release.receipts import HmacReceiptAuthority, SigningKeyPolicy
 from careeros.release.state_machine import (
     AuthenticatedTransitionToken,
     RecoveryVerificationContext,
@@ -33,8 +33,19 @@ _SHA_B = f"sha256:{'b' * 64}"
 _SHA_C = f"sha256:{'c' * 64}"
 _SHA_D = f"sha256:{'d' * 64}"
 _SYNTH_KEY = b"synthetic-test-key-not-for-production-0001"
-_AUTH = HmacReceiptAuthority({"k1": _SYNTH_KEY})
 _ISSUER = "issuer_synth"
+_AUTH = HmacReceiptAuthority(
+    {"k1": _SYNTH_KEY},
+    key_policies={
+        "k1": SigningKeyPolicy(
+            key_id="k1",
+            authorized_issuers=frozenset({_ISSUER}),
+            authorized_purposes=frozenset(
+                {"qa_execution", "release_approval", "deployment_authorization"}
+            ),
+        )
+    },
+)
 
 
 def _binding(*, release_id: str = "rel_20261222_001") -> CandidateApprovalBinding:
@@ -99,6 +110,7 @@ def _sim_token(
         purpose=purpose,
         release_id=binding.release_id,
         binding_digest=digest,
+        expected_payload_digest=digest,
         authority_mode=mode,
         receipt_envelope=env,
     )
@@ -155,6 +167,11 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
                 actor="owner_manual",
                 reason="forged",
             ),
+            approval_authorization=None,
+            receipt_authority=_AUTH,
+            expected_issuer_id=_ISSUER,
+            expected_payload_digest=rec.binding_digest,
+            trusted_evaluation_time=_T0 + timedelta(seconds=30),
         )
     assert exc_no_appr.value.code == "APPROVAL_AUTHORIZATION_REQUIRED"
 
@@ -179,6 +196,8 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
             ),
             receipt_authority=_AUTH,
             expected_issuer_id=_ISSUER,
+            expected_payload_digest=rec.binding_digest,
+            trusted_evaluation_time=_T0 + timedelta(seconds=30),
         )
     assert exc_forged_sig.value.code == "APPROVAL_RECEIPT_INVALID"
 
@@ -197,6 +216,8 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
                 reason="no authority",
             ),
             approval_authorization=valid_appr_tok,
+            expected_payload_digest=rec.binding_digest,
+            trusted_evaluation_time=_T0 + timedelta(seconds=30),
         )
     assert exc_no_auth.value.code == "APPROVAL_RECEIPT_VERIFIER_REQUIRED"
 
@@ -215,6 +236,8 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
         approval_authorization=valid_appr_tok,
         receipt_authority=_AUTH,
         expected_issuer_id=_ISSUER,
+        expected_payload_digest=rec.binding_digest,
+        trusted_evaluation_time=_T0 + timedelta(seconds=30),
     )
     # Missing deployment token fails closed
     with pytest.raises(ReleaseError) as exc_no_dep:
@@ -231,6 +254,8 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
                 reason="missing token",
                 deployment_identifier="dep_001",
             ),
+            expected_payload_digest=rec.binding_digest,
+            trusted_evaluation_time=_T0 + timedelta(seconds=40),
         )
     assert exc_no_dep.value.code == "DEPLOYMENT_AUTHORIZATION_REQUIRED"
 
@@ -251,6 +276,8 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
         deployment_authorization=_sim_token(bnd, purpose="deployment_authorization"),
         receipt_authority=_AUTH,
         expected_issuer_id=_ISSUER,
+        expected_payload_digest=rec.binding_digest,
+        trusted_evaluation_time=_T0 + timedelta(seconds=40),
     )
     rec = transition_release_state(
         rec,
@@ -375,6 +402,8 @@ def test_rollback_manual_recovery_and_prior_release_integrity() -> None:
         approval_authorization=_sim_token(bnd, purpose="release_approval"),
         receipt_authority=_AUTH,
         expected_issuer_id=_ISSUER,
+        expected_payload_digest=rec.binding_digest,
+        trusted_evaluation_time=_T0 + timedelta(seconds=2),
     )
     rec = transition_release_state(
         rec,
@@ -392,6 +421,8 @@ def test_rollback_manual_recovery_and_prior_release_integrity() -> None:
         deployment_authorization=_sim_token(bnd, purpose="deployment_authorization"),
         receipt_authority=_AUTH,
         expected_issuer_id=_ISSUER,
+        expected_payload_digest=rec.binding_digest,
+        trusted_evaluation_time=_T0 + timedelta(seconds=3),
     )
     rec = transition_release_state(
         rec,
@@ -746,6 +777,8 @@ def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
                 reason="prod blocked",
             ),
             approval_authorization=_sim_token(bnd, purpose="release_approval", mode="production"),
+            expected_payload_digest=rec_await.binding_digest,
+            trusted_evaluation_time=_T0,
         )
     assert exc_prod_appr.value.code == "PRODUCTION_PUBLISHING_DISABLED"
 
@@ -764,6 +797,8 @@ def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
         approval_authorization=_sim_token(bnd, purpose="release_approval"),
         receipt_authority=_AUTH,
         expected_issuer_id=_ISSUER,
+        expected_payload_digest=rec_await.binding_digest,
+        trusted_evaluation_time=_T0,
     )
     # Production deployment token rejected in Part 2A
     with pytest.raises(ReleaseError) as exc_prod_dep:
@@ -783,6 +818,8 @@ def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
             deployment_authorization=_sim_token(
                 bnd, purpose="deployment_authorization", mode="production"
             ),
+            expected_payload_digest=rec_app.binding_digest,
+            trusted_evaluation_time=_T0,
         )
     assert exc_prod_dep.value.code == "PRODUCTION_PUBLISHING_DISABLED"
 
@@ -802,6 +839,8 @@ def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
             deployment_authorization=_sim_token(bnd, purpose="deployment_authorization"),
             receipt_authority=_AUTH,
             expected_issuer_id=_ISSUER,
+            expected_payload_digest=rec_app.binding_digest,
+            trusted_evaluation_time=_T0,
         )
     assert exc_dep.value.code == "DEPLOYMENT_ID_REQUIRED"
 
@@ -822,6 +861,8 @@ def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
             deployment_authorization=_sim_token(bnd, purpose="deployment_authorization"),
             receipt_authority=_AUTH,
             expected_issuer_id=_ISSUER,
+            expected_payload_digest=rec_app.binding_digest,
+            trusted_evaluation_time=_T0,
         ),
         ReleaseTransitionEvent(
             event_id="ok5_ver",

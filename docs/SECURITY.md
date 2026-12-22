@@ -152,12 +152,12 @@ flowchart TB
   5. `FIX-005` (Implemented): Both `ROLLING_BACK`/`RECOVERY_REQUIRED -> RESTORED` require `RecoveryVerificationContext` with prior manifest integrity, prior CV digest match, freshness, and current public authorization.
   6. `FIX-006` (Implemented): Canonical `event_digest` distinguishes identical replay from conflicting reuse (`CONFLICTING_EVENT_REPLAY`); `_revalidate_record()` guards against shallow/`model_copy` tampering.
   7. `FIX-007` (Implemented — fixture scope): `ReleaseStorage` (`ReleaseStoreSnapshot` `1.0.0`, separate from `VaultStateBundle` `1.0.0`) enforces atomic CAS revision checks in `InMemoryReleaseStorage` and single-host `FileReleaseStorage` (not distributed cloud locking).
-- **Release-Security Findings (`Prompt 015-B2`, awaiting `CI #90`):**
-  - **`REL-F01` (`IMPLEMENTED — AWAITING CI #90`):** Exact operation-context receipt binding (`AuthorizationPayloadContext`).
-  - **`REL-F02` (`IMPLEMENTED — AWAITING CI #90`):** Independent QA report digest check & original approval/revocation revalidation on deployment authorization.
-  - **`REL-F03` (`IMPLEMENTED — AWAITING CI #90`):** Trusted orchestration evaluation time (`TrustedAuthorizationContext`, `trusted_evaluation_time`).
-  - **`REL-F04` (`IMPLEMENTED — AWAITING CI #90`):** Designated CV and canonical portfolio content byte verification (`verify_designated_artifact_bytes()`).
-  - **`REL-F07` (`IMPLEMENTED — AWAITING CI #90`):** `SigningKeyPolicy` (min 32-byte key, issuer/purpose/rotation window/revocation, bounded lifetime, redacted `__repr__`, clock-skew bound). *Min key length alone does not guarantee sufficient production entropy.*
+- **Release-Security Findings (`Prompt 015-B2a`, awaiting final hosted `CI #91`):**
+  - **`REL-F01` (`CORRECTED — AWAITING CI #91`):** Zero fallback on `expected_payload_digest`, `auth_context`, or `expected_lifecycle_revision`.
+  - **`REL-F02` (`CORRECTED — AWAITING CI #91`):** Mandatory `original_approval`, `approval_issuer_verifier`, required QA binding fields, and adapter `candidate_id` authentication.
+  - **`REL-F03` (`CORRECTED — AWAITING CI #91`):** Mandatory UTC-aware `trusted_evaluation_time` (zero `event.occurred_at` fallback), future-event skew rejection, consistent clock-skew propagation.
+  - **`REL-F04` (`CORRECTED — AWAITING CI #91`):** Actual `artifact_bytes[designated_content_path]` verified via `PortfolioContent.compute_digest()`; distinct safe paths; `expected_content_bytes` is additional-only.
+  - **`REL-F07` (`CORRECTED — AWAITING CI #91`):** Mandatory `key_policies` (no empty-policy bypass), validated `key_id` & rotation window, `expires_at <= policy.not_after`, bounded lifetime & skew, redacted `__repr__()`.
   - **`REL-F05` (`OPEN` — `Prompt 015-B3`):** Recovery must independently resolve last verified working release from trusted storage and revalidate current privacy permissions.
   - **`REL-F06` (`OPEN` — `Prompt 015-B3`):** `validate_release_store_snapshot()` must cross-check approvals, receipts, manifests, lifecycles, and require `last_verified_release_id` to reference a verified `PUBLISHED` lifecycle.
   - **`REL-F08` (`OPEN` — `Prompt 015-B3`):** `VERIFYING -> PUBLISHED` must require authoritative, fresh, candidate-bound deployment verification evidence including managed portfolio content integrity.

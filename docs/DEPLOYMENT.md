@@ -79,15 +79,15 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 
 ---
 
-## 4. Implementation Status (`T-702` — `Prompt 015-B2`)
+## 4. Implementation Status (`T-702` — `Prompt 015-B2a`)
 
-- **Part 1 (`CI #87` at `2de8981`) & Part 2A Baseline (`CI #89` at `878fa46`, `runs/51069073471`):** `404 passed in 40.90s`, `96%` overall, `95.59%` aggregate protected (`approval.py` `96.35%`, `models.py` `95.11%`, `receipts.py` `94.87%`, `state_machine.py` `92.53%`, `store.py` `100.00%`).
-- **Hardening Status (`Prompt 015-B2`, awaiting `CI #90`):**
-  - **`REL-F01`** (`IMPLEMENTED — AWAITING CI #90`): `AuthorizationPayloadContext` binds exact release, binding, approval, QA, state, revision, target, deployment ID, event digest, and policy version.
-  - **`REL-F02`** (`IMPLEMENTED — AWAITING CI #90`): Deployment authorization independently matches `qa_report.report_digest == binding.qa_report_digest` and revalidates original approval identity/revocation/expiry.
-  - **`REL-F03`** (`IMPLEMENTED — AWAITING CI #90`): `TrustedAuthorizationContext` and `trusted_evaluation_time` prevent backdated `event.occurred_at` from resurrecting expired receipts.
-  - **`REL-F04`** (`IMPLEMENTED — AWAITING CI #90`): `verify_designated_artifact_bytes()` verifies designated CV and canonical portfolio content bytes against approved digests, rejecting swapped paths.
-  - **`REL-F07`** (`IMPLEMENTED — AWAITING CI #90`): `SigningKeyPolicy` enforces min 32-byte key length, issuer/purpose/rotation window/revocation, bounded lifetime, redacted `__repr__`, and envelope revalidation. *(Note: min key length alone does not guarantee sufficient production entropy.)*
+- **Part 1 (`CI #87`) & Part 2A (`CI #89` at `878fa46`, `CI #90` at `e3d49c5`, `runs/51076186626`):** `409 passed in 53.20s`, `96%` overall, `95.57%` aggregate protected (`approval.py` `97.44%`, `models.py` `95.11%`, `receipts.py` `91.67%`, `state_machine.py` `92.09%`, `store.py` `100.00%`).
+- **Hardening Status (`Prompt 015-B2a`, awaiting final hosted `CI #91`):**
+  - **`REL-F01`** (`CORRECTED — AWAITING CI #91`): Removed optional fallback on `expected_payload_digest` in `transition_release_state()`; `auth_context` and `expected_lifecycle_revision` mandatory in authorization functions.
+  - **`REL-F02`** (`CORRECTED — AWAITING CI #91`): `authorize_deployment_transition()` mandates `original_approval` and `approval_issuer_verifier`; checks required QA bindings (`source_revision`, `portfolio_content_digest`, `public_cv_pdf_digest`) and `candidate_id` in `HmacReceiptVerifierAdapter`.
+  - **`REL-F03`** (`CORRECTED — AWAITING CI #91`): Removed `event.occurred_at` fallback; mandates timezone-aware `trusted_evaluation_time`, rejects future-skewed events, and propagates bounded `max_clock_skew_seconds`.
+  - **`REL-F04`** (`CORRECTED — AWAITING CI #91`): `verify_designated_artifact_bytes()` always inspects actual `artifact_bytes[designated_content_path]` via `PortfolioContent.model_validate_json()` + `compute_digest()`, requires distinct safe paths, and uses `expected_content_bytes` only as an additional constraint.
+  - **`REL-F07`** (`CORRECTED — AWAITING CI #91`): `HmacReceiptAuthority` requires mandatory `key_policies` (no empty-policy bypass), validates `policy.key_id` & rotation window, enforces `expires_at <= policy.not_after`, and bounds `max_lifetime_seconds` / `max_clock_skew_seconds`.
   - **`REL-F05`** (`OPEN` — `Prompt 015-B3`): Authoritative recovery context resolved from trusted storage.
   - **`REL-F06`** (`OPEN` — `Prompt 015-B3`): Cross-record release-store integrity & `PUBLISHED` `last_verified_release_id` check.
   - **`REL-F08`** (`OPEN` — `Prompt 015-B3`): Authoritative, fresh, candidate-bound deployment verification evidence on `VERIFYING -> PUBLISHED`.

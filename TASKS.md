@@ -57,7 +57,7 @@
   - **Part 2 (Hosted Playwright Visual, Mobile, A11y & Link QA):** [x] `HOSTED SYNTHETIC VERIFIED` (`Browser QA #1` at original commit `15aa259`, `runs/50880945420`, Chromium `161.0.8219.4`, `6/6` negative controls; `TEST-015`/`TEST-016`/`TEST-017` **PASSED hosted synthetic automated**; live production & manual review pending; `release_ready=False`).
 - [-] `T-702`: Implement `MOD-08` release manifests, candidate preview, atomic deploy, and rollback manager:
   - **Part 1 (Release Contracts, 13-State Machine, 12-Field Manifest & Approval Boundary):** [x] `HOSTED CI #87 VERIFIED (SYNTHETIC)` (`2de8981`, `runs/51063719636`: `399 passed`, `95.66%` aggregate; `approval.py` `97.30%`, `models.py` `96.92%`, `state_machine.py` `100.00%`).
-  - **Part 2A (Trusted Release Authorization, HMAC Receipts, Event Integrity & Durable Persistence):** `CI #89 VERIFIED (SYNTHETIC) — HARDENING AWAITING CI #90` (`Prompt 015-B2`: `REL-F01`–`F04`, `REL-F07` implemented; `REL-F05`, `REL-F06`, `REL-F08` OPEN for `015-B3`; production publishing disabled).
+  - **Part 2A (Trusted Release Authorization, HMAC Receipts, Event Integrity & Durable Persistence):** `CI #90 VERIFIED (SYNTHETIC) — MANDATORY HARDENING AWAITING CI #91` (`Prompt 015-B2a`: zero optional fallbacks for `REL-F01`–`F04`/`F07`; `REL-F05`, `REL-F06`, `REL-F08` OPEN for `015-B3`; production publishing disabled).
   - **Part 2B (External Deployment Adapter, Live Verification & Rollback Execution):** `NOT STARTED`.
 - [ ] `T-703`: Implement daily lightweight GitHub Actions check + 240-hour reconciliation + `workflow_dispatch` controls.
 - **Checkpoint `CP-7`:** Full end-to-end dry run (`preview` + simulated `publish` + simulated `rollback`) passes in CI.
