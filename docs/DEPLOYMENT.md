@@ -79,7 +79,15 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 
 ---
 
-## 4. Implementation Status (`T-702 Part 1` — `Prompt 015-A`)
+## 4. Implementation Status (`T-702 Part 1` — `Prompt 015-A1`)
 
-- **`src/careeros/release/` (`IMPLEMENTED — AWAITING HOSTED CI`):** Implements the 13-state `ReleaseState` lifecycle (`state_machine.py`) with duplicate-event idempotency, stale/concurrent revision rejection, monotonic UTC timestamps, explicit `ManualRecoveryContext`, and `OQ-07` manual-approval default; the 12-field `ReleaseManifestV2` (`models.py`) with `CandidateApprovalBinding` separated from mutable `DeploymentRecord`, canonical SHA-256 integrity, safe public asset path validation, and strict stage-dependent validation; and read-only `CandidatePreview` + fail-closed `ApprovalVerifierProtocol` boundary (`approval.py`).
-- **Boundaries:** Digest integrity does not establish issuer authenticity. Synthetic QA and approval evidence never authorize production publication (`release_ready=False`). Durable persistence, trusted cryptographic signing, atomic deployment, live HTTP verification, and recovery execution remain pending in later `T-702` prompts.
+- **`src/careeros/release/` (`CORRECTED — AWAITING HOSTED CI #87`):** Implements the 13-state `ReleaseState` lifecycle (`state_machine.py`), 12-field `ReleaseManifestV2` (`models.py`), and read-only `CandidatePreview` + fail-closed `ApprovalVerifierProtocol` boundary (`approval.py`). `CI #86` (`runs/51061108087`) failed on 3 `NonEmptyStr` import errors (no tests/coverage executed), now corrected to import from `careeros.knowledge.entities`.
+- **Open Release-Security Blockers (`Prompt 015-B`, NOT yet implemented):**
+  1. `AWAITING_APPROVAL -> APPROVED` does not yet require the authenticated result of `verify_release_approval()`.
+  2. `APPROVED -> DEPLOYING` must require valid trusted approval and QA receipts.
+  3. Release approval must validate authoritative QA bindings rather than solely matching report and snapshot digests.
+  4. Artifact verification must reject unexpected additional artifacts.
+  5. Restoration must verify the prior working release's CV digest, not merely HTTP status.
+  6. Duplicate event IDs must distinguish an identical replay from a conflicting event payload.
+  7. Durable release storage must enforce atomic revision checks and authoritative lifecycle integrity.
+- **Boundaries:** Digest integrity does not establish issuer authenticity. Synthetic QA and approval evidence never authorize production publication (`release_ready=False`).

@@ -8,8 +8,8 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
-from careeros.knowledge.entities import Sha256Digest
-from careeros.models.common import NonEmptyStr, StrictBaseModel, UtcDatetime
+from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
+from careeros.models.common import StrictBaseModel, UtcDatetime
 from careeros.qa.models import QAReport
 from careeros.release.models import (
     CandidateApprovalBinding,

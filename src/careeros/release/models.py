@@ -13,10 +13,10 @@ from typing import Annotated, Any, Final, Literal
 from pydantic import Field, StrictInt, StrictStr, ValidationError, model_validator
 from pydantic_core import PydanticSerializationError
 
+from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.knowledge.entities import ReleaseManifest as KnowledgeReleaseManifest
-from careeros.knowledge.entities import Sha256Digest
 from careeros.knowledge.enums import ProvenanceSource
-from careeros.models.common import NonEmptyStr, StrictBaseModel, UtcDatetime
+from careeros.models.common import StrictBaseModel, UtcDatetime
 
 RELEASE_MANIFEST_SCHEMA_VERSION: Final[Literal["2.0.0"]] = "2.0.0"
 

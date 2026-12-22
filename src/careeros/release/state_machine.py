@@ -7,7 +7,8 @@ from typing import Annotated
 from pydantic import Field, StrictInt, StrictStr
 
 from careeros.errors import ReleaseError
-from careeros.models.common import NonEmptyStr, StrictBaseModel, UtcDatetime
+from careeros.knowledge.entities import NonEmptyStr
+from careeros.models.common import StrictBaseModel, UtcDatetime
 from careeros.release.models import (
     PERMITTED_TRANSITIONS,
     TERMINAL_STATES,
