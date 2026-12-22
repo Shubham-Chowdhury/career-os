@@ -1,0 +1,603 @@
+"""Security regression tests Groups A-F for Prompt 015-B (`MOD-08`, `T-702` Part 2A)."""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal
+
+import pytest
+
+from careeros.errors import ReleaseError, StaleRevisionError, StorageError
+from careeros.qa.models import (
+    REQUIRED_BROWSER_GATE_IDS,
+    REQUIRED_CORE_GATE_IDS,
+    QAGateResult,
+    QAGateStatus,
+    QAReport,
+    QAReportBindings,
+    QAStatus,
+    TrustedExecutionReceipt,
+    compute_qa_report_digest,
+)
+from careeros.release.approval import (
+    ReleaseApprovalPolicy,
+    ReleaseApprovalSubmission,
+    authorize_approval_transition,
+    authorize_deployment_transition,
+    verify_release_approval,
+)
+from careeros.release.models import (
+    CandidateApprovalBinding,
+    ReleaseManifestV2,
+    ReleaseState,
+    compute_manifest_digest,
+    validate_asset_path_map,
+    validate_safe_public_asset_path,
+    verify_artifact_inventory,
+    verify_manifest_integrity,
+)
+from careeros.release.receipts import HmacReceiptAuthority, HmacReceiptVerifierAdapter
+from careeros.release.state_machine import create_draft_release
+from careeros.release.store import (
+    FileReleaseStorage,
+    InMemoryReleaseStorage,
+    build_release_store_snapshot,
+    validate_release_store_snapshot,
+)
+
+_T0 = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+_CV_BYTES = b"%PDF-1.4\n%%EOF\n"
+_CONTENT_BYTES = b'{"projects":[]}'
+_CV_SHA = f"sha256:{hashlib.sha256(_CV_BYTES).hexdigest()}"
+_CONTENT_SHA = f"sha256:{hashlib.sha256(_CONTENT_BYTES).hexdigest()}"
+_SNAP_SHA = f"sha256:{'1' * 64}"
+_KEY = b"synthetic-hmac-key-for-unit-tests-only-1234"
+
+
+class _StubApprovalVerifier:
+    def __init__(self, *, accept: bool = True, boom: bool = False) -> None:
+        self._accept = accept
+        self._boom = boom
+
+    def verify_approval_issuer(
+        self,
+        approval: ReleaseApprovalSubmission,
+        *,
+        expected_binding: CandidateApprovalBinding,
+    ) -> bool:
+        if self._boom:
+            raise RuntimeError("secret-internal-failure")
+        return self._accept and approval.release_id == expected_binding.release_id
+
+
+def _qa_bundle(
+    *,
+    classification: Literal["synthetic", "hosted_ci", "production"] = "synthetic",
+    release_ready: bool = False,
+) -> tuple[QAReport, QAReportBindings, TrustedExecutionReceipt]:
+    gates = [QAGateResult(gate_id=g, status=QAGateStatus.PASS) for g in REQUIRED_CORE_GATE_IDS]
+    gates.extend(
+        QAGateResult(
+            gate_id=g,
+            status=QAGateStatus.PASS if release_ready else QAGateStatus.NOT_RUN,
+        )
+        for g in REQUIRED_BROWSER_GATE_IDS
+    )
+    bindings = QAReportBindings(snapshot_digest=_SNAP_SHA)
+    status = QAStatus.RELEASE_READY if release_ready else QAStatus.CORE_PASSED
+    digest = compute_qa_report_digest(
+        schema_version="1.0.0",
+        status=status,
+        core_qa_passed=True,
+        release_ready=release_ready,
+        evidence_classification=classification,
+        bindings=bindings,
+        gates=gates,
+    )
+    report = QAReport(
+        status=status,
+        core_qa_passed=True,
+        release_ready=release_ready,
+        evidence_classification=classification,
+        bindings=bindings,
+        gates=gates,
+        report_digest=digest,
+        evaluated_at=_T0,
+    )
+    receipt = TrustedExecutionReceipt(
+        execution_id="exec_001",
+        report_digest=report.report_digest,
+        snapshot_digest=_SNAP_SHA,
+        candidate_id="rel_20261222_100",
+        evidence_classification=classification,
+        verifier_kind="independent_reexecution",
+        verified_at=_T0,
+    )
+    return report, bindings, receipt
+
+
+def _binding(qa_report: QAReport) -> CandidateApprovalBinding:
+    return CandidateApprovalBinding(
+        release_id="rel_20261222_100",
+        input_snapshot_digest=_SNAP_SHA,
+        expected_portfolio_revision="rev_base_001",
+        approved_content_digest=_CONTENT_SHA,
+        cv_pdf_digest=_CV_SHA,
+        public_asset_digests={"public/cv/resume.pdf": _CV_SHA},
+        rendering_tool_versions={"python": "3.12"},
+        qa_report_digest=qa_report.report_digest,
+        evidence_classification="synthetic",
+    )
+
+
+def _approval(binding: CandidateApprovalBinding) -> ReleaseApprovalSubmission:
+    return ReleaseApprovalSubmission(
+        approval_id="appr_100",
+        release_id=binding.release_id,
+        approver="owner_real",
+        decision="approved",
+        input_snapshot_digest=binding.input_snapshot_digest,
+        expected_portfolio_revision=binding.expected_portfolio_revision,
+        approved_content_digest=binding.approved_content_digest,
+        cv_pdf_digest=binding.cv_pdf_digest,
+        public_asset_digests=binding.public_asset_digests,
+        qa_report_digest=binding.qa_report_digest,
+        approved_at=_T0,
+        evidence_classification="synthetic",
+    )
+
+
+def _manifest(binding: CandidateApprovalBinding) -> ReleaseManifestV2:
+    base = ReleaseManifestV2(
+        release_id=binding.release_id,
+        input_snapshot_digest=binding.input_snapshot_digest,
+        expected_portfolio_revision=binding.expected_portfolio_revision,
+        approved_content_digest=binding.approved_content_digest,
+        cv_pdf_digest=binding.cv_pdf_digest,
+        public_asset_digests=binding.public_asset_digests,
+        rendering_tool_versions=binding.rendering_tool_versions,
+        validation_results={"qa_schema_integrity": "pass"},
+    )
+    return base.model_copy(update={"manifest_digest": compute_manifest_digest(base)})
+
+
+def test_group_a_b_receipt_auth_and_end_to_end_authorization() -> None:
+    qa_rep, qa_bind, qa_rcpt = _qa_bundle(classification="synthetic", release_ready=True)
+    binding = _binding(qa_rep)
+    approval = _approval(binding)
+    policy = ReleaseApprovalPolicy(
+        allowed_approvers=frozenset({"owner_real"}),
+        allowed_deployment_targets=frozenset({"portfolio_synth"}),
+    )
+    auth = HmacReceiptAuthority({"k1": _KEY})
+    qa_env = auth.issue_receipt(
+        receipt_id="rcpt_qa_001",
+        purpose="qa_execution",
+        issuer_id="ci_verifier",
+        key_id="k1",
+        release_id=binding.release_id,
+        payload_digest=qa_rep.report_digest,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(minutes=30),
+    )
+    qa_adapter = HmacReceiptVerifierAdapter(
+        authority=auth,
+        envelope=qa_env,
+        expected_issuer_id="ci_verifier",
+        expected_release_id=binding.release_id,
+        evaluation_time=_T0,
+        allow_synthetic=True,
+    )
+    artifacts = {"public/cv/resume.pdf": _CV_BYTES}
+
+    # Valid simulation approval & deployment authorization
+    appr_tok, appr_errs = authorize_approval_transition(
+        binding=binding,
+        current_state=ReleaseState.AWAITING_APPROVAL,
+        current_portfolio_revision="rev_base_001",
+        qa_report=qa_rep,
+        approval=approval,
+        policy=policy,
+        issuer_verifier=_StubApprovalVerifier(),
+        expected_qa_bindings=qa_bind,
+        execution_receipt=qa_rcpt,
+        receipt_verifier=qa_adapter,
+        artifact_bytes=artifacts,
+        authority=auth,
+        key_id="k1",
+        issuer_id="ci_verifier",
+        evaluation_time=_T0,
+        for_production=False,
+    )
+    assert appr_tok is not None and appr_errs == []
+
+    # Production authorization always disabled in Part 2A
+    no_prod, prod_errs = authorize_approval_transition(
+        binding=binding,
+        current_state=ReleaseState.AWAITING_APPROVAL,
+        current_portfolio_revision="rev_base_001",
+        qa_report=qa_rep,
+        approval=approval,
+        policy=policy,
+        issuer_verifier=_StubApprovalVerifier(),
+        expected_qa_bindings=qa_bind,
+        execution_receipt=qa_rcpt,
+        receipt_verifier=qa_adapter,
+        artifact_bytes=artifacts,
+        authority=auth,
+        key_id="k1",
+        issuer_id="ci_verifier",
+        evaluation_time=_T0,
+        for_production=True,
+    )
+    assert no_prod is None and prod_errs == ["production_publishing_disabled"]
+
+    dep_tok, dep_errs = authorize_deployment_transition(
+        binding=binding,
+        current_state=ReleaseState.APPROVED,
+        current_portfolio_revision="rev_base_001",
+        deployment_target="portfolio_synth",
+        approval_envelope=appr_tok.receipt_envelope,
+        qa_report=qa_rep,
+        expected_qa_bindings=qa_bind,
+        execution_receipt=qa_rcpt,
+        receipt_verifier=qa_adapter,
+        artifact_bytes=artifacts,
+        policy=policy,
+        authority=auth,
+        expected_issuer_id="ci_verifier",
+        key_id="k1",
+        evaluation_time=_T0,
+        for_production=False,
+    )
+    assert dep_tok is not None and dep_errs == []
+
+    # Unauthorized deployment target, revoked approval, verifier exception
+    bad_dep, bad_dep_errs = authorize_deployment_transition(
+        binding=binding,
+        current_state=ReleaseState.APPROVED,
+        current_portfolio_revision="rev_changed",
+        deployment_target="portfolio_prod",
+        approval_envelope=None,
+        qa_report=None,
+        expected_qa_bindings=qa_bind,
+        execution_receipt=None,
+        receipt_verifier=None,
+        artifact_bytes=None,
+        policy=policy,
+        authority=auth,
+        expected_issuer_id="ci_verifier",
+        key_id="k1",
+        evaluation_time=_T0,
+        for_production=False,
+    )
+    assert bad_dep is None
+    for code in (
+        "portfolio_revision_changed",
+        "unauthorized_deployment_target",
+        "artifact_bytes_required",
+        "receipt_envelope_missing",
+        "qa_report_missing",
+    ):
+        assert code in bad_dep_errs
+
+    ok_exc, errs_exc = verify_release_approval(
+        binding=binding,
+        current_state=ReleaseState.AWAITING_APPROVAL,
+        current_portfolio_revision="rev_base_001",
+        qa_report=qa_rep,
+        approval=approval,
+        policy=policy.model_copy(update={"revoked_approval_ids": frozenset({"appr_100"})}),
+        issuer_verifier=_StubApprovalVerifier(boom=True),
+        evaluation_time=_T0,
+        for_production=False,
+    )
+    assert not ok_exc
+    assert "approval_revoked" in errs_exc
+    assert "approval_issuer_verifier_error" in errs_exc
+
+    # Receipt tampering, wrong purpose/issuer, expired, future, unknown key, synthetic->prod
+    bad_env = qa_env.model_copy(update={"signature": "0" * 64})
+    ok_sig, errs_sig = auth.verify_envelope(
+        bad_env,
+        expected_purpose="release_approval",
+        expected_issuer_id="other_issuer",
+        expected_release_id="rel_other_001",
+        expected_payload_digest=_SNAP_SHA,
+        evaluation_time=_T0 + timedelta(hours=2),
+        allow_synthetic=False,
+    )
+    assert not ok_sig
+    for code in (
+        "receipt_purpose_mismatch",
+        "receipt_issuer_mismatch",
+        "receipt_release_id_mismatch",
+        "receipt_payload_digest_mismatch",
+        "receipt_expired",
+        "synthetic_receipt_not_production_authorized",
+        "receipt_signature_invalid",
+    ):
+        assert code in errs_sig
+
+
+def test_group_c_exact_artifact_inventory_and_path_hardening() -> None:
+    qa_rep, _, _ = _qa_bundle()
+    binding = _binding(qa_rep)
+    manifest = _manifest(binding)
+
+    # Hardened path rejections
+    for bad_path in (
+        "public/cv/../secret.pdf",
+        "public//cv/resume.pdf",
+        "public/cv/resume%2epdf",
+        "public/cv/resume.pdf:stream",
+        " public/cv/resume.pdf",
+        ".secrets/key",
+    ):
+        ok, _ = validate_safe_public_asset_path(bad_path)
+        assert not ok
+
+    # Case collision rejection
+    ok_col, reason_col = validate_asset_path_map(
+        {"public/cv/Resume.pdf": _CV_SHA, "public/cv/resume.pdf": _CV_SHA}
+    )
+    assert not ok_col and reason_col == "asset_path_case_collision"
+
+    # Extra undeclared artifact rejected
+    ok_inv, errs_inv = verify_artifact_inventory(
+        {"public/cv/resume.pdf": _CV_SHA},
+        {"public/cv/resume.pdf": _CV_BYTES, "public/extra.txt": b"evil"},
+        require_bytes=True,
+    )
+    assert not ok_inv and "unexpected_artifact:public/extra.txt" in errs_inv
+
+    # CV & content byte verification
+    ok_m, errs_m = verify_manifest_integrity(
+        manifest,
+        artifact_bytes={"public/cv/resume.pdf": _CV_BYTES},
+        require_artifact_bytes=True,
+        expected_cv_bytes=_CV_BYTES,
+        designated_cv_path="public/cv/resume.pdf",
+        expected_content_bytes=_CONTENT_BYTES,
+    )
+    assert ok_m and errs_m == []
+
+    _, errs_m_bad = verify_manifest_integrity(
+        manifest,
+        expected_cv_bytes=b"wrong",
+        designated_cv_path="public/missing.pdf",
+        expected_content_bytes=b"wrong",
+    )
+    assert "cv_bytes_digest_mismatch" in errs_m_bad
+    assert "designated_cv_asset_digest_mismatch" in errs_m_bad
+    assert "content_bytes_digest_mismatch" in errs_m_bad
+
+
+def test_group_e_durable_release_persistence_and_file_adapter(tmp_path: Path) -> None:
+    qa_rep, _, _ = _qa_bundle()
+    binding = _binding(qa_rep)
+    manifest = _manifest(binding)
+    lifecycle = create_draft_release(candidate_binding=binding, created_at=_T0)
+
+    snap0 = build_release_store_snapshot(
+        revision=0,
+        updated_at=_T0,
+        pending_release_id=lifecycle.release_id,
+        last_verified_release_id=manifest.release_id,
+        manifests={manifest.release_id: manifest},
+        lifecycles={lifecycle.release_id: lifecycle},
+    )
+    mem = InMemoryReleaseStorage(snap0)
+    assert mem.load_snapshot() == snap0
+
+    # Idempotent commit of identical snapshot
+    assert mem.commit_snapshot(snap0, expected_revision=0) == snap0
+
+    # Revision conflict & invalid increment
+    snap1 = build_release_store_snapshot(
+        revision=1,
+        updated_at=_T0 + timedelta(seconds=10),
+        pending_release_id=lifecycle.release_id,
+        last_verified_release_id=manifest.release_id,
+        manifests={manifest.release_id: manifest},
+        lifecycles={lifecycle.release_id: lifecycle},
+    )
+    with pytest.raises(StaleRevisionError):
+        mem.commit_snapshot(snap1, expected_revision=99)
+
+    snap_jump = build_release_store_snapshot(
+        revision=5,
+        updated_at=_T0 + timedelta(seconds=10),
+        manifests={manifest.release_id: manifest},
+        lifecycles={lifecycle.release_id: lifecycle},
+    )
+    with pytest.raises(ReleaseError) as exc_jump:
+        mem.commit_snapshot(snap_jump, expected_revision=0)
+    assert exc_jump.value.code == "RELEASE_STORE_REVISION_INVALID"
+
+    assert mem.commit_snapshot(snap1, expected_revision=0).revision == 1
+
+    # Corrupt digest / missing references fail closed
+    with pytest.raises(ReleaseError) as exc_dig:
+        validate_release_store_snapshot(snap1.model_copy(update={"snapshot_digest": _SNAP_SHA}))
+    assert exc_dig.value.code == "RELEASE_STORE_DIGEST_MISMATCH"
+
+    with pytest.raises(ReleaseError) as exc_ref:
+        validate_release_store_snapshot(
+            build_release_store_snapshot(
+                revision=0,
+                updated_at=_T0,
+                pending_release_id="rel_missing_001",
+            )
+        )
+    assert exc_ref.value.code == "RELEASE_STORE_REFERENCE_MISSING"
+
+    # FileReleaseStorage initialize, reload, commit, lock conflict & corrupt file
+    store_path = tmp_path / "release_store.json"
+    fs = FileReleaseStorage(store_path)
+    with pytest.raises(StorageError):
+        fs.load_snapshot()
+    fs.initialize(snap0)
+    assert fs.load_snapshot() == snap0
+    with pytest.raises(StorageError):
+        fs.initialize(snap0)
+    assert fs.commit_snapshot(snap1, expected_revision=0).revision == 1
+
+    # Simulate held lockfile
+    lock_path = store_path.with_suffix(".json.lock")
+    lock_path.write_text("locked", encoding="utf-8")
+    with pytest.raises(StorageError):
+        fs.commit_snapshot(snap1, expected_revision=1)
+    lock_path.unlink()
+
+    # Corrupt persisted JSON
+    store_path.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ReleaseError) as exc_cor:
+        fs.load_snapshot()
+    assert exc_cor.value.code == "RELEASE_STORE_CORRUPT"
+
+
+def test_remaining_branch_coverage_guards() -> None:
+    qa_rep, qa_bind, qa_rcpt = _qa_bundle(classification="synthetic", release_ready=True)
+    binding = _binding(qa_rep)
+    approval = _approval(binding)
+    policy = ReleaseApprovalPolicy(
+        allowed_approvers=frozenset({"owner_real"}),
+        allowed_deployment_targets=frozenset({"portfolio_synth"}),
+    )
+    auth = HmacReceiptAuthority({"k1": _KEY})
+
+    # Unknown signing key & bad validity window
+    with pytest.raises(ValueError, match="Unknown"):
+        auth.issue_receipt(
+            receipt_id="rcpt_bad_001",
+            purpose="qa_execution",
+            issuer_id="ci_verifier",
+            key_id="missing_key",
+            release_id=binding.release_id,
+            payload_digest=_SNAP_SHA,
+            evidence_classification="synthetic",
+            issued_at=_T0,
+            expires_at=_T0 + timedelta(minutes=10),
+        )
+    with pytest.raises(ValueError, match="expires_at"):
+        auth.issue_receipt(
+            receipt_id="rcpt_bad_002",
+            purpose="qa_execution",
+            issuer_id="ci_verifier",
+            key_id="k1",
+            release_id=binding.release_id,
+            payload_digest=_SNAP_SHA,
+            evidence_classification="synthetic",
+            issued_at=_T0,
+            expires_at=_T0,
+        )
+
+    env = auth.issue_receipt(
+        receipt_id="rcpt_qa_002",
+        purpose="qa_execution",
+        issuer_id="ci_verifier",
+        key_id="k1",
+        release_id=binding.release_id,
+        payload_digest=qa_rep.report_digest,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(minutes=30),
+    )
+    # Unknown key + future issued_at
+    ok_u, errs_u = auth.verify_envelope(
+        env.model_copy(update={"key_id": "unknown"}),
+        expected_purpose="qa_execution",
+        expected_issuer_id="ci_verifier",
+        expected_release_id=binding.release_id,
+        expected_payload_digest=qa_rep.report_digest,
+        evaluation_time=_T0 - timedelta(minutes=5),
+        allow_synthetic=True,
+    )
+    assert not ok_u
+    assert "receipt_signing_key_unknown" in errs_u
+    assert "receipt_issued_in_future" in errs_u
+
+    # Adapter classification mismatch fails closed
+    adapter_bad = HmacReceiptVerifierAdapter(
+        authority=auth,
+        envelope=env.model_copy(update={"evidence_classification": "production"}),
+        expected_issuer_id="ci_verifier",
+        expected_release_id=binding.release_id,
+        evaluation_time=_T0,
+        allow_synthetic=True,
+    )
+    assert not adapter_bad.verify_receipt(
+        qa_rcpt, expected_bindings=qa_bind, evidence_classification="synthetic"
+    )
+
+    # expected_qa_bindings_missing & authorize_deployment_transition for_production=True
+    ok_miss_b, errs_miss_b = verify_release_approval(
+        binding=binding,
+        current_state=ReleaseState.AWAITING_APPROVAL,
+        current_portfolio_revision="rev_base_001",
+        qa_report=qa_rep,
+        approval=approval,
+        policy=policy,
+        issuer_verifier=_StubApprovalVerifier(),
+        evaluation_time=_T0,
+        for_production=False,
+        execution_receipt=qa_rcpt,
+    )
+    assert not ok_miss_b and "expected_qa_bindings_missing" in errs_miss_b
+
+    no_prod_dep, prod_dep_errs = authorize_deployment_transition(
+        binding=binding,
+        current_state=ReleaseState.APPROVED,
+        current_portfolio_revision="rev_base_001",
+        deployment_target="portfolio_synth",
+        approval_envelope=None,
+        qa_report=qa_rep,
+        expected_qa_bindings=qa_bind,
+        execution_receipt=qa_rcpt,
+        receipt_verifier=None,
+        artifact_bytes={"public/cv/resume.pdf": _CV_BYTES},
+        policy=policy,
+        authority=auth,
+        expected_issuer_id="ci_verifier",
+        key_id="k1",
+        evaluation_time=_T0,
+        for_production=True,
+    )
+    assert no_prod_dep is None and prod_dep_errs == ["production_publishing_disabled"]
+
+    # Store validation: manifest key mismatch, lifecycle key mismatch, missing last_verified
+    manifest = _manifest(binding)
+    lifecycle = create_draft_release(candidate_binding=binding, created_at=_T0)
+    with pytest.raises(ReleaseError) as exc_mk:
+        validate_release_store_snapshot(
+            build_release_store_snapshot(
+                revision=0,
+                updated_at=_T0,
+                manifests={"rel_other_999": manifest},
+            )
+        )
+    assert exc_mk.value.code == "RELEASE_STORE_CORRUPT"
+
+    with pytest.raises(ReleaseError) as exc_lk:
+        validate_release_store_snapshot(
+            build_release_store_snapshot(
+                revision=0,
+                updated_at=_T0,
+                lifecycles={"rel_other_999": lifecycle},
+            )
+        )
+    assert exc_lk.value.code == "RELEASE_STORE_CORRUPT"
+
+    with pytest.raises(ReleaseError) as exc_lv:
+        validate_release_store_snapshot(
+            build_release_store_snapshot(
+                revision=0,
+                updated_at=_T0,
+                last_verified_release_id="rel_missing_999",
+            )
+        )
+    assert exc_lv.value.code == "RELEASE_STORE_REFERENCE_MISSING"

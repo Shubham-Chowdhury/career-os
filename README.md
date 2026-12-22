@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), and **`T-701` Parts 1 & 2** (`CI #85` at `5fa6015`: `393 passed`, `96%` overall, `95.59%` aggregate, `browser.py` `99.26%`, `31` locked packages; Browser QA #1 verified on original commit `15aa259`, Chromium `161.0.8219.4`) are **Cloud-Verified with synthetic fixtures** (live production & manual review pending). **`T-702 Part 1`** (pure release contracts, 13-state machine, 12-field manifest & approval boundary, `Prompt 015-A`) is **implemented and awaiting hosted CI**. `T-702 Part 2`, `T-703`, `CP-6`, and `CP-7` are **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). `release_ready=False` remains enforced. Zero modifications have been made to `Portfolio-v2`.
+> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), **`T-701` Parts 1 & 2** (`CI #85`), and **`T-702 Part 1`** (`CI #87` at `2de8981`: `399 passed`, `96%` overall, `95.66%` aggregate, `release/state_machine.py` `100.00%`) are **Cloud-Verified with synthetic fixtures**. **`T-702 Part 2A`** (`Prompt 015-B`: trusted release authorization, HMAC receipts, exact artifact inventory, prior-release recovery integrity, replay protection, and durable `ReleaseStorage`) is **implemented and awaiting hosted CI #88**. `T-702 Part 2B`, `T-703`, `CP-6`, and `CP-7` are **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production publishing is DISABLED (`release_ready=False`).** Zero modifications have been made to `Portfolio-v2`.
 
 ---
 

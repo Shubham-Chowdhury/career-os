@@ -238,7 +238,9 @@ jobs:
               "src/careeros/qa/synthetic.py",
               "src/careeros/release/approval.py",
               "src/careeros/release/models.py",
+              "src/careeros/release/receipts.py",
               "src/careeros/release/state_machine.py",
+              "src/careeros/release/store.py",
           }
           norm_files = {k.replace("\\", "/"): v for k, v in files.items()}
           missing = sorted(m for m in required_cert_modules if m not in norm_files)

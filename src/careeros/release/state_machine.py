@@ -1,13 +1,15 @@
-"""Formal 13-state release lifecycle state machine (`MOD-08`, `T-702` Part 1)."""
+"""Formal 13-state release lifecycle state machine (`MOD-08`, `T-702` Part 2A)."""
 
 from __future__ import annotations
 
-from typing import Annotated
+from datetime import datetime
+from typing import Annotated, Literal
 
-from pydantic import Field, StrictInt, StrictStr
+from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationError
+from pydantic_core import PydanticSerializationError
 
 from careeros.errors import ReleaseError
-from careeros.knowledge.entities import NonEmptyStr
+from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel, UtcDatetime
 from careeros.release.models import (
     PERMITTED_TRANSITIONS,
@@ -15,9 +17,14 @@ from careeros.release.models import (
     CandidateApprovalBinding,
     DeploymentRecord,
     LiveVerificationEvidence,
+    ReleaseManifestV2,
     ReleaseState,
+    canonical_release_json,
     compute_candidate_binding_digest,
+    sha256_bytes,
+    verify_manifest_integrity,
 )
+from careeros.release.receipts import AuthenticatedReceiptEnvelope, HmacReceiptAuthority
 
 
 class ReleaseAuditEntry(StrictBaseModel):
@@ -25,6 +32,7 @@ class ReleaseAuditEntry(StrictBaseModel):
 
     sequence: StrictInt = Field(ge=1)
     event_id: NonEmptyStr = Field(max_length=128)
+    event_digest: Sha256Digest
     from_state: ReleaseState
     to_state: ReleaseState
     occurred_at: UtcDatetime
@@ -33,12 +41,27 @@ class ReleaseAuditEntry(StrictBaseModel):
     revision_after: StrictInt = Field(ge=1)
 
 
-class ManualRecoveryContext(StrictBaseModel):
-    """Explicit manual recovery authorization required for `RECOVERY_REQUIRED -> RESTORED`."""
+class AuthenticatedTransitionToken(StrictBaseModel):
+    """Authorization token bound to an exact release binding and signed receipt envelope."""
+
+    purpose: Literal["release_approval", "deployment_authorization"]
+    release_id: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")]
+    binding_digest: Sha256Digest
+    authority_mode: Literal["simulation", "production"] = "simulation"
+    receipt_envelope: AuthenticatedReceiptEnvelope
+
+
+class RecoveryVerificationContext(StrictBaseModel):
+    """Verified prior-release context required for `ROLLING_BACK/RECOVERY_REQUIRED -> RESTORED`."""
 
     operator: NonEmptyStr = Field(max_length=128)
     incident_reference: NonEmptyStr = Field(max_length=128)
+    prior_release_id: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")]
+    prior_manifest: ReleaseManifestV2
+    prior_content_still_public_authorized: StrictBool
     live_verification_evidence: LiveVerificationEvidence
+    evaluation_time: UtcDatetime
+    max_verification_age_hours: StrictInt = Field(default=24, ge=1, le=168)
 
 
 class ReleaseTransitionEvent(StrictBaseModel):
@@ -58,6 +81,12 @@ class ReleaseTransitionEvent(StrictBaseModel):
     live_verification_evidence: LiveVerificationEvidence | None = None
 
 
+def compute_event_payload_digest(event: ReleaseTransitionEvent) -> Sha256Digest:
+    """Compute canonical SHA-256 digest of a transition event payload."""
+    payload = event.model_dump(mode="json", warnings="error")
+    return sha256_bytes(canonical_release_json(payload))
+
+
 class ReleaseLifecycleRecord(StrictBaseModel):
     """Immutable snapshot of a release lifecycle record separating approval from deployment."""
 
@@ -65,10 +94,10 @@ class ReleaseLifecycleRecord(StrictBaseModel):
     state: ReleaseState
     revision: StrictInt = Field(ge=0)
     candidate_binding: CandidateApprovalBinding
-    binding_digest: NonEmptyStr
+    binding_digest: Sha256Digest
     deployment_record: DeploymentRecord = Field(default_factory=DeploymentRecord)
     superseded_by: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")] | None = None
-    processed_event_ids: tuple[StrictStr, ...] = ()
+    processed_event_digests: dict[StrictStr, Sha256Digest] = Field(default_factory=dict)
     audit_history: tuple[ReleaseAuditEntry, ...] = ()
     created_at: UtcDatetime
     updated_at: UtcDatetime
@@ -77,7 +106,7 @@ class ReleaseLifecycleRecord(StrictBaseModel):
 def create_draft_release(
     *,
     candidate_binding: CandidateApprovalBinding,
-    created_at: UtcDatetime,
+    created_at: datetime,
 ) -> ReleaseLifecycleRecord:
     """Create a new `DRAFT` release record anchored to an immutable candidate binding."""
     return ReleaseLifecycleRecord(
@@ -91,84 +120,238 @@ def create_draft_release(
     )
 
 
+def _revalidate_record(record: ReleaseLifecycleRecord) -> ReleaseLifecycleRecord:
+    try:
+        validated = ReleaseLifecycleRecord.model_validate(
+            record.model_dump(mode="python", warnings="error")
+        )
+    except (ValidationError, PydanticSerializationError) as exc:
+        raise ReleaseError(
+            "Release lifecycle record failed schema revalidation.",
+            code="RELEASE_RECORD_INVALID",
+        ) from exc
+
+    if validated.release_id != validated.candidate_binding.release_id:
+        raise ReleaseError(
+            "Lifecycle release_id does not match candidate binding.",
+            code="RELEASE_ID_MISMATCH",
+        )
+    recomputed = compute_candidate_binding_digest(validated.candidate_binding)
+    if validated.binding_digest != recomputed:
+        raise ReleaseError(
+            "Persisted candidate binding_digest does not match canonical binding.",
+            code="CANDIDATE_BINDING_TAMPERED",
+        )
+    return validated
+
+
+def _validate_recovery_context(ctx: RecoveryVerificationContext | None) -> LiveVerificationEvidence:
+    if ctx is None:
+        raise ReleaseError(
+            "Transition to RESTORED requires explicit RecoveryVerificationContext.",
+            code="RECOVERY_CONTEXT_REQUIRED",
+        )
+    if not ctx.prior_content_still_public_authorized:
+        raise ReleaseError(
+            "Cannot restore prior release content that is revoked or no longer public-approved.",
+            code="PRIOR_CONTENT_REVOKED",
+        )
+    ok_manifest, _ = verify_manifest_integrity(ctx.prior_manifest)
+    if not ok_manifest:
+        raise ReleaseError(
+            "Prior working release manifest failed integrity verification.",
+            code="PRIOR_MANIFEST_INVALID",
+        )
+    if ctx.prior_manifest.release_id != ctx.prior_release_id:
+        raise ReleaseError(
+            "Prior release ID does not match prior manifest release_id.",
+            code="PRIOR_RELEASE_ID_MISMATCH",
+        )
+    if ctx.prior_manifest.cv_pdf_digest is None:
+        raise ReleaseError(
+            "Prior working release manifest lacks cv_pdf_digest.",
+            code="PRIOR_CV_DIGEST_MISSING",
+        )
+    live = ctx.live_verification_evidence
+    if live.site_http_status != 200 or live.cv_http_status != 200:
+        raise ReleaseError(
+            "Recovery live verification must confirm HTTP 200 for site and CV.",
+            code="RECOVERY_VERIFICATION_FAILED",
+        )
+    if live.cv_live_sha256 != ctx.prior_manifest.cv_pdf_digest:
+        raise ReleaseError(
+            "Live restored CV digest does not match prior working release manifest.",
+            code="PRIOR_CV_DIGEST_MISMATCH",
+        )
+    elapsed = (ctx.evaluation_time - live.verified_at).total_seconds()
+    if elapsed < 0 or elapsed > ctx.max_verification_age_hours * 3600:
+        raise ReleaseError(
+            "Recovery live verification evidence is stale or future-dated.",
+            code="RECOVERY_VERIFICATION_STALE",
+        )
+    return live
+
+
 def transition_release_state(
     record: ReleaseLifecycleRecord,
     event: ReleaseTransitionEvent,
     *,
-    manual_recovery: ManualRecoveryContext | None = None,
-    auto_publish_authorized: bool = False,
+    approval_authorization: AuthenticatedTransitionToken | None = None,
+    deployment_authorization: AuthenticatedTransitionToken | None = None,
+    receipt_authority: HmacReceiptAuthority | None = None,
+    expected_issuer_id: str | None = None,
+    recovery_context: RecoveryVerificationContext | None = None,
 ) -> ReleaseLifecycleRecord:
     """Apply a validated, fail-closed transition returning a new immutable lifecycle record.
 
-    No state transition by itself constitutes production publication authority.
+    Production publication remains disabled; simulation tokens never grant production authority.
     """
-    if event.release_id != record.release_id:
+    validated = _revalidate_record(record)
+    if event.release_id != validated.release_id:
         raise ReleaseError(
             "Transition event release_id does not match record.",
             code="RELEASE_ID_MISMATCH",
         )
 
-    # Duplicate-event idempotency: already-applied event_id returns unchanged record.
-    if event.event_id in record.processed_event_ids:
-        return record
+    event_digest = compute_event_payload_digest(event)
+    existing_digest = validated.processed_event_digests.get(event.event_id)
+    if existing_digest is not None:
+        if existing_digest == event_digest:
+            return validated
+        raise ReleaseError(
+            "Event ID reused with conflicting payload.",
+            code="CONFLICTING_EVENT_REPLAY",
+        )
 
-    if event.expected_revision != record.revision:
+    if event.expected_revision != validated.revision:
         raise ReleaseError(
             f"Stale or concurrent revision: expected {event.expected_revision}, "
-            f"actual {record.revision}.",
+            f"actual {validated.revision}.",
             code="STALE_RELEASE_REVISION",
         )
 
-    if event.from_state != record.state:
+    if event.from_state != validated.state:
         raise ReleaseError(
             f"Event from_state '{event.from_state.value}' does not match "
-            f"current state '{record.state.value}'.",
+            f"current state '{validated.state.value}'.",
             code="RELEASE_FROM_STATE_MISMATCH",
         )
 
-    if record.state in TERMINAL_STATES:
+    if validated.state in TERMINAL_STATES:
         raise ReleaseError(
-            f"Cannot transition out of terminal state '{record.state.value}'.",
+            f"Cannot transition out of terminal state '{validated.state.value}'.",
             code="RELEASE_TERMINAL_STATE",
         )
 
-    allowed = PERMITTED_TRANSITIONS.get(record.state, frozenset())
+    allowed = PERMITTED_TRANSITIONS.get(validated.state, frozenset())
     if event.to_state not in allowed:
         raise ReleaseError(
-            f"Illegal transition '{record.state.value}' -> '{event.to_state.value}'.",
+            f"Illegal transition '{validated.state.value}' -> '{event.to_state.value}'.",
             code="ILLEGAL_RELEASE_TRANSITION",
         )
 
-    if event.occurred_at < record.updated_at:
+    if event.occurred_at < validated.updated_at:
         raise ReleaseError(
             "Transition timestamp precedes current record updated_at.",
             code="RELEASE_TIMESTAMP_REGRESSION",
         )
 
-    # OQ-07 default: VALIDATING -> APPROVED requires explicit auto-publish authorization.
-    if (
-        record.state == ReleaseState.VALIDATING
-        and event.to_state == ReleaseState.APPROVED
-        and not auto_publish_authorized
-    ):
+    # OQ-07 unresolved: direct VALIDATING -> APPROVED is unconditionally blocked.
+    if validated.state == ReleaseState.VALIDATING and event.to_state == ReleaseState.APPROVED:
         raise ReleaseError(
-            "Direct VALIDATING -> APPROVED transition requires explicit auto-publish policy.",
+            "Direct VALIDATING -> APPROVED transition blocked while OQ-07 is unresolved.",
             code="MANUAL_APPROVAL_REQUIRED",
         )
 
-    # Manual recovery must be modelled explicitly rather than silently skipping guards.
-    if record.state == ReleaseState.RECOVERY_REQUIRED and event.to_state == ReleaseState.RESTORED:
-        if manual_recovery is None:
+    # FIX-001: AWAITING_APPROVAL -> APPROVED requires authenticated approval token + HMAC verify.
+    if (
+        validated.state == ReleaseState.AWAITING_APPROVAL
+        and event.to_state == ReleaseState.APPROVED
+    ):
+        if approval_authorization is None:
             raise ReleaseError(
-                "RECOVERY_REQUIRED -> RESTORED requires explicit ManualRecoveryContext.",
-                code="MANUAL_RECOVERY_REQUIRED",
+                "AWAITING_APPROVAL -> APPROVED requires authenticated approval authorization.",
+                code="APPROVAL_AUTHORIZATION_REQUIRED",
             )
-        live_rec = manual_recovery.live_verification_evidence
-        if live_rec.site_http_status != 200 or live_rec.cv_http_status != 200:
+        if approval_authorization.authority_mode == "production":
             raise ReleaseError(
-                "Manual recovery live verification must confirm HTTP 200 for site and CV.",
-                code="RECOVERY_VERIFICATION_FAILED",
+                "Production approval authorization is disabled in T-702 Part 2A.",
+                code="PRODUCTION_PUBLISHING_DISABLED",
             )
+        if (
+            approval_authorization.purpose != "release_approval"
+            or approval_authorization.release_id != validated.release_id
+            or approval_authorization.binding_digest != validated.binding_digest
+        ):
+            raise ReleaseError(
+                "Approval authorization does not match release binding.",
+                code="APPROVAL_AUTHORIZATION_MISMATCH",
+            )
+        if receipt_authority is None or not expected_issuer_id:
+            raise ReleaseError(
+                "Trusted receipt_authority and expected_issuer_id are required for approval.",
+                code="APPROVAL_RECEIPT_VERIFIER_REQUIRED",
+            )
+        ok_env, env_errs = receipt_authority.verify_envelope(
+            approval_authorization.receipt_envelope,
+            expected_purpose="release_approval",
+            expected_issuer_id=expected_issuer_id,
+            expected_release_id=validated.release_id,
+            expected_payload_digest=validated.binding_digest,
+            evaluation_time=event.occurred_at,
+            allow_synthetic=True,
+        )
+        if not ok_env:
+            raise ReleaseError(
+                f"Approval receipt verification failed: {', '.join(env_errs)}.",
+                code="APPROVAL_RECEIPT_INVALID",
+            )
+
+    # FIX-002: APPROVED -> DEPLOYING requires authenticated deployment token + HMAC verify.
+    if validated.state == ReleaseState.APPROVED and event.to_state == ReleaseState.DEPLOYING:
+        if deployment_authorization is None:
+            raise ReleaseError(
+                "APPROVED -> DEPLOYING requires authenticated deployment authorization.",
+                code="DEPLOYMENT_AUTHORIZATION_REQUIRED",
+            )
+        if deployment_authorization.authority_mode == "production":
+            raise ReleaseError(
+                "Production deployment authorization is disabled in T-702 Part 2A.",
+                code="PRODUCTION_PUBLISHING_DISABLED",
+            )
+        if (
+            deployment_authorization.purpose != "deployment_authorization"
+            or deployment_authorization.release_id != validated.release_id
+            or deployment_authorization.binding_digest != validated.binding_digest
+        ):
+            raise ReleaseError(
+                "Deployment authorization does not match release binding.",
+                code="DEPLOYMENT_AUTHORIZATION_MISMATCH",
+            )
+        if receipt_authority is None or not expected_issuer_id:
+            raise ReleaseError(
+                "Trusted receipt_authority and expected_issuer_id are required for deployment.",
+                code="DEPLOYMENT_RECEIPT_VERIFIER_REQUIRED",
+            )
+        ok_env, env_errs = receipt_authority.verify_envelope(
+            deployment_authorization.receipt_envelope,
+            expected_purpose="deployment_authorization",
+            expected_issuer_id=expected_issuer_id,
+            expected_release_id=validated.release_id,
+            expected_payload_digest=validated.binding_digest,
+            evaluation_time=event.occurred_at,
+            allow_synthetic=True,
+        )
+        if not ok_env:
+            raise ReleaseError(
+                f"Deployment receipt verification failed: {', '.join(env_errs)}.",
+                code="DEPLOYMENT_RECEIPT_INVALID",
+            )
+
+    # FIX-005: Both ROLLING_BACK -> RESTORED and RECOVERY_REQUIRED -> RESTORED verify prior release.
+    verified_recovery_live: LiveVerificationEvidence | None = None
+    if event.to_state == ReleaseState.RESTORED:
+        verified_recovery_live = _validate_recovery_context(recovery_context)
 
     if event.to_state == ReleaseState.SUPERSEDED and not event.superseded_by:
         raise ReleaseError(
@@ -194,50 +377,50 @@ def transition_release_state(
                 "PUBLISHED transition requires HTTP 200 for both live site and CV.",
                 code="LIVE_VERIFICATION_HTTP_NOT_200",
             )
-        if live.cv_live_sha256 != record.candidate_binding.cv_pdf_digest:
+        if live.cv_live_sha256 != validated.candidate_binding.cv_pdf_digest:
             raise ReleaseError(
                 "Live CV digest does not match immutable candidate binding.",
                 code="LIVE_CV_DIGEST_MISMATCH",
             )
 
-    next_rev = record.revision + 1
-    new_deployment = record.deployment_record.model_copy(
+    next_rev = validated.revision + 1
+    new_deployment = validated.deployment_record.model_copy(
         update={
             "deployment_identifier": (
-                event.deployment_identifier or record.deployment_record.deployment_identifier
+                event.deployment_identifier or validated.deployment_record.deployment_identifier
             ),
             "target_commit_sha": (
-                event.target_commit_sha or record.deployment_record.target_commit_sha
+                event.target_commit_sha or validated.deployment_record.target_commit_sha
             ),
             "live_verification_evidence": (
-                manual_recovery.live_verification_evidence
-                if manual_recovery is not None
-                else (
-                    event.live_verification_evidence
-                    or record.deployment_record.live_verification_evidence
-                )
+                verified_recovery_live
+                or event.live_verification_evidence
+                or validated.deployment_record.live_verification_evidence
             ),
             "updated_at": event.occurred_at,
         }
     )
     entry = ReleaseAuditEntry(
-        sequence=len(record.audit_history) + 1,
+        sequence=len(validated.audit_history) + 1,
         event_id=event.event_id,
-        from_state=record.state,
+        event_digest=event_digest,
+        from_state=validated.state,
         to_state=event.to_state,
         occurred_at=event.occurred_at,
         actor=event.actor,
         reason=event.reason,
         revision_after=next_rev,
     )
-    return record.model_copy(
+    new_digests = dict(validated.processed_event_digests)
+    new_digests[event.event_id] = event_digest
+    return validated.model_copy(
         update={
             "state": event.to_state,
             "revision": next_rev,
             "deployment_record": new_deployment,
-            "superseded_by": event.superseded_by or record.superseded_by,
-            "processed_event_ids": (*record.processed_event_ids, event.event_id),
-            "audit_history": (*record.audit_history, entry),
+            "superseded_by": event.superseded_by or validated.superseded_by,
+            "processed_event_digests": new_digests,
+            "audit_history": (*validated.audit_history, entry),
             "updated_at": event.occurred_at,
         }
     )

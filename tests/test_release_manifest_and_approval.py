@@ -144,7 +144,7 @@ def test_asset_path_safety_and_canonical_serialization() -> None:
     assert validate_safe_public_asset_path("public/cv/resume.pdf") == (True, None)
     assert validate_safe_public_asset_path("") == (False, "invalid_asset_path")
     assert validate_safe_public_asset_path("public\\cv.pdf") == (False, "invalid_asset_path")
-    assert validate_safe_public_asset_path("C:/cv.pdf") == (False, "windows_drive_asset_path")
+    assert validate_safe_public_asset_path("C:/cv.pdf") == (False, "windows_drive_or_stream_path")
     assert validate_safe_public_asset_path("/etc/passwd") == (False, "absolute_asset_path")
     assert validate_safe_public_asset_path("../secret") == (False, "asset_path_traversal")
     assert validate_safe_public_asset_path(".github/workflows/ci.yml") == (

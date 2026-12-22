@@ -1,22 +1,31 @@
-"""Read-only candidate preview and trusted approval boundary (`MOD-08`, `T-702` Part 1)."""
+"""Read-only candidate preview and trusted approval/deployment boundary (`MOD-08`, `T-702`)."""
 
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal, Protocol
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel, UtcDatetime
-from careeros.qa.models import QAReport
+from careeros.qa.models import (
+    QAReport,
+    QAReportBindings,
+    ReceiptVerifierProtocol,
+    TrustedExecutionReceipt,
+    verify_trusted_qa_report,
+)
 from careeros.release.models import (
     CandidateApprovalBinding,
     ReleaseState,
     canonical_release_json,
     compute_candidate_binding_digest,
+    verify_artifact_inventory,
 )
+from careeros.release.receipts import AuthenticatedReceiptEnvelope, HmacReceiptAuthority
+from careeros.release.state_machine import AuthenticatedTransitionToken
 
 
 class ReleaseApprovalPolicy(StrictBaseModel):
@@ -26,6 +35,8 @@ class ReleaseApprovalPolicy(StrictBaseModel):
     allowed_approvers: frozenset[StrictStr] = Field(default_factory=frozenset)
     require_production_qa: StrictBool = True
     max_approval_age_hours: StrictInt = Field(default=168, ge=1, le=2400)
+    revoked_approval_ids: frozenset[StrictStr] = Field(default_factory=frozenset)
+    allowed_deployment_targets: frozenset[StrictStr] = Field(default_factory=frozenset)
 
 
 class CandidatePreview(StrictBaseModel):
@@ -127,12 +138,13 @@ def verify_release_approval(
     issuer_verifier: ApprovalVerifierProtocol | None,
     evaluation_time: datetime,
     for_production: bool = True,
+    expected_qa_bindings: QAReportBindings | None = None,
+    execution_receipt: TrustedExecutionReceipt | None = None,
+    receipt_verifier: ReceiptVerifierProtocol | None = None,
+    artifact_bytes: dict[str, bytes] | None = None,
+    require_artifact_bytes: bool = False,
 ) -> tuple[bool, list[str]]:
-    """Fail-closed verification of release approval against exact candidate bindings & QA.
-
-    Always leaves `release_ready=False` outside a live `T-702` trusted issuer; caller-supplied
-    approval records alone can never authorize publication.
-    """
+    """Fail-closed verification of release approval against exact candidate bindings & QA."""
     errors: list[str] = []
 
     if current_state != ReleaseState.AWAITING_APPROVAL:
@@ -140,6 +152,13 @@ def verify_release_approval(
 
     if current_portfolio_revision != binding.expected_portfolio_revision:
         errors.append("portfolio_revision_changed")
+
+    _, inv_errors = verify_artifact_inventory(
+        binding.public_asset_digests,
+        artifact_bytes,
+        require_bytes=require_artifact_bytes,
+    )
+    errors.extend(inv_errors)
 
     if qa_report is None:
         errors.append("qa_report_missing")
@@ -155,6 +174,23 @@ def verify_release_approval(
                 errors.append("synthetic_qa_not_production_authorized")
             if not qa_report.release_ready:
                 errors.append("qa_release_ready_false")
+        if (
+            expected_qa_bindings is not None
+            or execution_receipt is not None
+            or receipt_verifier is not None
+        ):
+            if expected_qa_bindings is None:
+                errors.append("expected_qa_bindings_missing")
+            else:
+                _, qa_receipt_errors = verify_trusted_qa_report(
+                    qa_report,
+                    expected_bindings=expected_qa_bindings,
+                    execution_receipt=execution_receipt,
+                    receipt_verifier=receipt_verifier,
+                    expected_candidate_id=binding.release_id,
+                    allow_synthetic=not for_production,
+                )
+                errors.extend(qa_receipt_errors)
 
     if approval is None:
         errors.append("approval_missing")
@@ -162,6 +198,8 @@ def verify_release_approval(
 
     if approval.decision != "approved":
         errors.append("approval_not_granted")
+    if approval.approval_id in policy.revoked_approval_ids:
+        errors.append("approval_revoked")
 
     if approval.release_id != binding.release_id:
         errors.append("approval_release_id_mismatch")
@@ -194,7 +232,170 @@ def verify_release_approval(
 
     if issuer_verifier is None:
         errors.append("approval_issuer_verifier_missing")
-    elif not issuer_verifier.verify_approval_issuer(approval, expected_binding=binding):
-        errors.append("approval_issuer_verification_failed")
+    else:
+        try:
+            verified = issuer_verifier.verify_approval_issuer(approval, expected_binding=binding)
+        except Exception:
+            errors.append("approval_issuer_verifier_error")
+        else:
+            if not verified:
+                errors.append("approval_issuer_verification_failed")
 
     return not errors, sorted(set(errors))
+
+
+def authorize_approval_transition(
+    *,
+    binding: CandidateApprovalBinding,
+    current_state: ReleaseState,
+    current_portfolio_revision: str,
+    qa_report: QAReport | None,
+    approval: ReleaseApprovalSubmission | None,
+    policy: ReleaseApprovalPolicy,
+    issuer_verifier: ApprovalVerifierProtocol | None,
+    expected_qa_bindings: QAReportBindings,
+    execution_receipt: TrustedExecutionReceipt | None,
+    receipt_verifier: ReceiptVerifierProtocol | None,
+    artifact_bytes: dict[str, bytes] | None,
+    authority: HmacReceiptAuthority,
+    key_id: str,
+    issuer_id: str,
+    evaluation_time: datetime,
+    ttl_minutes: int = 30,
+    for_production: bool = True,
+) -> tuple[AuthenticatedTransitionToken | None, list[str]]:
+    """Verify full approval + authoritative QA receipt + artifact bytes before issuing token."""
+    if for_production:
+        return None, ["production_publishing_disabled"]
+
+    ok, errors = verify_release_approval(
+        binding=binding,
+        current_state=current_state,
+        current_portfolio_revision=current_portfolio_revision,
+        qa_report=qa_report,
+        approval=approval,
+        policy=policy,
+        issuer_verifier=issuer_verifier,
+        evaluation_time=evaluation_time,
+        for_production=False,
+        expected_qa_bindings=expected_qa_bindings,
+        execution_receipt=execution_receipt,
+        receipt_verifier=receipt_verifier,
+        artifact_bytes=artifact_bytes,
+        require_artifact_bytes=True,
+    )
+    if not ok or approval is None:
+        return None, errors
+
+    binding_digest = compute_candidate_binding_digest(binding)
+    envelope = authority.issue_receipt(
+        receipt_id=f"rcpt_appr_{approval.approval_id.removeprefix('appr_')}",
+        purpose="release_approval",
+        issuer_id=issuer_id,
+        key_id=key_id,
+        release_id=binding.release_id,
+        payload_digest=binding_digest,
+        evidence_classification="synthetic",
+        issued_at=evaluation_time,
+        expires_at=evaluation_time + timedelta(minutes=ttl_minutes),
+    )
+    return (
+        AuthenticatedTransitionToken(
+            purpose="release_approval",
+            release_id=binding.release_id,
+            binding_digest=binding_digest,
+            authority_mode="simulation",
+            receipt_envelope=envelope,
+        ),
+        [],
+    )
+
+
+def authorize_deployment_transition(
+    *,
+    binding: CandidateApprovalBinding,
+    current_state: ReleaseState,
+    current_portfolio_revision: str,
+    deployment_target: str,
+    approval_envelope: AuthenticatedReceiptEnvelope | None,
+    qa_report: QAReport | None,
+    expected_qa_bindings: QAReportBindings,
+    execution_receipt: TrustedExecutionReceipt | None,
+    receipt_verifier: ReceiptVerifierProtocol | None,
+    artifact_bytes: dict[str, bytes] | None,
+    policy: ReleaseApprovalPolicy,
+    authority: HmacReceiptAuthority,
+    expected_issuer_id: str,
+    key_id: str,
+    evaluation_time: datetime,
+    ttl_minutes: int = 15,
+    for_production: bool = True,
+) -> tuple[AuthenticatedTransitionToken | None, list[str]]:
+    """Re-verify approval receipt, QA receipt, target, and exact artifacts before deployment."""
+    errors: list[str] = []
+    if for_production:
+        return None, ["production_publishing_disabled"]
+
+    if current_state != ReleaseState.APPROVED:
+        errors.append("release_not_approved_for_deploy")
+    if current_portfolio_revision != binding.expected_portfolio_revision:
+        errors.append("portfolio_revision_changed")
+    if deployment_target not in policy.allowed_deployment_targets:
+        errors.append("unauthorized_deployment_target")
+
+    _, inv_errors = verify_artifact_inventory(
+        binding.public_asset_digests,
+        artifact_bytes,
+        require_bytes=True,
+    )
+    errors.extend(inv_errors)
+
+    binding_digest = compute_candidate_binding_digest(binding)
+    _, appr_env_errors = authority.verify_envelope(
+        approval_envelope,
+        expected_purpose="release_approval",
+        expected_issuer_id=expected_issuer_id,
+        expected_release_id=binding.release_id,
+        expected_payload_digest=binding_digest,
+        evaluation_time=evaluation_time,
+        allow_synthetic=True,
+    )
+    errors.extend(appr_env_errors)
+
+    if qa_report is None:
+        errors.append("qa_report_missing")
+    else:
+        _, qa_errors = verify_trusted_qa_report(
+            qa_report,
+            expected_bindings=expected_qa_bindings,
+            execution_receipt=execution_receipt,
+            receipt_verifier=receipt_verifier,
+            expected_candidate_id=binding.release_id,
+            allow_synthetic=True,
+        )
+        errors.extend(qa_errors)
+
+    if errors:
+        return None, sorted(set(errors))
+
+    envelope = authority.issue_receipt(
+        receipt_id=f"rcpt_dep_{binding.release_id.removeprefix('rel_')}",
+        purpose="deployment_authorization",
+        issuer_id=expected_issuer_id,
+        key_id=key_id,
+        release_id=binding.release_id,
+        payload_digest=binding_digest,
+        evidence_classification="synthetic",
+        issued_at=evaluation_time,
+        expires_at=evaluation_time + timedelta(minutes=ttl_minutes),
+    )
+    return (
+        AuthenticatedTransitionToken(
+            purpose="deployment_authorization",
+            release_id=binding.release_id,
+            binding_digest=binding_digest,
+            authority_mode="simulation",
+            receipt_envelope=envelope,
+        ),
+        [],
+    )

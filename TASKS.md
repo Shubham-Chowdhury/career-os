@@ -56,8 +56,9 @@
   - **Part 1 (Core Privacy, Grounding, Artifact & Portfolio QA):** [x] `HOSTED CI #82 & #85 VERIFIED (SYNTHETIC)` (`CI #85` at `5fa6015`, `runs/50884449795`: `393 passed`, `95.59%` aggregate, `browser.py` `99.26%`).
   - **Part 2 (Hosted Playwright Visual, Mobile, A11y & Link QA):** [x] `HOSTED SYNTHETIC VERIFIED` (`Browser QA #1` at original commit `15aa259`, `runs/50880945420`, Chromium `161.0.8219.4`, `6/6` negative controls; `TEST-015`/`TEST-016`/`TEST-017` **PASSED hosted synthetic automated**; live production & manual review pending; `release_ready=False`).
 - [-] `T-702`: Implement `MOD-08` release manifests, candidate preview, atomic deploy, and rollback manager:
-  - **Part 1 (Release Contracts, 13-State Machine, 12-Field Manifest & Approval Boundary):** `CORRECTED — AWAITING HOSTED CI #87` (`Prompt 015-A1`: fixed `NonEmptyStr` imports after `CI #86` `runs/51061108087`; 7 open release-security blockers logged for `Prompt 015-B`; `OQ-07` manual-approval default).
-  - **Part 2 (Durable Persistence, Trusted Receipt Signing, Atomic Deploy & Recovery Execution):** `NOT STARTED`.
+  - **Part 1 (Release Contracts, 13-State Machine, 12-Field Manifest & Approval Boundary):** [x] `HOSTED CI #87 VERIFIED (SYNTHETIC)` (`2de8981`, `runs/51063719636`: `399 passed`, `95.66%` aggregate; `approval.py` `97.30%`, `models.py` `96.92%`, `state_machine.py` `100.00%`).
+  - **Part 2A (Trusted Release Authorization, HMAC Receipts, Event Integrity & Durable Persistence):** `IMPLEMENTED — AWAITING HOSTED CI #88` (`Prompt 015-B`, `FIX-001`–`FIX-007`, production publishing disabled).
+  - **Part 2B (External Deployment Adapter, Live Verification & Rollback Execution):** `NOT STARTED`.
 - [ ] `T-703`: Implement daily lightweight GitHub Actions check + 240-hour reconciliation + `workflow_dispatch` controls.
 - **Checkpoint `CP-7`:** Full end-to-end dry run (`preview` + simulated `publish` + simulated `rollback`) passes in CI.
 

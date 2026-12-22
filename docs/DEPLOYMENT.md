@@ -79,15 +79,15 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 
 ---
 
-## 4. Implementation Status (`T-702 Part 1` — `Prompt 015-A1`)
+## 4. Implementation Status (`T-702` — `Prompt 015-B`)
 
-- **`src/careeros/release/` (`CORRECTED — AWAITING HOSTED CI #87`):** Implements the 13-state `ReleaseState` lifecycle (`state_machine.py`), 12-field `ReleaseManifestV2` (`models.py`), and read-only `CandidatePreview` + fail-closed `ApprovalVerifierProtocol` boundary (`approval.py`). `CI #86` (`runs/51061108087`) failed on 3 `NonEmptyStr` import errors (no tests/coverage executed), now corrected to import from `careeros.knowledge.entities`.
-- **Open Release-Security Blockers (`Prompt 015-B`, NOT yet implemented):**
-  1. `AWAITING_APPROVAL -> APPROVED` does not yet require the authenticated result of `verify_release_approval()`.
-  2. `APPROVED -> DEPLOYING` must require valid trusted approval and QA receipts.
-  3. Release approval must validate authoritative QA bindings rather than solely matching report and snapshot digests.
-  4. Artifact verification must reject unexpected additional artifacts.
-  5. Restoration must verify the prior working release's CV digest, not merely HTTP status.
-  6. Duplicate event IDs must distinguish an identical replay from a conflicting event payload.
-  7. Durable release storage must enforce atomic revision checks and authoritative lifecycle integrity.
-- **Boundaries:** Digest integrity does not establish issuer authenticity. Synthetic QA and approval evidence never authorize production publication (`release_ready=False`).
+- **Part 1 (`HOSTED CI #87 VERIFIED — SYNTHETIC` at `2de8981`, `runs/51063719636`):** `399 passed in 43.50s`, `95.66%` aggregate protected coverage (`release/approval.py` `97.30%`, `release/models.py` `96.92%`, `release/state_machine.py` `100.00%`).
+- **Part 2A (`IMPLEMENTED — AWAITING HOSTED CI #88`):**
+  1. `FIX-001`: **IMPLEMENTED** — `AWAITING_APPROVAL -> APPROVED` requires `AuthenticatedTransitionToken` issued by `authorize_approval_transition()`; `VALIDATING -> APPROVED` unconditionally blocked while `OQ-07` unresolved.
+  2. `FIX-002`: **IMPLEMENTED** — `APPROVED -> DEPLOYING` requires `AuthenticatedTransitionToken` from `authorize_deployment_transition()` (simulation only; `for_production=True` fails closed with `production_publishing_disabled`).
+  3. `FIX-003`: **IMPLEMENTED** — Reuses `verify_trusted_qa_report()` via `HmacReceiptAuthority` / `HmacReceiptVerifierAdapter` (domain-separated HMAC-SHA256, `hmac.compare_digest()`, injected keys, fail-closed exceptions).
+  4. `FIX-004`: **IMPLEMENTED** — `verify_artifact_inventory()` rejects missing, modified, and unexpected undeclared artifacts; `validate_safe_public_asset_path()` & `validate_asset_path_map()` block traversal, encoded paths, alternate streams, repeated slashes, and case collisions.
+  5. `FIX-005`: **IMPLEMENTED** — Both `ROLLING_BACK -> RESTORED` and `RECOVERY_REQUIRED -> RESTORED` require `RecoveryVerificationContext` (verified prior manifest, prior CV digest match, fresh HTTP `200`, `prior_content_still_public_authorized=True`).
+  6. `FIX-006`: **IMPLEMENTED** — `processed_event_digests` distinguishes exact replay from conflicting reuse (`CONFLICTING_EVENT_REPLAY`); `_revalidate_record()` verifies `binding_digest` before every transition.
+  7. `FIX-007`: **IMPLEMENTED** — Dedicated `ReleaseStorage` (`ReleaseStoreSnapshot` `1.0.0`, separate from `VaultStateBundle` `1.0.0`) with `InMemoryReleaseStorage` and `FileReleaseStorage` (single-host lockfile + atomic rename fixture; not distributed cloud locking).
+- **Still Open:** Live production key provisioning, distributed GitHub-backed release store adapter, real external deployment adapter, live HTTP verification, and automated rollback execution (`T-702 Part 2B`). **Production publishing remains DISABLED (`release_ready=False`).**

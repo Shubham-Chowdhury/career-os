@@ -47,6 +47,6 @@ CareerOS uses **no paid recovery infrastructure**. All recovery relies on Git co
 
 ---
 
-## 3. State-Machine Recovery Enforcement (`T-702 Part 1` — `Prompt 015-A`)
+## 3. State-Machine Recovery Enforcement (`T-702 Part 2A` — `Prompt 015-B`)
 
-- `src/careeros/release/state_machine.py` enforces explicit `ManualRecoveryContext` (operator, incident reference, live HTTP `200` verification evidence) for `RECOVERY_REQUIRED -> RESTORED`, rejects illegal transitions out of terminal states (`VALIDATION_FAILED`, `REJECTED`, `SUPERSEDED`, `PUBLISHED`, `RESTORED`), and preserves immutable `CandidateApprovalBinding` digests across rollback and recovery transitions. Live `Job 11` recovery execution remains pending in later `T-702` prompts.
+- `src/careeros/release/state_machine.py` enforces explicit `RecoveryVerificationContext` for **both** `ROLLING_BACK -> RESTORED` and `RECOVERY_REQUIRED -> RESTORED`: verifies prior manifest integrity, `prior_release_id`, live HTTP `200` for site and CV, `cv_live_sha256 == prior_manifest.cv_pdf_digest`, freshness window, and `prior_content_still_public_authorized=True` (revoked/private prior content fails closed with `PRIOR_CONTENT_REVOKED`). Rejects illegal transitions out of terminal states and tampered `binding_digest`s. Live `Job 11` recovery execution remains pending in `T-702 Part 2B`.

@@ -1,4 +1,4 @@
-"""Tests for the 13-state release lifecycle state machine (`MOD-08`, `T-702` Part 1)."""
+"""Tests for the 13-state release lifecycle state machine (`MOD-08`, `T-702` Part 2A)."""
 
 from __future__ import annotations
 
@@ -12,10 +12,15 @@ from careeros.release.models import (
     TERMINAL_STATES,
     CandidateApprovalBinding,
     LiveVerificationEvidence,
+    ReleaseManifestV2,
     ReleaseState,
+    compute_candidate_binding_digest,
+    compute_manifest_digest,
 )
+from careeros.release.receipts import HmacReceiptAuthority
 from careeros.release.state_machine import (
-    ManualRecoveryContext,
+    AuthenticatedTransitionToken,
+    RecoveryVerificationContext,
     ReleaseTransitionEvent,
     create_draft_release,
     transition_release_state,
@@ -26,6 +31,9 @@ _SHA_A = f"sha256:{'a' * 64}"
 _SHA_B = f"sha256:{'b' * 64}"
 _SHA_C = f"sha256:{'c' * 64}"
 _SHA_D = f"sha256:{'d' * 64}"
+_SYNTH_KEY = b"synthetic-test-key-not-for-production-0001"
+_AUTH = HmacReceiptAuthority({"k1": _SYNTH_KEY})
+_ISSUER = "issuer_synth"
 
 
 def _binding(*, release_id: str = "rel_20261222_001") -> CandidateApprovalBinding:
@@ -43,6 +51,22 @@ def _binding(*, release_id: str = "rel_20261222_001") -> CandidateApprovalBindin
     )
 
 
+def _prior_manifest(*, release_id: str = "rel_20261212_001") -> ReleaseManifestV2:
+    base = ReleaseManifestV2(
+        release_id=release_id,
+        input_snapshot_digest=_SHA_A,
+        expected_portfolio_revision="prior001",
+        approved_content_digest=_SHA_B,
+        cv_pdf_digest=_SHA_C,
+        public_asset_digests={"public/cv/resume.pdf": _SHA_C},
+        rendering_tool_versions={"python": "3.12", "typst": "0.14.2"},
+        approval_identity_or_policy="owner_manual:appr_000",
+        validation_results={"qa_schema_integrity": "pass"},
+        deployment_identifier="dep_000",
+    )
+    return base.model_copy(update={"manifest_digest": compute_manifest_digest(base)})
+
+
 def _live_ok(at: datetime, *, cv_sha: str = _SHA_C) -> LiveVerificationEvidence:
     return LiveVerificationEvidence(
         verified_at=at,
@@ -52,12 +76,40 @@ def _live_ok(at: datetime, *, cv_sha: str = _SHA_C) -> LiveVerificationEvidence:
     )
 
 
+def _sim_token(
+    binding: CandidateApprovalBinding,
+    *,
+    purpose: str,
+    mode: str = "simulation",
+) -> AuthenticatedTransitionToken:
+    digest = compute_candidate_binding_digest(binding)
+    env = _AUTH.issue_receipt(
+        receipt_id=f"rcpt_{purpose[:4]}_001",
+        purpose=purpose,  # type: ignore[arg-type]
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=binding.release_id,
+        payload_digest=digest,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    return AuthenticatedTransitionToken(
+        purpose=purpose,  # type: ignore[arg-type]
+        release_id=binding.release_id,
+        binding_digest=digest,
+        authority_mode=mode,  # type: ignore[arg-type]
+        receipt_envelope=env,
+    )
+
+
 def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
     assert len(ReleaseState) == 13
     assert set(PERMITTED_TRANSITIONS) == set(ReleaseState)
     assert len(TERMINAL_STATES) == 5
 
-    rec = create_draft_release(candidate_binding=_binding(), created_at=_T0)
+    bnd = _binding()
+    rec = create_draft_release(candidate_binding=bnd, created_at=_T0)
     orig_binding_digest = rec.binding_digest
     assert rec.state == ReleaseState.DRAFT
     assert rec.revision == 0
@@ -88,6 +140,65 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
             reason="Core QA passed",
         ),
     )
+    # Missing approval token fails closed even with owner-like actor
+    with pytest.raises(ReleaseError) as exc_no_appr:
+        transition_release_state(
+            rec,
+            ReleaseTransitionEvent(
+                event_id="evt_03_forged",
+                release_id=rec.release_id,
+                expected_revision=2,
+                from_state=ReleaseState.AWAITING_APPROVAL,
+                to_state=ReleaseState.APPROVED,
+                occurred_at=_T0 + timedelta(seconds=30),
+                actor="owner_manual",
+                reason="forged",
+            ),
+        )
+    assert exc_no_appr.value.code == "APPROVAL_AUTHORIZATION_REQUIRED"
+
+    # Forged signature token fails closed even in simulation mode
+    valid_appr_tok = _sim_token(bnd, purpose="release_approval")
+    forged_env = valid_appr_tok.receipt_envelope.model_copy(update={"signature": "0" * 64})
+    with pytest.raises(ReleaseError) as exc_forged_sig:
+        transition_release_state(
+            rec,
+            ReleaseTransitionEvent(
+                event_id="evt_03_badsig",
+                release_id=rec.release_id,
+                expected_revision=2,
+                from_state=ReleaseState.AWAITING_APPROVAL,
+                to_state=ReleaseState.APPROVED,
+                occurred_at=_T0 + timedelta(seconds=30),
+                actor="owner_manual",
+                reason="forged sig",
+            ),
+            approval_authorization=valid_appr_tok.model_copy(
+                update={"receipt_envelope": forged_env}
+            ),
+            receipt_authority=_AUTH,
+            expected_issuer_id=_ISSUER,
+        )
+    assert exc_forged_sig.value.code == "APPROVAL_RECEIPT_INVALID"
+
+    # Missing receipt_authority fails closed
+    with pytest.raises(ReleaseError) as exc_no_auth:
+        transition_release_state(
+            rec,
+            ReleaseTransitionEvent(
+                event_id="evt_03_noauth",
+                release_id=rec.release_id,
+                expected_revision=2,
+                from_state=ReleaseState.AWAITING_APPROVAL,
+                to_state=ReleaseState.APPROVED,
+                occurred_at=_T0 + timedelta(seconds=30),
+                actor="owner_manual",
+                reason="no authority",
+            ),
+            approval_authorization=valid_appr_tok,
+        )
+    assert exc_no_auth.value.code == "APPROVAL_RECEIPT_VERIFIER_REQUIRED"
+
     rec = transition_release_state(
         rec,
         ReleaseTransitionEvent(
@@ -100,7 +211,28 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
             actor="owner_manual",
             reason="Owner approved exact digest",
         ),
+        approval_authorization=valid_appr_tok,
+        receipt_authority=_AUTH,
+        expected_issuer_id=_ISSUER,
     )
+    # Missing deployment token fails closed
+    with pytest.raises(ReleaseError) as exc_no_dep:
+        transition_release_state(
+            rec,
+            ReleaseTransitionEvent(
+                event_id="evt_04_forged",
+                release_id=rec.release_id,
+                expected_revision=3,
+                from_state=ReleaseState.APPROVED,
+                to_state=ReleaseState.DEPLOYING,
+                occurred_at=_T0 + timedelta(seconds=40),
+                actor="job_9",
+                reason="missing token",
+                deployment_identifier="dep_001",
+            ),
+        )
+    assert exc_no_dep.value.code == "DEPLOYMENT_AUTHORIZATION_REQUIRED"
+
     rec = transition_release_state(
         rec,
         ReleaseTransitionEvent(
@@ -115,6 +247,9 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
             deployment_identifier="dep_001",
             target_commit_sha="def5678",
         ),
+        deployment_authorization=_sim_token(bnd, purpose="deployment_authorization"),
+        receipt_authority=_AUTH,
+        expected_issuer_id=_ISSUER,
     )
     rec = transition_release_state(
         rec,
@@ -130,41 +265,35 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
         ),
     )
     t_pub = _T0 + timedelta(seconds=60)
-    rec = transition_release_state(
-        rec,
-        ReleaseTransitionEvent(
-            event_id="evt_06",
-            release_id=rec.release_id,
-            expected_revision=5,
-            from_state=ReleaseState.VERIFYING,
-            to_state=ReleaseState.PUBLISHED,
-            occurred_at=t_pub,
-            actor="job_9",
-            reason="Live HTTP 200 verified",
-            live_verification_evidence=_live_ok(t_pub),
-        ),
+    ev_pub = ReleaseTransitionEvent(
+        event_id="evt_06",
+        release_id=rec.release_id,
+        expected_revision=5,
+        from_state=ReleaseState.VERIFYING,
+        to_state=ReleaseState.PUBLISHED,
+        occurred_at=t_pub,
+        actor="job_9",
+        reason="Live HTTP 200 verified",
+        live_verification_evidence=_live_ok(t_pub),
     )
+    rec = transition_release_state(rec, ev_pub)
     assert rec.state == ReleaseState.PUBLISHED
     assert rec.revision == 6
     assert len(rec.audit_history) == 6
     assert rec.binding_digest == orig_binding_digest
     assert rec.deployment_record.deployment_identifier == "dep_001"
 
-    # Duplicate event is strictly idempotent
-    replay = transition_release_state(
-        rec,
-        ReleaseTransitionEvent(
-            event_id="evt_06",
-            release_id=rec.release_id,
-            expected_revision=5,
-            from_state=ReleaseState.VERIFYING,
-            to_state=ReleaseState.PUBLISHED,
-            occurred_at=t_pub,
-            actor="job_9",
-            reason="Replay",
-        ),
-    )
+    # Exact duplicate event replay is strictly idempotent
+    replay = transition_release_state(rec, ev_pub)
     assert replay == rec
+
+    # Same event_id with conflicting payload fails closed (FIX-006)
+    with pytest.raises(ReleaseError) as exc_conf:
+        transition_release_state(
+            rec,
+            ev_pub.model_copy(update={"reason": "Conflicting replay"}),
+        )
+    assert exc_conf.value.code == "CONFLICTING_EVENT_REPLAY"
 
     # Terminal state rejects further transitions
     with pytest.raises(ReleaseError) as exc:
@@ -184,8 +313,9 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
     assert exc.value.code == "RELEASE_TERMINAL_STATE"
 
 
-def test_rollback_manual_recovery_and_terminal_branches() -> None:
-    rec = create_draft_release(candidate_binding=_binding(), created_at=_T0)
+def test_rollback_manual_recovery_and_prior_release_integrity() -> None:
+    bnd = _binding()
+    rec = create_draft_release(candidate_binding=bnd, created_at=_T0)
     rec = transition_release_state(
         rec,
         ReleaseTransitionEvent(
@@ -199,7 +329,7 @@ def test_rollback_manual_recovery_and_terminal_branches() -> None:
             reason="start",
         ),
     )
-    # VALIDATING -> APPROVED blocked by default (OQ-07)
+    # VALIDATING -> APPROVED unconditionally blocked while OQ-07 unresolved
     with pytest.raises(ReleaseError) as exc_auto:
         transition_release_state(
             rec,
@@ -216,44 +346,61 @@ def test_rollback_manual_recovery_and_terminal_branches() -> None:
         )
     assert exc_auto.value.code == "MANUAL_APPROVAL_REQUIRED"
 
-    # Authorized auto-publish path -> DEPLOYING -> ROLLING_BACK -> RECOVERY_REQUIRED -> RESTORED
     rec = transition_release_state(
         rec,
         ReleaseTransitionEvent(
-            event_id="e2",
+            event_id="e2_await",
             release_id=rec.release_id,
             expected_revision=1,
             from_state=ReleaseState.VALIDATING,
-            to_state=ReleaseState.APPROVED,
+            to_state=ReleaseState.AWAITING_APPROVAL,
             occurred_at=_T0 + timedelta(seconds=1),
-            actor="policy",
-            reason="auto allowed",
+            actor="job_8",
+            reason="await",
         ),
-        auto_publish_authorized=True,
+    )
+    rec = transition_release_state(
+        rec,
+        ReleaseTransitionEvent(
+            event_id="e2_app",
+            release_id=rec.release_id,
+            expected_revision=2,
+            from_state=ReleaseState.AWAITING_APPROVAL,
+            to_state=ReleaseState.APPROVED,
+            occurred_at=_T0 + timedelta(seconds=2),
+            actor="owner",
+            reason="approved",
+        ),
+        approval_authorization=_sim_token(bnd, purpose="release_approval"),
+        receipt_authority=_AUTH,
+        expected_issuer_id=_ISSUER,
     )
     rec = transition_release_state(
         rec,
         ReleaseTransitionEvent(
             event_id="e3",
             release_id=rec.release_id,
-            expected_revision=2,
+            expected_revision=3,
             from_state=ReleaseState.APPROVED,
             to_state=ReleaseState.DEPLOYING,
-            occurred_at=_T0 + timedelta(seconds=2),
+            occurred_at=_T0 + timedelta(seconds=3),
             actor="job_9",
             reason="deploy",
             deployment_identifier="dep_002",
         ),
+        deployment_authorization=_sim_token(bnd, purpose="deployment_authorization"),
+        receipt_authority=_AUTH,
+        expected_issuer_id=_ISSUER,
     )
     rec = transition_release_state(
         rec,
         ReleaseTransitionEvent(
             event_id="e4",
             release_id=rec.release_id,
-            expected_revision=3,
+            expected_revision=4,
             from_state=ReleaseState.DEPLOYING,
             to_state=ReleaseState.ROLLING_BACK,
-            occurred_at=_T0 + timedelta(seconds=3),
+            occurred_at=_T0 + timedelta(seconds=4),
             actor="job_11",
             reason="deploy error",
         ),
@@ -263,10 +410,10 @@ def test_rollback_manual_recovery_and_terminal_branches() -> None:
         ReleaseTransitionEvent(
             event_id="e5",
             release_id=rec.release_id,
-            expected_revision=4,
+            expected_revision=5,
             from_state=ReleaseState.ROLLING_BACK,
             to_state=ReleaseState.RECOVERY_REQUIRED,
-            occurred_at=_T0 + timedelta(seconds=4),
+            occurred_at=_T0 + timedelta(seconds=5),
             actor="job_11",
             reason="rollback failed",
         ),
@@ -275,69 +422,169 @@ def test_rollback_manual_recovery_and_terminal_branches() -> None:
         transition_release_state(
             rec,
             ReleaseTransitionEvent(
-                event_id="e6",
+                event_id="e6_none",
                 release_id=rec.release_id,
-                expected_revision=5,
+                expected_revision=6,
                 from_state=ReleaseState.RECOVERY_REQUIRED,
                 to_state=ReleaseState.RESTORED,
-                occurred_at=_T0 + timedelta(seconds=5),
+                occurred_at=_T0 + timedelta(seconds=6),
                 actor="owner",
                 reason="restore",
             ),
         )
-    assert exc_mr.value.code == "MANUAL_RECOVERY_REQUIRED"
+    assert exc_mr.value.code == "RECOVERY_CONTEXT_REQUIRED"
 
-    bad_ctx = ManualRecoveryContext(
-        operator="owner",
-        incident_reference="inc_001",
-        live_verification_evidence=LiveVerificationEvidence(
-            verified_at=_T0 + timedelta(seconds=5),
-            site_http_status=503,
-            cv_http_status=200,
-            cv_live_sha256=_SHA_C,
-        ),
-    )
-    with pytest.raises(ReleaseError) as exc_bad_rec:
+    prior = _prior_manifest()
+    # Revoked prior content rejected
+    with pytest.raises(ReleaseError) as exc_revoked:
         transition_release_state(
             rec,
             ReleaseTransitionEvent(
-                event_id="e6_bad",
+                event_id="e6_rev",
                 release_id=rec.release_id,
-                expected_revision=5,
+                expected_revision=6,
                 from_state=ReleaseState.RECOVERY_REQUIRED,
                 to_state=ReleaseState.RESTORED,
-                occurred_at=_T0 + timedelta(seconds=5),
+                occurred_at=_T0 + timedelta(seconds=6),
                 actor="owner",
-                reason="restore",
+                reason="restore revoked",
             ),
-            manual_recovery=bad_ctx,
+            recovery_context=RecoveryVerificationContext(
+                operator="owner",
+                incident_reference="inc_001",
+                prior_release_id=prior.release_id,
+                prior_manifest=prior,
+                prior_content_still_public_authorized=False,
+                live_verification_evidence=_live_ok(_T0 + timedelta(seconds=6)),
+                evaluation_time=_T0 + timedelta(seconds=6),
+            ),
         )
-    assert exc_bad_rec.value.code == "RECOVERY_VERIFICATION_FAILED"
+    assert exc_revoked.value.code == "PRIOR_CONTENT_REVOKED"
 
-    good_ctx = ManualRecoveryContext(
-        operator="owner",
-        incident_reference="inc_001",
-        live_verification_evidence=_live_ok(_T0 + timedelta(seconds=6)),
-    )
+    # Tampered prior manifest rejected
+    with pytest.raises(ReleaseError) as exc_pm:
+        transition_release_state(
+            rec,
+            ReleaseTransitionEvent(
+                event_id="e6_pm",
+                release_id=rec.release_id,
+                expected_revision=6,
+                from_state=ReleaseState.RECOVERY_REQUIRED,
+                to_state=ReleaseState.RESTORED,
+                occurred_at=_T0 + timedelta(seconds=6),
+                actor="owner",
+                reason="tampered prior",
+            ),
+            recovery_context=RecoveryVerificationContext(
+                operator="owner",
+                incident_reference="inc_001",
+                prior_release_id=prior.release_id,
+                prior_manifest=prior.model_copy(update={"manifest_digest": _SHA_A}),
+                prior_content_still_public_authorized=True,
+                live_verification_evidence=_live_ok(_T0 + timedelta(seconds=6)),
+                evaluation_time=_T0 + timedelta(seconds=6),
+            ),
+        )
+    assert exc_pm.value.code == "PRIOR_MANIFEST_INVALID"
+
+    # Wrong live CV digest despite HTTP 200 rejected
+    with pytest.raises(ReleaseError) as exc_cv:
+        transition_release_state(
+            rec,
+            ReleaseTransitionEvent(
+                event_id="e6_cv",
+                release_id=rec.release_id,
+                expected_revision=6,
+                from_state=ReleaseState.RECOVERY_REQUIRED,
+                to_state=ReleaseState.RESTORED,
+                occurred_at=_T0 + timedelta(seconds=6),
+                actor="owner",
+                reason="wrong cv",
+            ),
+            recovery_context=RecoveryVerificationContext(
+                operator="owner",
+                incident_reference="inc_001",
+                prior_release_id=prior.release_id,
+                prior_manifest=prior,
+                prior_content_still_public_authorized=True,
+                live_verification_evidence=_live_ok(_T0 + timedelta(seconds=6), cv_sha=_SHA_A),
+                evaluation_time=_T0 + timedelta(seconds=6),
+            ),
+        )
+    assert exc_cv.value.code == "PRIOR_CV_DIGEST_MISMATCH"
+
+    # Stale recovery verification rejected
+    with pytest.raises(ReleaseError) as exc_stale:
+        transition_release_state(
+            rec,
+            ReleaseTransitionEvent(
+                event_id="e6_stale",
+                release_id=rec.release_id,
+                expected_revision=6,
+                from_state=ReleaseState.RECOVERY_REQUIRED,
+                to_state=ReleaseState.RESTORED,
+                occurred_at=_T0 + timedelta(seconds=6),
+                actor="owner",
+                reason="stale",
+            ),
+            recovery_context=RecoveryVerificationContext(
+                operator="owner",
+                incident_reference="inc_001",
+                prior_release_id=prior.release_id,
+                prior_manifest=prior,
+                prior_content_still_public_authorized=True,
+                live_verification_evidence=_live_ok(_T0 - timedelta(hours=48)),
+                evaluation_time=_T0,
+            ),
+        )
+    assert exc_stale.value.code == "RECOVERY_VERIFICATION_STALE"
+
+    # Valid manual recovery succeeds
     rec = transition_release_state(
         rec,
         ReleaseTransitionEvent(
             event_id="e6_ok",
             release_id=rec.release_id,
-            expected_revision=5,
+            expected_revision=6,
             from_state=ReleaseState.RECOVERY_REQUIRED,
             to_state=ReleaseState.RESTORED,
             occurred_at=_T0 + timedelta(seconds=6),
             actor="owner",
             reason="manual restore verified",
         ),
-        manual_recovery=good_ctx,
+        recovery_context=RecoveryVerificationContext(
+            operator="owner",
+            incident_reference="inc_001",
+            prior_release_id=prior.release_id,
+            prior_manifest=prior,
+            prior_content_still_public_authorized=True,
+            live_verification_evidence=_live_ok(_T0 + timedelta(seconds=6)),
+            evaluation_time=_T0 + timedelta(seconds=6),
+        ),
     )
     assert rec.state == ReleaseState.RESTORED
 
 
 def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
-    rec = create_draft_release(candidate_binding=_binding(), created_at=_T0)
+    bnd = _binding()
+    rec = create_draft_release(candidate_binding=bnd, created_at=_T0)
+
+    # Tampered binding_digest via model_copy fails closed
+    with pytest.raises(ReleaseError) as exc_tamp:
+        transition_release_state(
+            rec.model_copy(update={"binding_digest": _SHA_A}),
+            ReleaseTransitionEvent(
+                event_id="t1",
+                release_id=rec.release_id,
+                expected_revision=0,
+                from_state=ReleaseState.DRAFT,
+                to_state=ReleaseState.VALIDATING,
+                occurred_at=_T0,
+                actor="job_6",
+                reason="tampered",
+            ),
+        )
+    assert exc_tamp.value.code == "CANDIDATE_BINDING_TAMPERED"
 
     # Release ID mismatch
     with pytest.raises(ReleaseError) as exc_id:
@@ -424,7 +671,6 @@ def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
         )
     assert exc_ts.value.code == "RELEASE_TIMESTAMP_REGRESSION"
 
-    # Move through VALIDATING -> AWAITING_APPROVAL -> check SUPERSEDED / DEPLOYING / PUBLISHED
     rec = transition_release_state(
         rec,
         ReleaseTransitionEvent(
@@ -484,6 +730,24 @@ def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
     assert rec_sup.state == ReleaseState.SUPERSEDED
     assert rec_sup.superseded_by == "rel_20261223_001"
 
+    # Production approval token rejected in Part 2A
+    with pytest.raises(ReleaseError) as exc_prod_appr:
+        transition_release_state(
+            rec_await,
+            ReleaseTransitionEvent(
+                event_id="ok3_prod",
+                release_id=rec.release_id,
+                expected_revision=2,
+                from_state=ReleaseState.AWAITING_APPROVAL,
+                to_state=ReleaseState.APPROVED,
+                occurred_at=_T0,
+                actor="owner",
+                reason="prod blocked",
+            ),
+            approval_authorization=_sim_token(bnd, purpose="release_approval", mode="production"),
+        )
+    assert exc_prod_appr.value.code == "PRODUCTION_PUBLISHING_DISABLED"
+
     rec_app = transition_release_state(
         rec_await,
         ReleaseTransitionEvent(
@@ -496,7 +760,31 @@ def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
             actor="owner",
             reason="approved",
         ),
+        approval_authorization=_sim_token(bnd, purpose="release_approval"),
+        receipt_authority=_AUTH,
+        expected_issuer_id=_ISSUER,
     )
+    # Production deployment token rejected in Part 2A
+    with pytest.raises(ReleaseError) as exc_prod_dep:
+        transition_release_state(
+            rec_app,
+            ReleaseTransitionEvent(
+                event_id="ok4_prod",
+                release_id=rec.release_id,
+                expected_revision=3,
+                from_state=ReleaseState.APPROVED,
+                to_state=ReleaseState.DEPLOYING,
+                occurred_at=_T0,
+                actor="job_9",
+                reason="prod deploy blocked",
+                deployment_identifier="dep_003",
+            ),
+            deployment_authorization=_sim_token(
+                bnd, purpose="deployment_authorization", mode="production"
+            ),
+        )
+    assert exc_prod_dep.value.code == "PRODUCTION_PUBLISHING_DISABLED"
+
     with pytest.raises(ReleaseError) as exc_dep:
         transition_release_state(
             rec_app,
@@ -510,6 +798,9 @@ def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
                 actor="job_9",
                 reason="missing deploy id",
             ),
+            deployment_authorization=_sim_token(bnd, purpose="deployment_authorization"),
+            receipt_authority=_AUTH,
+            expected_issuer_id=_ISSUER,
         )
     assert exc_dep.value.code == "DEPLOYMENT_ID_REQUIRED"
 
@@ -527,6 +818,9 @@ def test_illegal_stale_timestamp_and_precondition_rejections() -> None:
                 reason="deploy",
                 deployment_identifier="dep_003",
             ),
+            deployment_authorization=_sim_token(bnd, purpose="deployment_authorization"),
+            receipt_authority=_AUTH,
+            expected_issuer_id=_ISSUER,
         ),
         ReleaseTransitionEvent(
             event_id="ok5_ver",

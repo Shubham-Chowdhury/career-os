@@ -1,4 +1,4 @@
-"""Release lifecycle states, 12-field manifest, and integrity helpers (`MOD-08`, `T-702` Part 1)."""
+"""Release lifecycle states, 12-field manifest, and integrity helpers (`MOD-08`, `T-702`)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from datetime import datetime
 from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal
+from urllib.parse import unquote
 
 from pydantic import Field, StrictInt, StrictStr, ValidationError, model_validator
 from pydantic_core import PydanticSerializationError
@@ -23,7 +24,7 @@ RELEASE_MANIFEST_SCHEMA_VERSION: Final[Literal["2.0.0"]] = "2.0.0"
 _WINDOWS_DRIVE_RE: Final[re.Pattern[str]] = re.compile(r"^[a-zA-Z]:")
 _RELEASE_ID_PATTERN: Final[str] = r"^rel_[a-zA-Z0-9_-]{3,64}$"
 _FORBIDDEN_ASSET_PREFIXES: Final[frozenset[str]] = frozenset(
-    {".git", ".github", ".env", "node_modules"}
+    {".git", ".github", ".env", "node_modules", ".secrets"}
 )
 
 
@@ -89,23 +90,48 @@ def canonical_release_json(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def _sha256_bytes(raw: bytes) -> Sha256Digest:
+def sha256_bytes(raw: bytes) -> Sha256Digest:
+    """Return canonical `sha256:<hex>` digest for raw bytes."""
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
 def validate_safe_public_asset_path(raw_path: str) -> tuple[bool, str | None]:
-    """Validate a repository-relative public asset path against traversal and unsafe prefixes."""
-    if not raw_path or any(ch == "\x00" or ch == "\\" or ord(ch) < 32 for ch in raw_path):
+    """Validate a repository-relative public asset path against traversal and unsafe syntax."""
+    if not raw_path or raw_path != raw_path.strip():
         return False, "invalid_asset_path"
-    if _WINDOWS_DRIVE_RE.match(raw_path):
-        return False, "windows_drive_asset_path"
+    if any(ch == "\x00" or ch == "\\" or ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        return False, "invalid_asset_path"
+    if _WINDOWS_DRIVE_RE.match(raw_path) or ":" in raw_path:
+        return False, "windows_drive_or_stream_path"
     if raw_path.startswith("/"):
         return False, "absolute_asset_path"
+    if "//" in raw_path:
+        return False, "repeated_separator_path"
+    decoded = unquote(raw_path)
+    if decoded != raw_path:
+        return False, "encoded_asset_path_rejected"
+    parts = raw_path.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False, "asset_path_traversal"
     posix = PurePosixPath(raw_path)
     if posix.is_absolute() or ".." in posix.parts or "." in posix.parts:
         return False, "asset_path_traversal"
     if not posix.parts or posix.parts[0].lower() in _FORBIDDEN_ASSET_PREFIXES:
         return False, "forbidden_asset_prefix"
+    return True, None
+
+
+def validate_asset_path_map(asset_digests: dict[str, str]) -> tuple[bool, str | None]:
+    """Validate all asset paths and reject case-insensitive/normalized collisions."""
+    seen_lower: dict[str, str] = {}
+    for raw_path in asset_digests:
+        ok, reason = validate_safe_public_asset_path(raw_path)
+        if not ok:
+            return False, reason
+        norm = raw_path.lower()
+        if norm in seen_lower:
+            return False, "asset_path_case_collision"
+        seen_lower[norm] = raw_path
     return True, None
 
 
@@ -134,17 +160,16 @@ class CandidateApprovalBinding(StrictBaseModel):
 
     @model_validator(mode="after")
     def _validate_asset_paths(self) -> CandidateApprovalBinding:
-        for asset_path in self.public_asset_digests:
-            ok, reason = validate_safe_public_asset_path(asset_path)
-            if not ok:
-                raise ValueError(f"Unsafe public asset path '{asset_path}': {reason}")
+        ok, reason = validate_asset_path_map(self.public_asset_digests)
+        if not ok:
+            raise ValueError(f"Unsafe public asset path map: {reason}")
         return self
 
 
 def compute_candidate_binding_digest(binding: CandidateApprovalBinding) -> Sha256Digest:
     """Compute canonical SHA-256 digest of an immutable candidate approval binding."""
     payload = binding.model_dump(mode="json", warnings="error")
-    return _sha256_bytes(canonical_release_json(payload))
+    return sha256_bytes(canonical_release_json(payload))
 
 
 class DeploymentRecord(StrictBaseModel):
@@ -164,7 +189,6 @@ class ReleaseManifestV2(StrictBaseModel):
     """
 
     schema_version: Literal["2.0.0"] = RELEASE_MANIFEST_SCHEMA_VERSION
-    # 12 documented fields:
     release_id: Annotated[str, Field(pattern=_RELEASE_ID_PATTERN)]
     previous_release_id: Annotated[str, Field(pattern=_RELEASE_ID_PATTERN)] | None = None
     input_snapshot_digest: Sha256Digest
@@ -177,15 +201,13 @@ class ReleaseManifestV2(StrictBaseModel):
     validation_results: dict[StrictStr, StrictStr] = Field(default_factory=dict)
     deployment_identifier: StrictStr | None = Field(default=None, max_length=128)
     live_verification_evidence: LiveVerificationEvidence | None = None
-    # Integrity metadata:
     manifest_digest: Sha256Digest | None = None
 
     @model_validator(mode="after")
     def _validate_paths(self) -> ReleaseManifestV2:
-        for asset_path in self.public_asset_digests:
-            ok, reason = validate_safe_public_asset_path(asset_path)
-            if not ok:
-                raise ValueError(f"Unsafe public asset path '{asset_path}': {reason}")
+        ok, reason = validate_asset_path_map(self.public_asset_digests)
+        if not ok:
+            raise ValueError(f"Unsafe public asset path map: {reason}")
         return self
 
     def to_knowledge_manifest(
@@ -214,15 +236,51 @@ class ReleaseManifestV2(StrictBaseModel):
 def compute_manifest_digest(manifest: ReleaseManifestV2) -> Sha256Digest:
     """Compute canonical SHA-256 digest of a ReleaseManifestV2 excluding `manifest_digest`."""
     payload = manifest.model_dump(mode="json", warnings="error", exclude={"manifest_digest"})
-    return _sha256_bytes(canonical_release_json(payload))
+    return sha256_bytes(canonical_release_json(payload))
+
+
+def verify_artifact_inventory(
+    expected_digests: dict[str, Sha256Digest],
+    artifact_bytes: dict[str, bytes] | None,
+    *,
+    require_bytes: bool = False,
+) -> tuple[bool, list[str]]:
+    """Verify exact artifact inventory: reject missing, modified, or unexpected files."""
+    if artifact_bytes is None:
+        return (False, ["artifact_bytes_required"]) if require_bytes else (True, [])
+
+    errors: list[str] = []
+    ok, path_err = validate_asset_path_map(expected_digests)
+    if not ok:
+        errors.append(f"declared_asset_path_invalid:{path_err}")
+
+    for path in sorted(artifact_bytes):
+        ok_p, reason = validate_safe_public_asset_path(path)
+        if not ok_p:
+            errors.append(f"artifact_path_unsafe:{reason}")
+        elif path not in expected_digests:
+            errors.append(f"unexpected_artifact:{path}")
+
+    for path, expected_digest in sorted(expected_digests.items()):
+        raw = artifact_bytes.get(path)
+        if raw is None:
+            errors.append(f"artifact_bytes_missing:{path}")
+        elif sha256_bytes(raw) != expected_digest:
+            errors.append(f"artifact_bytes_mismatch:{path}")
+
+    return not errors, sorted(set(errors))
 
 
 def verify_manifest_integrity(
     manifest: ReleaseManifestV2,
     *,
     artifact_bytes: dict[str, bytes] | None = None,
+    require_artifact_bytes: bool = False,
+    expected_cv_bytes: bytes | None = None,
+    designated_cv_path: str | None = None,
+    expected_content_bytes: bytes | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify canonical manifest digest, unsafe asset paths, and optional artifact bytes."""
+    """Verify canonical manifest digest, exact artifact inventory, CV and content bytes."""
     try:
         validated = ReleaseManifestV2.model_validate(
             manifest.model_dump(mode="python", warnings="error")
@@ -238,13 +296,31 @@ def verify_manifest_integrity(
         if validated.manifest_digest != recomputed:
             errors.append("manifest_digest_mismatch")
 
-    if artifact_bytes is not None:
-        for path, expected_digest in sorted(validated.public_asset_digests.items()):
-            raw = artifact_bytes.get(path)
-            if raw is None:
-                errors.append(f"artifact_bytes_missing:{path}")
-            elif _sha256_bytes(raw) != expected_digest:
-                errors.append(f"artifact_bytes_mismatch:{path}")
+    _, inv_errors = verify_artifact_inventory(
+        validated.public_asset_digests,
+        artifact_bytes,
+        require_bytes=require_artifact_bytes,
+    )
+    errors.extend(inv_errors)
+
+    if expected_cv_bytes is not None:
+        cv_sha = sha256_bytes(expected_cv_bytes)
+        if validated.cv_pdf_digest is None or cv_sha != validated.cv_pdf_digest:
+            errors.append("cv_bytes_digest_mismatch")
+
+    if designated_cv_path is not None:
+        ok_cv, reason = validate_safe_public_asset_path(designated_cv_path)
+        if not ok_cv:
+            errors.append(f"designated_cv_path_invalid:{reason}")
+        elif (
+            validated.cv_pdf_digest is None
+            or validated.public_asset_digests.get(designated_cv_path) != validated.cv_pdf_digest
+        ):
+            errors.append("designated_cv_asset_digest_mismatch")
+
+    if expected_content_bytes is not None:
+        if sha256_bytes(expected_content_bytes) != validated.approved_content_digest:
+            errors.append("content_bytes_digest_mismatch")
 
     return not errors, sorted(set(errors))
 
@@ -254,9 +330,14 @@ def validate_manifest_for_stage(
     stage: ReleaseState,
     *,
     artifact_bytes: dict[str, bytes] | None = None,
+    require_artifact_bytes: bool = False,
 ) -> tuple[bool, list[str]]:
     """Enforce stage-dependent manifest requirements without fabricating future-stage fields."""
-    _, errors = verify_manifest_integrity(manifest, artifact_bytes=artifact_bytes)
+    _, errors = verify_manifest_integrity(
+        manifest,
+        artifact_bytes=artifact_bytes,
+        require_artifact_bytes=require_artifact_bytes,
+    )
 
     if stage == ReleaseState.DRAFT:
         if manifest.deployment_identifier is not None:
