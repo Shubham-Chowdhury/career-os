@@ -19,6 +19,7 @@ from careeros.release.models import (
     compute_candidate_binding_digest,
     compute_deployment_verification_digest,
 )
+from careeros.release.provider import is_valid_git_oid
 from careeros.release.receipts import (
     DEFAULT_MAX_CLOCK_SKEW_SECONDS,
     MAX_CLOCK_SKEW_SECONDS,
@@ -357,6 +358,53 @@ class AuthenticatedReleasePersistence:
                         evaluation_time=evaluation_time,
                         error_code="DEPLOYMENT_RECEIPT_INVALID",
                     )
+                    if (
+                        entry.event.target_commit_sha is not None
+                        and dep_rec.target_commit_sha != entry.event.target_commit_sha
+                    ):
+                        raise ReleaseError(
+                            "Deployment target_commit_sha contradicts authenticated event.",
+                            code="DEPLOYMENT_METADATA_CONTRADICTION",
+                        )
+                    native_fields = (
+                        dep_rec.repository,
+                        dep_rec.branch,
+                        dep_rec.base_commit_sha,
+                        dep_rec.prepared_tree_sha,
+                        dep_rec.deployment_plan_digest,
+                        dep_rec.deployment_authorization_receipt_id,
+                    )
+                    if any(f is not None for f in native_fields):
+                        if not all(f is not None for f in native_fields):
+                            raise ReleaseError(
+                                "Native deployment preparation metadata must be complete.",
+                                code="DEPLOYMENT_METADATA_INCOMPLETE",
+                            )
+                        assert dep_rec.base_commit_sha is not None
+                        assert dep_rec.prepared_tree_sha is not None
+                        assert dep_rec.target_commit_sha is not None
+                        if (
+                            not is_valid_git_oid(dep_rec.base_commit_sha)
+                            or not is_valid_git_oid(dep_rec.prepared_tree_sha)
+                            or not is_valid_git_oid(dep_rec.target_commit_sha)
+                        ):
+                            raise ReleaseError(
+                                "Native deployment metadata contains invalid Git OID.",
+                                code="INVALID_GIT_OID",
+                            )
+                        if dep_rec.base_commit_sha != bnd.expected_portfolio_revision:
+                            raise ReleaseError(
+                                "Native base_commit_sha contradicts candidate binding revision.",
+                                code="DEPLOYMENT_METADATA_CONTRADICTION",
+                            )
+                        if (
+                            dep_env is not None
+                            and dep_rec.deployment_authorization_receipt_id != dep_env.receipt_id
+                        ):
+                            raise ReleaseError(
+                                "Deployment receipt ID contradicts persisted envelope.",
+                                code="DEPLOYMENT_METADATA_CONTRADICTION",
+                            )
                 elif entry.to_state == ReleaseState.PUBLISHED:
                     if old_lc is None or old_lc.state != ReleaseState.VERIFYING:
                         raise ReleaseError(

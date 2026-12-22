@@ -30,6 +30,14 @@ from careeros.release.persistence import (
     AuthenticatedReleasePersistence,
     PersistenceAuthorizationContext,
 )
+from careeros.release.provider import (
+    PreparedNativeCommit,
+    ProviderNativeAmbiguousError,
+    ProviderNativeTransientError,
+    ProviderNativeTransportProtocol,
+    is_valid_git_oid,
+    verify_native_readback,
+)
 from careeros.release.receipts import AuthenticatedReceiptEnvelope, HmacReceiptAuthority
 from careeros.release.state_machine import (
     AuthenticatedTransitionToken,
@@ -610,6 +618,704 @@ def execute_atomic_deployment(
         base_commit_sha=current_head,
         target_commit_sha=landed_sha,
         plan_digest=plan.plan_digest,
+        status=status,
+        persisted_state=ReleaseState.VERIFYING,
+        attempts_used=attempts,
+        transport_kind=transport.transport_kind,
+        hosting_atomicity_verified=False,
+    )
+
+
+def _validate_prepared_commit(
+    prepared: PreparedNativeCommit,
+    *,
+    plan: DeploymentPlan,
+    expected_base_sha: str,
+) -> None:
+    expected_ref = f"refs/heads/{plan.branch}"
+    if not prepared.supports_exact_ref_cas:
+        raise ReleaseError(
+            "Provider does not guarantee exact compare-and-swap ref updates.",
+            code="CAS_UNSUPPORTED",
+        )
+    if (
+        prepared.repository != plan.repository
+        or prepared.branch != plan.branch
+        or prepared.qualified_ref != expected_ref
+    ):
+        raise ReleaseError(
+            "Prepared native commit target contradicts deployment plan.",
+            code="DEPLOYMENT_TARGET_MISMATCH",
+        )
+    if (
+        not is_valid_git_oid(prepared.base_commit_sha)
+        or not is_valid_git_oid(prepared.prepared_commit_sha)
+        or not is_valid_git_oid(prepared.prepared_tree_sha)
+    ):
+        raise ReleaseError(
+            "Prepared native commit returned an invalid 40-char Git OID.",
+            code="INVALID_GIT_OID",
+        )
+    if prepared.base_commit_sha != expected_base_sha:
+        raise ReleaseError(
+            "Prepared native commit base SHA contradicts authorized base commit.",
+            code="DEPLOYMENT_COMMIT_MISMATCH",
+        )
+    if prepared.prepared_commit_sha == expected_base_sha:
+        raise ReleaseError(
+            "Prepared native commit must advance beyond base commit.",
+            code="REF_UPDATE_NOOP_REJECTED",
+        )
+    if prepared.plan_digest != plan.plan_digest or dict(
+        sorted(prepared.artifact_digests.items())
+    ) != dict(sorted(plan.artifact_digests.items())):
+        raise ReleaseError(
+            "Prepared native commit plan or artifact digests contradict deployment plan.",
+            code="DEPLOYMENT_ARTIFACT_INVALID",
+        )
+
+
+def _persist_verifying_after_native_commit(
+    *,
+    persistence: AuthenticatedReleasePersistence,
+    release_id: str,
+    verify_event_id: str,
+    actor: str,
+    evaluation_time: datetime,
+    landed_sha: str,
+    deployment_identifier: str,
+) -> None:
+    snap = persistence.load_snapshot()
+    deploying = snap.lifecycles[release_id]
+    verifying = transition_release_state(
+        deploying,
+        ReleaseTransitionEvent(
+            event_id=verify_event_id,
+            release_id=release_id,
+            expected_revision=deploying.revision,
+            from_state=ReleaseState.DEPLOYING,
+            to_state=ReleaseState.VERIFYING,
+            occurred_at=evaluation_time,
+            actor=actor,
+            reason=f"Native commit {landed_sha} verified; awaiting live verification",
+        ),
+    )
+    try:
+        persistence.commit_authorized_snapshot(
+            build_release_store_snapshot(
+                revision=snap.revision + 1,
+                updated_at=evaluation_time,
+                pending_release_id=snap.pending_release_id,
+                last_verified_release_id=snap.last_verified_release_id,
+                recovery_required=snap.recovery_required,
+                recovery_reason=snap.recovery_reason,
+                manifests=dict(snap.manifests),
+                lifecycles={**snap.lifecycles, release_id: verifying},
+                approvals=dict(snap.approvals),
+                receipts=dict(snap.receipts),
+            ),
+            expected_store_revision=snap.revision,
+            evaluation_time=evaluation_time,
+            for_production=False,
+        )
+    except (StorageError, ReleaseError, StaleRevisionError) as exc:
+        raise ReleaseError(
+            f"Native commit '{landed_sha}' landed and verified but VERIFYING persistence failed; "
+            f"reconcile deployment '{deployment_identifier}'.",
+            code="DEPLOYMENT_PERSISTENCE_FAILED_AFTER_WRITE",
+        ) from exc
+
+
+def execute_native_atomic_deployment(
+    *,
+    persistence: AuthenticatedReleasePersistence,
+    transport: ProviderNativeTransportProtocol,
+    target_config: DeploymentTargetConfig,
+    release_id: str,
+    approval_id: str,
+    approval_receipt_id: str,
+    qa_receipt_execution_id: str,
+    policy_version: str,
+    deployment_identifier: str,
+    artifact_bytes: dict[str, bytes] | None,
+    deploy_event_id: str,
+    verify_event_id: str,
+    actor: str,
+    deploy_authorization_envelope: AuthenticatedReceiptEnvelope,
+    receipt_authority: HmacReceiptAuthority,
+    expected_issuer_id: str,
+    evaluation_time: datetime,
+    prepared_commit: PreparedNativeCommit | None = None,
+    for_production: bool = True,
+) -> DeploymentExecutionResult:
+    """Prepare native Git objects, persist `DEPLOYING` durably, apply exact-CAS ref update.
+
+    Production publishing remains disabled (`for_production=True` or production transport
+    always fails closed). Always stops at `VERIFYING`; never marks `PUBLISHED`.
+    """
+    if for_production or transport.transport_kind == "production":
+        raise ReleaseError(
+            "Production publishing and production transport writes are disabled.",
+            code="PRODUCTION_PUBLISHING_DISABLED",
+        )
+    if not transport.supports_exact_ref_cas:
+        raise ReleaseError(
+            "Provider does not guarantee exact compare-and-swap ref updates.",
+            code="CAS_UNSUPPORTED",
+        )
+
+    snap = persistence.load_snapshot()
+    lifecycle = snap.lifecycles.get(release_id)
+    if lifecycle is None:
+        raise ReleaseError(
+            "Release lifecycle not found in authoritative storage.",
+            code="RELEASE_LIFECYCLE_NOT_FOUND",
+        )
+    if lifecycle.state != ReleaseState.APPROVED:
+        raise ReleaseError(
+            f"Deployment requires APPROVED lifecycle, got '{lifecycle.state.value}'.",
+            code="RELEASE_NOT_APPROVED",
+        )
+    orig_approval = snap.approvals.get(approval_id)
+    if orig_approval is None or orig_approval.release_id != release_id:
+        raise ReleaseError(
+            "Original approval record missing or mismatched.",
+            code="APPROVAL_RECORD_REQUIRED",
+        )
+    appr_receipt = snap.receipts.get(approval_receipt_id)
+    if (
+        appr_receipt is None
+        or appr_receipt.purpose != "release_approval"
+        or appr_receipt.release_id != release_id
+    ):
+        raise ReleaseError(
+            "Previously persisted release_approval receipt is missing or invalid.",
+            code="APPROVAL_RECEIPT_INVALID",
+        )
+
+    bnd = lifecycle.candidate_binding
+    b_dig = compute_candidate_binding_digest(bnd)
+    current_head = transport.read_head_commit(target_config.repository, target_config.branch)
+    existing_paths = transport.read_tree_paths(target_config.repository, current_head)
+
+    plan = build_deployment_plan(
+        binding=bnd,
+        target_config=target_config,
+        deployment_identifier=deployment_identifier,
+        current_head_sha=current_head,
+        existing_tree_paths=existing_paths,
+        artifact_bytes=artifact_bytes,
+    )
+    assert artifact_bytes is not None
+
+    prepared = prepared_commit or transport.prepare_native_commit(
+        repository=target_config.repository,
+        branch=target_config.branch,
+        base_commit_sha=current_head,
+        files=dict(artifact_bytes),
+        commit_message=plan.commit_message,
+        plan_digest=plan.plan_digest,
+    )
+    _validate_prepared_commit(prepared, plan=plan, expected_base_sha=current_head)
+
+    deploy_event = ReleaseTransitionEvent(
+        event_id=deploy_event_id,
+        release_id=release_id,
+        expected_revision=lifecycle.revision,
+        from_state=ReleaseState.APPROVED,
+        to_state=ReleaseState.DEPLOYING,
+        occurred_at=evaluation_time,
+        actor=actor,
+        reason=f"Authorized native deployment {deployment_identifier}",
+        deployment_target=target_config.deployment_target,
+        deployment_identifier=deployment_identifier,
+        target_commit_sha=prepared.prepared_commit_sha,
+    )
+    expected_dep_dig = compute_authorization_payload_digest(
+        AuthorizationPayloadContext(
+            purpose="deployment_authorization",
+            release_id=release_id,
+            binding_digest=b_dig,
+            approval_id=orig_approval.approval_id,
+            approval_digest=compute_approval_digest(orig_approval),
+            approval_receipt_id=appr_receipt.receipt_id,
+            qa_report_digest=bnd.qa_report_digest,
+            qa_receipt_execution_id=qa_receipt_execution_id,
+            from_state=ReleaseState.APPROVED,
+            to_state=ReleaseState.DEPLOYING,
+            expected_lifecycle_revision=lifecycle.revision,
+            expected_portfolio_revision=bnd.expected_portfolio_revision,
+            deployment_target=target_config.deployment_target,
+            deployment_identifier=deployment_identifier,
+            event_digest=compute_event_payload_digest(deploy_event),
+            policy_version=policy_version,
+        )
+    )
+    deploying = transition_release_state(
+        lifecycle,
+        deploy_event,
+        deployment_authorization=AuthenticatedTransitionToken(
+            purpose="deployment_authorization",
+            release_id=release_id,
+            binding_digest=b_dig,
+            expected_payload_digest=expected_dep_dig,
+            authority_mode="simulation",
+            receipt_envelope=deploy_authorization_envelope,
+        ),
+        receipt_authority=receipt_authority,
+        expected_issuer_id=expected_issuer_id,
+        expected_payload_digest=expected_dep_dig,
+        trusted_evaluation_time=evaluation_time,
+    )
+    # Persist full native preparation metadata durably BEFORE mutating the branch ref.
+    deploying = deploying.model_copy(
+        update={
+            "deployment_record": deploying.deployment_record.model_copy(
+                update={
+                    "repository": prepared.repository,
+                    "branch": prepared.branch,
+                    "base_commit_sha": prepared.base_commit_sha,
+                    "prepared_tree_sha": prepared.prepared_tree_sha,
+                    "deployment_plan_digest": plan.plan_digest,
+                    "deployment_authorization_receipt_id": (
+                        deploy_authorization_envelope.receipt_id
+                    ),
+                }
+            )
+        }
+    )
+    dep_ctx = PersistenceAuthorizationContext(
+        approval_id=orig_approval.approval_id,
+        approval_receipt_id=appr_receipt.receipt_id,
+        qa_report_digest=bnd.qa_report_digest,
+        qa_receipt_execution_id=qa_receipt_execution_id,
+        policy_version=policy_version,
+        deployment_target=target_config.deployment_target,
+        deployment_identifier=deployment_identifier,
+    )
+    snap_deploying = persistence.commit_authorized_snapshot(
+        build_release_store_snapshot(
+            revision=snap.revision + 1,
+            updated_at=evaluation_time,
+            pending_release_id=snap.pending_release_id,
+            last_verified_release_id=snap.last_verified_release_id,
+            recovery_required=snap.recovery_required,
+            recovery_reason=snap.recovery_reason,
+            manifests=dict(snap.manifests),
+            lifecycles={**snap.lifecycles, release_id: deploying},
+            approvals=dict(snap.approvals),
+            receipts={
+                **snap.receipts,
+                deploy_authorization_envelope.receipt_id: deploy_authorization_envelope,
+            },
+        ),
+        expected_store_revision=snap.revision,
+        evaluation_time=evaluation_time,
+        for_production=False,
+        authorization_context=dep_ctx,
+        expected_deployment_payload_digest=expected_dep_dig,
+    )
+    del snap_deploying
+
+    attempts = 0
+    status: Literal["applied", "replayed", "reconciled"] = "applied"
+    landed_sha: str | None = None
+    max_attempts = target_config.max_retries + 1
+    while attempts < max_attempts:
+        attempts += 1
+        try:
+            landed_sha = transport.update_ref_exact_cas(
+                repository=prepared.repository,
+                branch=prepared.branch,
+                qualified_ref=prepared.qualified_ref,
+                before_oid=prepared.base_commit_sha,
+                after_oid=prepared.prepared_commit_sha,
+                force=False,
+            )
+            break
+        except ProviderNativeTransientError:
+            if attempts >= max_attempts:
+                raise ReleaseError(
+                    "Exact-CAS ref update failed after exhausting transient retries.",
+                    code="DEPLOYMENT_TRANSPORT_FAILED",
+                ) from None
+            continue
+        except ProviderNativeAmbiguousError:
+            try:
+                auth_head = transport.read_head_commit(prepared.repository, prepared.branch)
+            except ReleaseError as exc:
+                raise ReleaseError(
+                    "Provider HEAD read failed after ambiguous timeout; recovery preserved.",
+                    code="RECONCILIATION_READ_FAILED",
+                ) from exc
+            if auth_head == prepared.prepared_commit_sha:
+                landed_sha = auth_head
+                status = "reconciled"
+                break
+            raise ReleaseError(
+                "Ambiguous ref update timeout; prepared commit did not land.",
+                code="DEPLOYMENT_AMBIGUOUS",
+            ) from None
+
+    assert landed_sha is not None
+    if landed_sha != prepared.prepared_commit_sha:
+        raise ReleaseError(
+            "Provider returned a commit SHA contradicting the prepared commit.",
+            code="DEPLOYMENT_COMMIT_MISMATCH",
+        )
+
+    readback = transport.read_commit_and_artifacts(
+        repository=prepared.repository,
+        branch=prepared.branch,
+        commit_sha=landed_sha,
+        artifact_paths=frozenset(plan.artifact_digests),
+    )
+    ok_rb, rb_errs = verify_native_readback(
+        readback,
+        expected_repository=prepared.repository,
+        expected_branch=prepared.branch,
+        expected_parent_sha=prepared.base_commit_sha,
+        expected_commit_sha=prepared.prepared_commit_sha,
+        expected_tree_sha=prepared.prepared_tree_sha,
+        expected_artifact_digests=plan.artifact_digests,
+    )
+    if not ok_rb:
+        raise ReleaseError(
+            f"Independent commit readback verification failed: {', '.join(rb_errs)}.",
+            code="DEPLOYMENT_READBACK_MISMATCH",
+        )
+
+    _persist_verifying_after_native_commit(
+        persistence=persistence,
+        release_id=release_id,
+        verify_event_id=verify_event_id,
+        actor=actor,
+        evaluation_time=evaluation_time,
+        landed_sha=landed_sha,
+        deployment_identifier=deployment_identifier,
+    )
+    return DeploymentExecutionResult(
+        release_id=release_id,
+        deployment_identifier=deployment_identifier,
+        repository=prepared.repository,
+        branch=prepared.branch,
+        deployment_target=target_config.deployment_target,
+        base_commit_sha=prepared.base_commit_sha,
+        target_commit_sha=landed_sha,
+        plan_digest=plan.plan_digest,
+        status=status,
+        persisted_state=ReleaseState.VERIFYING,
+        attempts_used=attempts,
+        transport_kind=transport.transport_kind,
+        hosting_atomicity_verified=False,
+    )
+
+
+def reconcile_deploying_release(
+    *,
+    persistence: AuthenticatedReleasePersistence,
+    transport: ProviderNativeTransportProtocol,
+    target_config: DeploymentTargetConfig,
+    release_id: str,
+    deployment_identifier: str,
+    verify_event_id: str,
+    actor: str,
+    receipt_authority: HmacReceiptAuthority,
+    expected_issuer_id: str,
+    evaluation_time: datetime,
+    approval_id: str,
+    approval_receipt_id: str,
+    qa_receipt_execution_id: str,
+    policy_version: str,
+    allow_synthetic: bool = False,
+    for_production: bool = True,
+) -> DeploymentExecutionResult:
+    """Explicit restart/reconciliation for a durably persisted `DEPLOYING` release.
+
+    Never rebuilds the candidate or mints new authorization; never marks `PUBLISHED`.
+    Reconstructs the expected `deployment_authorization` payload digest independently
+    from stored lifecycle history and approval records (never self-referentially).
+    """
+    if for_production or transport.transport_kind == "production":
+        raise ReleaseError(
+            "Production publishing and production transport writes are disabled.",
+            code="PRODUCTION_PUBLISHING_DISABLED",
+        )
+
+    snap = persistence.load_snapshot()
+    lifecycle = snap.lifecycles.get(release_id)
+    if lifecycle is None:
+        raise ReleaseError(
+            "Release lifecycle not found in authoritative storage.",
+            code="RELEASE_LIFECYCLE_NOT_FOUND",
+        )
+
+    dep = lifecycle.deployment_record
+    if (
+        not dep.repository
+        or not dep.branch
+        or not dep.base_commit_sha
+        or not dep.prepared_tree_sha
+        or not dep.target_commit_sha
+        or dep.deployment_plan_digest is None
+        or not dep.deployment_authorization_receipt_id
+        or not dep.deployment_target
+        or not dep.deployment_identifier
+    ):
+        raise ReleaseError(
+            "In-flight deployment record lacks required durable native preparation metadata.",
+            code="RECONCILIATION_INCOMPLETE_RECORD",
+        )
+    if (
+        not is_valid_git_oid(dep.base_commit_sha)
+        or not is_valid_git_oid(dep.prepared_tree_sha)
+        or not is_valid_git_oid(dep.target_commit_sha)
+    ):
+        raise ReleaseError(
+            "In-flight deployment record contains invalid Git OID.",
+            code="INVALID_GIT_OID",
+        )
+    bnd = lifecycle.candidate_binding
+    if dep.base_commit_sha != bnd.expected_portfolio_revision:
+        raise ReleaseError(
+            "Persisted base_commit_sha contradicts candidate binding revision.",
+            code="RECONCILIATION_TARGET_MISMATCH",
+        )
+    if (
+        dep.repository != target_config.repository
+        or dep.branch != target_config.branch
+        or dep.deployment_target != target_config.deployment_target
+        or dep.deployment_identifier != deployment_identifier
+    ):
+        raise ReleaseError(
+            "Reconciliation target or deployment identifier contradicts persisted record.",
+            code="RECONCILIATION_TARGET_MISMATCH",
+        )
+
+    # Case (F): Already reconciled -> idempotent replay without any external write.
+    if lifecycle.state == ReleaseState.VERIFYING:
+        if verify_event_id in lifecycle.processed_event_digests:
+            return DeploymentExecutionResult(
+                release_id=release_id,
+                deployment_identifier=dep.deployment_identifier,
+                repository=dep.repository,
+                branch=dep.branch,
+                deployment_target=dep.deployment_target,
+                base_commit_sha=dep.base_commit_sha,
+                target_commit_sha=dep.target_commit_sha,
+                plan_digest=dep.deployment_plan_digest,
+                status="replayed",
+                persisted_state=ReleaseState.VERIFYING,
+                attempts_used=0,
+                transport_kind=transport.transport_kind,
+                hosting_atomicity_verified=False,
+            )
+        raise ReleaseError(
+            "VERIFYING release already reconciled under a different verify_event_id.",
+            code="RECONCILIATION_EVENT_CONFLICT",
+        )
+
+    if lifecycle.state != ReleaseState.DEPLOYING:
+        raise ReleaseError(
+            f"Reconciliation requires DEPLOYING or VERIFYING lifecycle, "
+            f"got '{lifecycle.state.value}'.",
+            code="RECONCILIATION_INVALID_STATE",
+        )
+
+    orig_approval = snap.approvals.get(approval_id)
+    if orig_approval is None or orig_approval.release_id != release_id:
+        raise ReleaseError(
+            "Original approval record missing or mismatched.",
+            code="APPROVAL_RECORD_REQUIRED",
+        )
+    appr_receipt = snap.receipts.get(approval_receipt_id)
+    if (
+        appr_receipt is None
+        or appr_receipt.purpose != "release_approval"
+        or appr_receipt.release_id != release_id
+    ):
+        raise ReleaseError(
+            "Persisted release_approval receipt is missing or invalid.",
+            code="APPROVAL_RECEIPT_INVALID",
+        )
+    deploy_entries = [
+        e
+        for e in lifecycle.audit_history
+        if e.from_state == ReleaseState.APPROVED and e.to_state == ReleaseState.DEPLOYING
+    ]
+    if len(deploy_entries) != 1 or deploy_entries[0].event is None:
+        raise ReleaseError(
+            "Persisted DEPLOYING audit entry is missing or ambiguous.",
+            code="RECONCILIATION_INCOMPLETE_RECORD",
+        )
+    deploy_entry = deploy_entries[0]
+    assert deploy_entry.event is not None
+    if deploy_entry.event.target_commit_sha != dep.target_commit_sha:
+        raise ReleaseError(
+            "Persisted target_commit_sha contradicts signed DEPLOYING audit event.",
+            code="RECONCILIATION_TARGET_MISMATCH",
+        )
+    reconstructed_dep_digest = compute_authorization_payload_digest(
+        AuthorizationPayloadContext(
+            purpose="deployment_authorization",
+            release_id=release_id,
+            binding_digest=compute_candidate_binding_digest(bnd),
+            approval_id=orig_approval.approval_id,
+            approval_digest=compute_approval_digest(orig_approval),
+            approval_receipt_id=appr_receipt.receipt_id,
+            qa_report_digest=bnd.qa_report_digest,
+            qa_receipt_execution_id=qa_receipt_execution_id,
+            from_state=ReleaseState.APPROVED,
+            to_state=ReleaseState.DEPLOYING,
+            expected_lifecycle_revision=deploy_entry.revision_after - 1,
+            expected_portfolio_revision=bnd.expected_portfolio_revision,
+            deployment_target=dep.deployment_target,
+            deployment_identifier=dep.deployment_identifier,
+            event_digest=compute_event_payload_digest(deploy_entry.event),
+            policy_version=policy_version,
+        )
+    )
+    dep_receipt = snap.receipts.get(dep.deployment_authorization_receipt_id)
+    if dep_receipt is None:
+        raise ReleaseError(
+            "Persisted deployment_authorization receipt is missing.",
+            code="DEPLOYMENT_RECEIPT_INVALID",
+        )
+    ok_rcpt, rcpt_errs = receipt_authority.verify_envelope(
+        dep_receipt,
+        expected_purpose="deployment_authorization",
+        expected_issuer_id=expected_issuer_id,
+        expected_release_id=release_id,
+        expected_payload_digest=reconstructed_dep_digest,
+        evaluation_time=evaluation_time,
+        allow_synthetic=allow_synthetic,
+    )
+    if not ok_rcpt:
+        raise ReleaseError(
+            f"Original deployment authorization receipt is no longer valid: "
+            f"{', '.join(rcpt_errs)}.",
+            code="DEPLOYMENT_RECEIPT_INVALID",
+        )
+
+    # Case (D): Provider read failure fails closed, preserving DEPLOYING recovery context.
+    try:
+        current_head = transport.read_head_commit(dep.repository, dep.branch)
+    except ReleaseError as exc:
+        raise ReleaseError(
+            "Provider HEAD read failed during reconciliation; recovery context preserved.",
+            code="RECONCILIATION_READ_FAILED",
+        ) from exc
+
+    expected_digests = dict(sorted(bnd.public_asset_digests.items()))
+    attempts = 0
+    status: Literal["applied", "replayed", "reconciled"] = "reconciled"
+
+    if current_head == dep.target_commit_sha:
+        # Case (A) / (E): Prepared commit already landed; verify readback without writing.
+        status = "reconciled"
+    elif current_head == dep.base_commit_sha:
+        # Case (B): HEAD still at authorized base; retry exact-CAS with bounded retries.
+        if not transport.supports_exact_ref_cas:
+            raise ReleaseError(
+                "Provider does not guarantee exact compare-and-swap ref updates.",
+                code="CAS_UNSUPPORTED",
+            )
+        qualified_ref = f"refs/heads/{dep.branch}"
+        max_attempts = target_config.max_retries + 1
+        landed: str | None = None
+        while attempts < max_attempts:
+            attempts += 1
+            try:
+                landed = transport.update_ref_exact_cas(
+                    repository=dep.repository,
+                    branch=dep.branch,
+                    qualified_ref=qualified_ref,
+                    before_oid=dep.base_commit_sha,
+                    after_oid=dep.target_commit_sha,
+                    force=False,
+                )
+                break
+            except ProviderNativeTransientError:
+                if attempts >= max_attempts:
+                    raise ReleaseError(
+                        "Reconciliation ref update failed after exhausting transient retries.",
+                        code="DEPLOYMENT_TRANSPORT_FAILED",
+                    ) from None
+                continue
+            except ProviderNativeAmbiguousError:
+                try:
+                    auth_head = transport.read_head_commit(dep.repository, dep.branch)
+                except ReleaseError as exc:
+                    raise ReleaseError(
+                        "Provider HEAD read failed after ambiguous timeout; recovery preserved.",
+                        code="RECONCILIATION_READ_FAILED",
+                    ) from exc
+                if auth_head == dep.target_commit_sha:
+                    landed = auth_head
+                    break
+                raise ReleaseError(
+                    "Ambiguous reconciliation timeout; prepared commit did not land.",
+                    code="DEPLOYMENT_AMBIGUOUS",
+                ) from None
+        if landed != dep.target_commit_sha:
+            raise ReleaseError(
+                "Provider returned a commit SHA contradicting persisted target_commit_sha.",
+                code="DEPLOYMENT_COMMIT_MISMATCH",
+            )
+        status = "applied"
+    else:
+        # Case (C): Unrelated external commit advanced HEAD; preserve external changes.
+        raise ReleaseError(
+            f"Target branch HEAD '{current_head}' diverged from base '{dep.base_commit_sha}' "
+            f"and prepared commit '{dep.target_commit_sha}'; retry rejected.",
+            code="RECONCILIATION_CONFLICT_HEAD_ADVANCED",
+        )
+
+    try:
+        readback = transport.read_commit_and_artifacts(
+            repository=dep.repository,
+            branch=dep.branch,
+            commit_sha=dep.target_commit_sha,
+            artifact_paths=frozenset(expected_digests),
+        )
+    except ReleaseError as exc:
+        raise ReleaseError(
+            "Provider readback failed during reconciliation; recovery context preserved.",
+            code="RECONCILIATION_READ_FAILED",
+        ) from exc
+    ok_rb, rb_errs = verify_native_readback(
+        readback,
+        expected_repository=dep.repository,
+        expected_branch=dep.branch,
+        expected_parent_sha=dep.base_commit_sha,
+        expected_commit_sha=dep.target_commit_sha,
+        expected_tree_sha=dep.prepared_tree_sha,
+        expected_artifact_digests=expected_digests,
+    )
+    if not ok_rb:
+        raise ReleaseError(
+            f"Reconciliation readback verification failed: {', '.join(rb_errs)}.",
+            code="DEPLOYMENT_READBACK_MISMATCH",
+        )
+
+    _persist_verifying_after_native_commit(
+        persistence=persistence,
+        release_id=release_id,
+        verify_event_id=verify_event_id,
+        actor=actor,
+        evaluation_time=evaluation_time,
+        landed_sha=dep.target_commit_sha,
+        deployment_identifier=dep.deployment_identifier,
+    )
+    return DeploymentExecutionResult(
+        release_id=release_id,
+        deployment_identifier=dep.deployment_identifier,
+        repository=dep.repository,
+        branch=dep.branch,
+        deployment_target=dep.deployment_target,
+        base_commit_sha=dep.base_commit_sha,
+        target_commit_sha=dep.target_commit_sha,
+        plan_digest=dep.deployment_plan_digest,
         status=status,
         persisted_state=ReleaseState.VERIFYING,
         attempts_used=attempts,

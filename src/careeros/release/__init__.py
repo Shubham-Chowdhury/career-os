@@ -28,6 +28,8 @@ from careeros.release.deployment import (
     build_deployment_plan,
     compute_deterministic_commit_sha,
     execute_atomic_deployment,
+    execute_native_atomic_deployment,
+    reconcile_deploying_release,
 )
 from careeros.release.models import (
     PERMITTED_TRANSITIONS,
@@ -59,6 +61,17 @@ from careeros.release.orchestrator import (
 from careeros.release.persistence import (
     AuthenticatedReleasePersistence,
     PersistenceAuthorizationContext,
+)
+from careeros.release.provider import (
+    DisabledProductionNativeTransport,
+    MockGitHubNativeTransport,
+    PreparedNativeCommit,
+    ProviderNativeAmbiguousError,
+    ProviderNativeCommitReadback,
+    ProviderNativeTransientError,
+    ProviderNativeTransportProtocol,
+    is_valid_git_oid,
+    verify_native_readback,
 )
 from careeros.release.receipts import (
     DEFAULT_MAX_CLOCK_SKEW_SECONDS,
@@ -124,6 +137,7 @@ __all__ = [
     "DeploymentVerificationEvidence",
     "DeploymentVerifierProtocol",
     "DisabledProductionDeploymentTransport",
+    "DisabledProductionNativeTransport",
     "FileReleaseStorage",
     "HmacReceiptAuthority",
     "HmacReceiptVerifierAdapter",
@@ -131,9 +145,15 @@ __all__ = [
     "LiveVerificationEvidence",
     "MAX_RECEIPT_LIFETIME_SECONDS",
     "MIN_SIGNING_KEY_BYTES",
+    "MockGitHubNativeTransport",
     "PERMITTED_TRANSITIONS",
     "PersistenceAuthorizationContext",
+    "PreparedNativeCommit",
     "PriorContentAuthorizationProtocol",
+    "ProviderNativeAmbiguousError",
+    "ProviderNativeCommitReadback",
+    "ProviderNativeTransientError",
+    "ProviderNativeTransportProtocol",
     "RELEASE_MANIFEST_SCHEMA_VERSION",
     "RELEASE_STORE_SCHEMA_VERSION",
     "RecoveryPayloadContext",
@@ -178,7 +198,10 @@ __all__ = [
     "compute_release_store_digest",
     "create_draft_release",
     "execute_atomic_deployment",
+    "execute_native_atomic_deployment",
+    "is_valid_git_oid",
     "publish_pending_release",
+    "reconcile_deploying_release",
     "restore_from_authoritative_prior_release",
     "sha256_bytes",
     "transition_release_state",
@@ -192,6 +215,7 @@ __all__ = [
     "verify_deployment_evidence",
     "verify_designated_artifact_bytes",
     "verify_manifest_integrity",
+    "verify_native_readback",
     "verify_recovery_evidence",
     "verify_release_approval",
 ]

@@ -207,6 +207,12 @@ class DeploymentRecord(StrictBaseModel):
     deployment_target: StrictStr | None = Field(default=None, max_length=128)
     deployment_identifier: StrictStr | None = Field(default=None, max_length=128)
     target_commit_sha: StrictStr | None = Field(default=None, max_length=128)
+    repository: StrictStr | None = Field(default=None, max_length=200)
+    branch: StrictStr | None = Field(default=None, max_length=128)
+    base_commit_sha: StrictStr | None = Field(default=None, max_length=128)
+    prepared_tree_sha: StrictStr | None = Field(default=None, max_length=128)
+    deployment_plan_digest: Sha256Digest | None = None
+    deployment_authorization_receipt_id: StrictStr | None = Field(default=None, max_length=128)
     live_verification_evidence: LiveVerificationEvidence | None = None
     deployment_verification_evidence: DeploymentVerificationEvidence | None = None
     verification_evidence_digest: Sha256Digest | None = None
