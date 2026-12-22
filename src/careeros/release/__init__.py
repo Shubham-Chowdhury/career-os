@@ -43,7 +43,10 @@ from careeros.release.orchestrator import (
     publish_pending_release,
     restore_from_authoritative_prior_release,
 )
-from careeros.release.persistence import AuthenticatedReleasePersistence
+from careeros.release.persistence import (
+    AuthenticatedReleasePersistence,
+    PersistenceAuthorizationContext,
+)
 from careeros.release.receipts import (
     DEFAULT_MAX_CLOCK_SKEW_SECONDS,
     MAX_RECEIPT_LIFETIME_SECONDS,
@@ -110,6 +113,7 @@ __all__ = [
     "MAX_RECEIPT_LIFETIME_SECONDS",
     "MIN_SIGNING_KEY_BYTES",
     "PERMITTED_TRANSITIONS",
+    "PersistenceAuthorizationContext",
     "PriorContentAuthorizationProtocol",
     "RELEASE_MANIFEST_SCHEMA_VERSION",
     "RELEASE_STORE_SCHEMA_VERSION",

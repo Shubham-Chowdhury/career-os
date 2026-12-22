@@ -4,10 +4,19 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from pydantic import Field, StrictStr
+
 from careeros.errors import ReleaseError, StaleRevisionError
-from careeros.knowledge.entities import Sha256Digest
+from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
+from careeros.models.common import StrictBaseModel
+from careeros.release.approval import (
+    AuthorizationPayloadContext,
+    compute_approval_digest,
+    compute_authorization_payload_digest,
+)
 from careeros.release.models import (
     ReleaseState,
+    compute_candidate_binding_digest,
     compute_deployment_verification_digest,
 )
 from careeros.release.receipts import (
@@ -17,12 +26,35 @@ from careeros.release.receipts import (
     HmacReceiptAuthority,
     ReceiptPurpose,
 )
+from careeros.release.state_machine import (
+    RecoveryPayloadContext,
+    compute_event_payload_digest,
+    compute_recovery_payload_digest,
+)
 from careeros.release.store import (
     ReleaseStorage,
     ReleaseStoreSnapshot,
     validate_release_store_snapshot,
     validate_snapshot_transition,
 )
+from careeros.release.verification import (
+    RecoveryVerificationEvidence,
+    compute_recovery_verification_digest,
+)
+
+
+class PersistenceAuthorizationContext(StrictBaseModel):
+    """Authoritative orchestration inputs used to reconstruct signed receipt payloads."""
+
+    approval_id: StrictStr | None = Field(default=None, max_length=128)
+    approval_receipt_id: StrictStr | None = Field(default=None, max_length=128)
+    qa_report_digest: Sha256Digest | None = None
+    qa_receipt_execution_id: StrictStr | None = Field(default=None, max_length=128)
+    policy_version: NonEmptyStr = Field(default="1.0.0", max_length=64)
+    deployment_target: StrictStr | None = Field(default=None, max_length=128)
+    deployment_identifier: StrictStr | None = Field(default=None, max_length=128)
+    incident_reference: StrictStr | None = Field(default=None, max_length=128)
+    recovery_verification_evidence: RecoveryVerificationEvidence | None = None
 
 
 def _find_new_receipt_for_purpose(
@@ -44,12 +76,26 @@ def _find_new_receipt_for_purpose(
     return matches[0]
 
 
+def _check_optional_caller_digest(
+    caller_digest: Sha256Digest | None,
+    reconstructed: Sha256Digest,
+) -> None:
+    """Caller-supplied digests may only act as additional equality constraints."""
+    if caller_digest is not None and caller_digest != reconstructed:
+        raise ReleaseError(
+            "Caller-supplied expected digest contradicts authoritative reconstructed context.",
+            code="CALLER_DIGEST_MISMATCH",
+        )
+
+
 class AuthenticatedReleasePersistence:
-    """Trusted write boundary authenticating receipts before delegating to `ReleaseStorage`.
+    """Trusted write boundary reconstructing and authenticating receipt contexts before CAS.
 
     Generic `ReleaseStorage.commit_snapshot()` enforces structural integrity and append-only
-    history only. This boundary additionally verifies cryptographic HMAC signatures, key
-    policies, issuer/purpose/release/payload bindings, expiry, and trusted evaluation time.
+    history only. This boundary reconstructs expected `AuthorizationPayloadContext` and
+    `RecoveryPayloadContext` digests from authoritative records, canonical events, and
+    trusted orchestration inputs, then verifies cryptographic HMAC signatures, key policies,
+    issuer/purpose/release/payload bindings, expiry, and trusted evaluation time.
 
     Production publishing remains disabled (`for_production=True` always fails closed).
     """
@@ -114,11 +160,12 @@ class AuthenticatedReleasePersistence:
         expected_store_revision: int,
         evaluation_time: datetime | None,
         for_production: bool = True,
+        authorization_context: PersistenceAuthorizationContext | None = None,
         expected_approval_payload_digest: Sha256Digest | None = None,
         expected_deployment_payload_digest: Sha256Digest | None = None,
         expected_recovery_payload_digest: Sha256Digest | None = None,
     ) -> ReleaseStoreSnapshot:
-        """Authenticate every newly appended protected transition before atomic CAS commit."""
+        """Reconstruct expected contexts and authenticate every newly appended transition."""
         if for_production:
             raise ReleaseError(
                 "Production publishing is disabled in T-702 Part 2B persistence boundary.",
@@ -153,20 +200,59 @@ class AuthenticatedReleasePersistence:
 
         validate_snapshot_transition(current, validated)
 
-        # Authenticate every newly appended protected transition using reconstructed digests.
         for rel_id, new_lc in validated.lifecycles.items():
             old_lc = current.lifecycles.get(rel_id)
             old_len = len(old_lc.audit_history) if old_lc is not None else 0
+            bnd = new_lc.candidate_binding
+            bnd_digest = compute_candidate_binding_digest(bnd)
             for entry in new_lc.audit_history[old_len:]:
                 if (
                     entry.from_state == ReleaseState.AWAITING_APPROVAL
                     and entry.to_state == ReleaseState.APPROVED
                 ):
-                    if expected_approval_payload_digest is None:
+                    if (
+                        authorization_context is None
+                        or not authorization_context.approval_id
+                        or not authorization_context.qa_report_digest
+                        or not authorization_context.qa_receipt_execution_id
+                    ):
                         raise ReleaseError(
-                            "Approval transition requires expected_approval_payload_digest.",
-                            code="APPROVAL_PAYLOAD_DIGEST_REQUIRED",
+                            "Approval persistence requires authoritative authorization_context.",
+                            code="AUTHORIZATION_CONTEXT_REQUIRED",
                         )
+                    approval = validated.approvals.get(authorization_context.approval_id)
+                    if approval is None or approval.release_id != rel_id:
+                        raise ReleaseError(
+                            "Persisted approval record missing or mismatched for release.",
+                            code="APPROVAL_RECORD_REQUIRED",
+                        )
+                    if authorization_context.qa_report_digest != bnd.qa_report_digest:
+                        raise ReleaseError(
+                            "QA report digest does not match immutable candidate binding.",
+                            code="QA_REPORT_DIGEST_MISMATCH",
+                        )
+                    assert entry.event is not None
+                    reconstructed_appr = compute_authorization_payload_digest(
+                        AuthorizationPayloadContext(
+                            purpose="release_approval",
+                            release_id=rel_id,
+                            binding_digest=bnd_digest,
+                            approval_id=approval.approval_id,
+                            approval_digest=compute_approval_digest(approval),
+                            qa_report_digest=authorization_context.qa_report_digest,
+                            qa_receipt_execution_id=authorization_context.qa_receipt_execution_id,
+                            from_state=ReleaseState.AWAITING_APPROVAL,
+                            to_state=ReleaseState.APPROVED,
+                            expected_lifecycle_revision=entry.revision_after - 1,
+                            expected_portfolio_revision=bnd.expected_portfolio_revision,
+                            event_digest=compute_event_payload_digest(entry.event),
+                            policy_version=authorization_context.policy_version,
+                        )
+                    )
+                    _check_optional_caller_digest(
+                        expected_approval_payload_digest,
+                        reconstructed_appr,
+                    )
                     appr_env = _find_new_receipt_for_purpose(
                         current,
                         validated,
@@ -177,7 +263,7 @@ class AuthenticatedReleasePersistence:
                         appr_env,
                         expected_purpose="release_approval",
                         expected_release_id=rel_id,
-                        expected_payload_digest=expected_approval_payload_digest,
+                        expected_payload_digest=reconstructed_appr,
                         evaluation_time=evaluation_time,
                         error_code="APPROVAL_RECEIPT_INVALID",
                     )
@@ -185,11 +271,78 @@ class AuthenticatedReleasePersistence:
                     entry.from_state == ReleaseState.APPROVED
                     and entry.to_state == ReleaseState.DEPLOYING
                 ):
-                    if expected_deployment_payload_digest is None:
+                    if (
+                        authorization_context is None
+                        or not authorization_context.approval_id
+                        or not authorization_context.approval_receipt_id
+                        or not authorization_context.qa_report_digest
+                        or not authorization_context.qa_receipt_execution_id
+                        or not authorization_context.deployment_target
+                        or not authorization_context.deployment_identifier
+                    ):
                         raise ReleaseError(
-                            "Deployment transition requires expected_deployment_payload_digest.",
-                            code="DEPLOYMENT_PAYLOAD_DIGEST_REQUIRED",
+                            "Deployment persistence requires authoritative authorization_context.",
+                            code="AUTHORIZATION_CONTEXT_REQUIRED",
                         )
+                    orig_approval = validated.approvals.get(authorization_context.approval_id)
+                    if orig_approval is None or orig_approval.release_id != rel_id:
+                        raise ReleaseError(
+                            "Original approval record missing or mismatched for deployment.",
+                            code="APPROVAL_RECORD_REQUIRED",
+                        )
+                    appr_receipt = current.receipts.get(authorization_context.approval_receipt_id)
+                    if (
+                        appr_receipt is None
+                        or appr_receipt.purpose != "release_approval"
+                        or appr_receipt.release_id != rel_id
+                    ):
+                        raise ReleaseError(
+                            "Deployment requires a previously persisted release_approval receipt.",
+                            code="APPROVAL_RECEIPT_INVALID",
+                        )
+                    if authorization_context.qa_report_digest != bnd.qa_report_digest:
+                        raise ReleaseError(
+                            "QA report digest does not match immutable candidate binding.",
+                            code="QA_REPORT_DIGEST_MISMATCH",
+                        )
+                    assert entry.event is not None
+                    dep_rec = new_lc.deployment_record
+                    if (
+                        entry.event.deployment_target != authorization_context.deployment_target
+                        or entry.event.deployment_identifier
+                        != authorization_context.deployment_identifier
+                        or dep_rec.deployment_target != authorization_context.deployment_target
+                        or dep_rec.deployment_identifier
+                        != authorization_context.deployment_identifier
+                    ):
+                        raise ReleaseError(
+                            "Deployment metadata contradicts authenticated transition context.",
+                            code="DEPLOYMENT_METADATA_CONTRADICTION",
+                        )
+                    reconstructed_dep = compute_authorization_payload_digest(
+                        AuthorizationPayloadContext(
+                            purpose="deployment_authorization",
+                            release_id=rel_id,
+                            binding_digest=bnd_digest,
+                            approval_id=orig_approval.approval_id,
+                            approval_digest=compute_approval_digest(orig_approval),
+                            approval_receipt_id=appr_receipt.receipt_id,
+                            qa_report_digest=authorization_context.qa_report_digest,
+                            qa_receipt_execution_id=authorization_context.qa_receipt_execution_id,
+                            from_state=ReleaseState.APPROVED,
+                            to_state=ReleaseState.DEPLOYING,
+                            expected_lifecycle_revision=entry.revision_after - 1,
+                            expected_portfolio_revision=bnd.expected_portfolio_revision,
+                            deployment_target=authorization_context.deployment_target,
+                            deployment_identifier=authorization_context.deployment_identifier,
+                            event_digest=compute_event_payload_digest(entry.event),
+                            policy_version=authorization_context.policy_version,
+                        )
+                    )
+                    _check_optional_caller_digest(
+                        expected_deployment_payload_digest,
+                        reconstructed_dep,
+                    )
                     dep_env = _find_new_receipt_for_purpose(
                         current,
                         validated,
@@ -200,7 +353,7 @@ class AuthenticatedReleasePersistence:
                         dep_env,
                         expected_purpose="deployment_authorization",
                         expected_release_id=rel_id,
-                        expected_payload_digest=expected_deployment_payload_digest,
+                        expected_payload_digest=reconstructed_dep,
                         evaluation_time=evaluation_time,
                         error_code="DEPLOYMENT_RECEIPT_INVALID",
                     )
@@ -228,16 +381,78 @@ class AuthenticatedReleasePersistence:
                         error_code="VERIFICATION_RECEIPT_INVALID",
                     )
                 elif entry.to_state == ReleaseState.RESTORED:
-                    if not current.last_verified_release_id:
+                    prior_id = current.last_verified_release_id
+                    if not prior_id:
                         raise ReleaseError(
                             "RESTORED persistence requires an authoritative last_verified release.",
                             code="PRIOR_RELEASE_MISSING",
                         )
-                    if expected_recovery_payload_digest is None:
+                    prior_lc = current.lifecycles.get(prior_id)
+                    prior_man = current.manifests.get(prior_id)
+                    if (
+                        prior_lc is None
+                        or prior_man is None
+                        or prior_man.manifest_digest is None
+                        or prior_lc.state != ReleaseState.PUBLISHED
+                    ):
                         raise ReleaseError(
-                            "RESTORED persistence requires expected_recovery_payload_digest.",
-                            code="RECOVERY_PAYLOAD_DIGEST_REQUIRED",
+                            "Authoritative prior release is missing or not PUBLISHED.",
+                            code="PRIOR_RELEASE_MISSING",
                         )
+                    prior_dep = prior_lc.deployment_record
+                    if (
+                        not prior_dep.deployment_target
+                        or not prior_dep.deployment_identifier
+                        or not prior_dep.target_commit_sha
+                    ):
+                        raise ReleaseError(
+                            "Authoritative prior release lacks complete deployment metadata.",
+                            code="PRIOR_DEPLOYMENT_METADATA_MISSING",
+                        )
+                    if (
+                        authorization_context is None
+                        or not authorization_context.incident_reference
+                        or authorization_context.recovery_verification_evidence is None
+                    ):
+                        raise ReleaseError(
+                            "RESTORED persistence requires authoritative recovery context.",
+                            code="RECOVERY_CONTEXT_REQUIRED",
+                        )
+                    rec_ev = authorization_context.recovery_verification_evidence
+                    if (
+                        rec_ev.failing_release_id != rel_id
+                        or rec_ev.prior_release_id != prior_id
+                        or rec_ev.prior_binding_digest != prior_lc.binding_digest
+                        or rec_ev.prior_manifest_digest != prior_man.manifest_digest
+                        or rec_ev.deployment_target != prior_dep.deployment_target
+                        or rec_ev.deployment_identifier != prior_dep.deployment_identifier
+                        or rec_ev.target_commit_sha != prior_dep.target_commit_sha
+                        or rec_ev.incident_reference != authorization_context.incident_reference
+                    ):
+                        raise ReleaseError(
+                            "Recovery evidence does not match authoritative prior release.",
+                            code="RECOVERY_EVIDENCE_INVALID",
+                        )
+                    assert entry.event is not None
+                    reconstructed_rec = compute_recovery_payload_digest(
+                        RecoveryPayloadContext(
+                            failing_release_id=rel_id,
+                            prior_release_id=prior_id,
+                            prior_binding_digest=prior_lc.binding_digest,
+                            prior_manifest_digest=prior_man.manifest_digest,
+                            recovery_evidence_digest=compute_recovery_verification_digest(rec_ev),
+                            event_digest=compute_event_payload_digest(entry.event),
+                            expected_lifecycle_revision=entry.revision_after - 1,
+                            incident_reference=authorization_context.incident_reference,
+                            deployment_target=prior_dep.deployment_target,
+                            deployment_identifier=prior_dep.deployment_identifier,
+                            target_commit_sha=prior_dep.target_commit_sha,
+                        )
+                    )
+                    _check_optional_caller_digest(
+                        expected_recovery_payload_digest,
+                        reconstructed_rec,
+                    )
                     rec_env = _find_new_receipt_for_purpose(
                         current,
                         validated,
@@ -248,7 +463,7 @@ class AuthenticatedReleasePersistence:
                         rec_env,
                         expected_purpose="recovery_verification",
                         expected_release_id=rel_id,
-                        expected_payload_digest=expected_recovery_payload_digest,
+                        expected_payload_digest=reconstructed_rec,
                         evaluation_time=evaluation_time,
                         error_code="RECOVERY_RECEIPT_INVALID",
                     )
