@@ -574,9 +574,11 @@ def authorize_deployment_transition(
         errors.extend(_check_required_qa_bindings(qa_report, binding))
 
     binding_digest = compute_candidate_binding_digest(binding)
+    if approval_envelope is None:
+        errors.append("receipt_envelope_missing")
     if expected_approval_payload_digest is None:
         errors.append("expected_approval_payload_digest_required")
-    else:
+    if approval_envelope is not None and expected_approval_payload_digest is not None:
         _, appr_env_errors = authority.verify_envelope(
             approval_envelope,
             expected_purpose="release_approval",

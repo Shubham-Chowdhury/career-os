@@ -82,7 +82,8 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 ## 4. Implementation Status (`T-702` — `Prompt 015-B2a`)
 
 - **Part 1 (`CI #87`) & Part 2A (`CI #89` at `878fa46`, `CI #90` at `e3d49c5`, `runs/51076186626`):** `409 passed in 53.20s`, `96%` overall, `95.57%` aggregate protected (`approval.py` `97.44%`, `models.py` `95.11%`, `receipts.py` `91.67%`, `state_machine.py` `92.09%`, `store.py` `100.00%`).
-- **Hardening Status (`Prompt 015-B2a`, awaiting final hosted `CI #91`):**
+- **Hardening Status (`Prompt 015-B2a1`, awaiting hosted `CI #92`; `CI #91` `runs/51080639130` failed 1 diagnostic test + `receipts.py` `84.55%`):**
+  - **Remaining Orchestration Debt (`Prompt 015-B3`):** Reconstruct operation payload and original approval digests from authoritative persisted lifecycle/approval state, and make `event_digest` mandatory in the authoritative orchestration path.
   - **`REL-F01`** (`CORRECTED — AWAITING CI #91`): Removed optional fallback on `expected_payload_digest` in `transition_release_state()`; `auth_context` and `expected_lifecycle_revision` mandatory in authorization functions.
   - **`REL-F02`** (`CORRECTED — AWAITING CI #91`): `authorize_deployment_transition()` mandates `original_approval` and `approval_issuer_verifier`; checks required QA bindings (`source_revision`, `portfolio_content_digest`, `public_cv_pdf_digest`) and `candidate_id` in `HmacReceiptVerifierAdapter`.
   - **`REL-F03`** (`CORRECTED — AWAITING CI #91`): Removed `event.occurred_at` fallback; mandates timezone-aware `trusted_evaluation_time`, rejects future-skewed events, and propagates bounded `max_clock_skew_seconds`.

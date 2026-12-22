@@ -338,9 +338,63 @@ def test_group_a_b_receipt_auth_and_end_to_end_authorization() -> None:
         "original_approval_required",
         "artifact_bytes_required",
         "receipt_envelope_missing",
+        "expected_approval_payload_digest_required",
         "qa_report_missing",
     ):
         assert code in bad_dep_errs
+
+    # Independent negative controls for missing envelope vs missing expected digest
+    _, miss_env_errs = authorize_deployment_transition(
+        binding=binding,
+        current_state=ReleaseState.APPROVED,
+        current_portfolio_revision="rev_base_001",
+        deployment_target="portfolio_synth",
+        approval_envelope=None,
+        original_approval=approval,
+        approval_issuer_verifier=_StubApprovalVerifier(),
+        qa_report=qa_rep,
+        expected_qa_bindings=qa_bind,
+        execution_receipt=qa_rcpt,
+        receipt_verifier=qa_adapter,
+        artifact_bytes=artifacts,
+        policy=policy,
+        authority=auth,
+        expected_issuer_id=_ISSUER,
+        key_id="k1",
+        auth_context=ctx,
+        expected_lifecycle_revision=3,
+        deployment_identifier="dep_001",
+        expected_approval_payload_digest=appr_tok.expected_payload_digest,
+        for_production=False,
+    )
+    assert "receipt_envelope_missing" in miss_env_errs
+    assert "expected_approval_payload_digest_required" not in miss_env_errs
+
+    _, miss_dig_errs = authorize_deployment_transition(
+        binding=binding,
+        current_state=ReleaseState.APPROVED,
+        current_portfolio_revision="rev_base_001",
+        deployment_target="portfolio_synth",
+        approval_envelope=appr_tok.receipt_envelope,
+        original_approval=approval,
+        approval_issuer_verifier=_StubApprovalVerifier(),
+        qa_report=qa_rep,
+        expected_qa_bindings=qa_bind,
+        execution_receipt=qa_rcpt,
+        receipt_verifier=qa_adapter,
+        artifact_bytes=artifacts,
+        policy=policy,
+        authority=auth,
+        expected_issuer_id=_ISSUER,
+        key_id="k1",
+        auth_context=ctx,
+        expected_lifecycle_revision=3,
+        deployment_identifier="dep_001",
+        expected_approval_payload_digest=None,
+        for_production=False,
+    )
+    assert "expected_approval_payload_digest_required" in miss_dig_errs
+    assert "receipt_envelope_missing" not in miss_dig_errs
 
     ok_exc, errs_exc = verify_release_approval(
         binding=binding,

@@ -161,4 +161,5 @@ flowchart TB
   - **`REL-F05` (`OPEN` — `Prompt 015-B3`):** Recovery must independently resolve last verified working release from trusted storage and revalidate current privacy permissions.
   - **`REL-F06` (`OPEN` — `Prompt 015-B3`):** `validate_release_store_snapshot()` must cross-check approvals, receipts, manifests, lifecycles, and require `last_verified_release_id` to reference a verified `PUBLISHED` lifecycle.
   - **`REL-F08` (`OPEN` — `Prompt 015-B3`):** `VERIFYING -> PUBLISHED` must require authoritative, fresh, candidate-bound deployment verification evidence including managed portfolio content integrity.
+- **Still Open for Orchestration Layer (`Prompt 015-B3`):** Operation payload digests and original approval digests must be reconstructed from authoritative persisted lifecycle/approval state (not scalar arguments), and `event_digest` must become mandatory in the authoritative orchestration path.
 - **Still Open Before Production Cutover:** Real KMS/GitHub secret key provisioning, distributed GitHub-backed release store adapter, live deployment/rollback execution (`T-702 Part 2B`), and `OQ-07` owner policy.
