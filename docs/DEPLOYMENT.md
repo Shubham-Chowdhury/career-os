@@ -79,17 +79,13 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 
 ---
 
-## 4. Implementation Status (`T-702` — `Prompt 015-B2a`)
+## 4. Implementation Status (`T-702` — `Prompt 015-B3`)
 
-- **Part 1 (`CI #87`) & Part 2A (`CI #89` at `878fa46`, `CI #90` at `e3d49c5`, `runs/51076186626`):** `409 passed in 53.20s`, `96%` overall, `95.57%` aggregate protected (`approval.py` `97.44%`, `models.py` `95.11%`, `receipts.py` `91.67%`, `state_machine.py` `92.09%`, `store.py` `100.00%`).
-- **Hardening Status (`Prompt 015-B2a1`, awaiting hosted `CI #92`; `CI #91` `runs/51080639130` failed 1 diagnostic test + `receipts.py` `84.55%`):**
-  - **Remaining Orchestration Debt (`Prompt 015-B3`):** Reconstruct operation payload and original approval digests from authoritative persisted lifecycle/approval state, and make `event_digest` mandatory in the authoritative orchestration path.
-  - **`REL-F01`** (`CORRECTED — AWAITING CI #91`): Removed optional fallback on `expected_payload_digest` in `transition_release_state()`; `auth_context` and `expected_lifecycle_revision` mandatory in authorization functions.
-  - **`REL-F02`** (`CORRECTED — AWAITING CI #91`): `authorize_deployment_transition()` mandates `original_approval` and `approval_issuer_verifier`; checks required QA bindings (`source_revision`, `portfolio_content_digest`, `public_cv_pdf_digest`) and `candidate_id` in `HmacReceiptVerifierAdapter`.
-  - **`REL-F03`** (`CORRECTED — AWAITING CI #91`): Removed `event.occurred_at` fallback; mandates timezone-aware `trusted_evaluation_time`, rejects future-skewed events, and propagates bounded `max_clock_skew_seconds`.
-  - **`REL-F04`** (`CORRECTED — AWAITING CI #91`): `verify_designated_artifact_bytes()` always inspects actual `artifact_bytes[designated_content_path]` via `PortfolioContent.model_validate_json()` + `compute_digest()`, requires distinct safe paths, and uses `expected_content_bytes` only as an additional constraint.
-  - **`REL-F07`** (`CORRECTED — AWAITING CI #91`): `HmacReceiptAuthority` requires mandatory `key_policies` (no empty-policy bypass), validates `policy.key_id` & rotation window, enforces `expires_at <= policy.not_after`, and bounds `max_lifetime_seconds` / `max_clock_skew_seconds`.
-  - **`REL-F05`** (`OPEN` — `Prompt 015-B3`): Authoritative recovery context resolved from trusted storage.
-  - **`REL-F06`** (`OPEN` — `Prompt 015-B3`): Cross-record release-store integrity & `PUBLISHED` `last_verified_release_id` check.
-  - **`REL-F08`** (`OPEN` — `Prompt 015-B3`): Authoritative, fresh, candidate-bound deployment verification evidence on `VERIFYING -> PUBLISHED`.
+- **Verified Baseline (`CI #92` at `35aaa64`, `runs/51082560176`, Job `157731278071`):** `SUCCESS` — `413 passed in 34.72s`, Ruff lint/format passed (`165` files), strict mypy zero issues (`165` source files), `31` locked packages verified, `96%` overall, `95.62%` aggregate protected (`approval.py` `93.56%`, `models.py` `95.11%`, `receipts.py` `100.00%`, `state_machine.py` `94.07%`, `store.py` `100.00%`).
+- **Hardening Status (`Prompt 015-B3`, awaiting hosted `CI #93`):**
+  - **`REL-F01`–`REL-F04`, `REL-F07`:** Verified in `CI #92` (`35aaa64`).
+  - **Persisted Authorization Orchestration (`orchestrator.py`):** `IMPLEMENTED — AWAITING HOSTED CI #93` — Loads lifecycle, original approval, and receipt envelope from trusted `ReleaseStorage`, reconstructs expected approval payload digest from persisted records & audit entry, and mandates `event_digest`.
+  - **`REL-F05` (`IMPLEMENTED — AWAITING HOSTED CI #93`):** `restore_from_authoritative_prior_release()` resolves prior working release strictly from `ReleaseStorage.last_verified_release_id`, enforces `PUBLISHED` state, independent `PriorContentAuthorizationProtocol`, deployment ID/commit/target match, content/artifact inventory match, and preserves `last_verified_release_id` on failure.
+  - **`REL-F06` (`IMPLEMENTED — AWAITING HOSTED CI #93`):** `validate_release_audit_history()` and strengthened `validate_release_store_snapshot()` enforce contiguous sequence/revision, legal transition chain, monotonic UTC timestamps, matching `event_digest`s, cross-record binding consistency, and `PUBLISHED`-only `last_verified_release_id`. `commit_published_release()` updates `last_verified_release_id` atomically.
+  - **`REL-F08` (`IMPLEMENTED — AWAITING HOSTED CI #93`):** `DeploymentVerificationEvidence` and `verify_deployment_evidence()` enforce non-circular candidate/target/commit/deploy/content/CV/inventory/freshness/verifier checks; `VERIFYING -> PUBLISHED` fails closed without authoritative verification evidence.
 - **Still Open:** Live production key provisioning, distributed GitHub-backed release store adapter, real external deployment adapter, live HTTP verification, and automated rollback execution (`T-702 Part 2B`). **Production publishing remains DISABLED (`release_ready=False`).**

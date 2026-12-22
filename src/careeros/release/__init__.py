@@ -35,6 +35,11 @@ from careeros.release.models import (
     verify_artifact_inventory,
     verify_manifest_integrity,
 )
+from careeros.release.orchestrator import (
+    authorize_persisted_approval_transition,
+    authorize_persisted_deployment_transition,
+    restore_from_authoritative_prior_release,
+)
 from careeros.release.receipts import (
     DEFAULT_MAX_CLOCK_SKEW_SECONDS,
     MAX_RECEIPT_LIFETIME_SECONDS,
@@ -46,6 +51,7 @@ from careeros.release.receipts import (
 )
 from careeros.release.state_machine import (
     AuthenticatedTransitionToken,
+    PriorContentAuthorizationProtocol,
     RecoveryVerificationContext,
     ReleaseAuditEntry,
     ReleaseLifecycleRecord,
@@ -61,8 +67,16 @@ from careeros.release.store import (
     ReleaseStorage,
     ReleaseStoreSnapshot,
     build_release_store_snapshot,
+    commit_published_release,
     compute_release_store_digest,
+    validate_release_audit_history,
     validate_release_store_snapshot,
+)
+from careeros.release.verification import (
+    DeploymentVerificationEvidence,
+    DeploymentVerifierProtocol,
+    SyntheticDeploymentVerifier,
+    verify_deployment_evidence,
 )
 
 __all__ = [
@@ -74,6 +88,8 @@ __all__ = [
     "CandidatePreview",
     "DEFAULT_MAX_CLOCK_SKEW_SECONDS",
     "DeploymentRecord",
+    "DeploymentVerificationEvidence",
+    "DeploymentVerifierProtocol",
     "FileReleaseStorage",
     "HmacReceiptAuthority",
     "HmacReceiptVerifierAdapter",
@@ -82,6 +98,7 @@ __all__ = [
     "MAX_RECEIPT_LIFETIME_SECONDS",
     "MIN_SIGNING_KEY_BYTES",
     "PERMITTED_TRANSITIONS",
+    "PriorContentAuthorizationProtocol",
     "RELEASE_MANIFEST_SCHEMA_VERSION",
     "RELEASE_STORE_SCHEMA_VERSION",
     "RecoveryVerificationContext",
@@ -95,13 +112,17 @@ __all__ = [
     "ReleaseStoreSnapshot",
     "ReleaseTransitionEvent",
     "SigningKeyPolicy",
+    "SyntheticDeploymentVerifier",
     "TERMINAL_STATES",
     "TrustedAuthorizationContext",
     "authorize_approval_transition",
     "authorize_deployment_transition",
+    "authorize_persisted_approval_transition",
+    "authorize_persisted_deployment_transition",
     "build_candidate_preview",
     "build_release_store_snapshot",
     "canonical_release_json",
+    "commit_published_release",
     "compute_approval_digest",
     "compute_authorization_payload_digest",
     "compute_candidate_binding_digest",
@@ -110,13 +131,16 @@ __all__ = [
     "compute_preview_digest",
     "compute_release_store_digest",
     "create_draft_release",
+    "restore_from_authoritative_prior_release",
     "sha256_bytes",
     "transition_release_state",
     "validate_asset_path_map",
     "validate_manifest_for_stage",
+    "validate_release_audit_history",
     "validate_release_store_snapshot",
     "validate_safe_public_asset_path",
     "verify_artifact_inventory",
+    "verify_deployment_evidence",
     "verify_designated_artifact_bytes",
     "verify_manifest_integrity",
     "verify_release_approval",

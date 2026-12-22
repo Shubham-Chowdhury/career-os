@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Protocol
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationError
 from pydantic_core import PydanticSerializationError
@@ -28,6 +28,11 @@ from careeros.release.receipts import (
     MAX_CLOCK_SKEW_SECONDS,
     AuthenticatedReceiptEnvelope,
     HmacReceiptAuthority,
+)
+from careeros.release.verification import (
+    DeploymentVerificationEvidence,
+    DeploymentVerifierProtocol,
+    verify_deployment_evidence,
 )
 
 
@@ -56,6 +61,17 @@ class AuthenticatedTransitionToken(StrictBaseModel):
     receipt_envelope: AuthenticatedReceiptEnvelope
 
 
+class PriorContentAuthorizationProtocol(Protocol):
+    """Independent privacy/authorization check for restoring a prior working release."""
+
+    def is_prior_content_authorized(
+        self,
+        *,
+        prior_release_id: str,
+        prior_binding: CandidateApprovalBinding,
+    ) -> bool: ...
+
+
 class RecoveryVerificationContext(StrictBaseModel):
     """Verified prior-release context required for `ROLLING_BACK/RECOVERY_REQUIRED -> RESTORED`."""
 
@@ -67,6 +83,13 @@ class RecoveryVerificationContext(StrictBaseModel):
     live_verification_evidence: LiveVerificationEvidence
     evaluation_time: UtcDatetime
     max_verification_age_hours: StrictInt = Field(default=24, ge=1, le=168)
+    deployment_target: StrictStr | None = Field(default=None, max_length=128)
+    target_commit_sha: StrictStr | None = Field(default=None, max_length=128)
+    deployment_identifier: StrictStr | None = Field(default=None, max_length=128)
+    restored_content_digest: Sha256Digest | None = None
+    restored_artifact_digests: dict[StrictStr, Sha256Digest] | None = None
+    evidence_classification: Literal["synthetic", "hosted_ci", "production"] = "synthetic"
+    verifier_id: StrictStr | None = Field(default=None, max_length=128)
 
 
 class ReleaseTransitionEvent(StrictBaseModel):
@@ -194,6 +217,21 @@ def _validate_recovery_context(ctx: RecoveryVerificationContext | None) -> LiveV
             "Recovery live verification evidence is stale or future-dated.",
             code="RECOVERY_VERIFICATION_STALE",
         )
+    if (
+        ctx.restored_content_digest is not None
+        and ctx.restored_content_digest != ctx.prior_manifest.approved_content_digest
+    ):
+        raise ReleaseError(
+            "Restored portfolio content digest does not match prior working release.",
+            code="PRIOR_CONTENT_DIGEST_MISMATCH",
+        )
+    if ctx.restored_artifact_digests is not None and dict(
+        sorted(ctx.restored_artifact_digests.items())
+    ) != dict(sorted(ctx.prior_manifest.public_asset_digests.items())):
+        raise ReleaseError(
+            "Restored artifact inventory does not match prior working release.",
+            code="PRIOR_ARTIFACT_INVENTORY_MISMATCH",
+        )
     return live
 
 
@@ -209,6 +247,10 @@ def transition_release_state(
     trusted_evaluation_time: datetime | None = None,
     max_clock_skew_seconds: int = 60,
     recovery_context: RecoveryVerificationContext | None = None,
+    deployment_verification_evidence: DeploymentVerificationEvidence | None = None,
+    deployment_verifier: DeploymentVerifierProtocol | None = None,
+    expected_deployment_target: str | None = None,
+    allow_synthetic_deployment_evidence: bool = False,
 ) -> ReleaseLifecycleRecord:
     """Apply a validated, fail-closed transition returning a new immutable lifecycle record.
 
@@ -430,6 +472,28 @@ def transition_release_state(
             raise ReleaseError(
                 "Live CV digest does not match immutable candidate binding.",
                 code="LIVE_CV_DIGEST_MISMATCH",
+            )
+        if deployment_verification_evidence is not None or deployment_verifier is not None:
+            ok_dep, dep_errs = verify_deployment_evidence(
+                deployment_verification_evidence,
+                expected_binding=validated.candidate_binding,
+                expected_deployment_identifier=validated.deployment_record.deployment_identifier,
+                expected_target_commit_sha=validated.deployment_record.target_commit_sha,
+                expected_deployment_target=expected_deployment_target,
+                verifier=deployment_verifier,
+                evaluation_time=trusted_evaluation_time,
+                allow_synthetic=allow_synthetic_deployment_evidence,
+                max_clock_skew_seconds=max_clock_skew_seconds,
+            )
+            if not ok_dep:
+                raise ReleaseError(
+                    f"Deployment verification evidence rejected: {', '.join(dep_errs)}.",
+                    code="DEPLOYMENT_VERIFICATION_INVALID",
+                )
+        else:
+            raise ReleaseError(
+                "PUBLISHED transition requires authoritative deployment verification evidence.",
+                code="DEPLOYMENT_VERIFICATION_REQUIRED",
             )
 
     next_rev = validated.revision + 1

@@ -33,8 +33,10 @@ from careeros.release.approval import (
 )
 from careeros.release.models import (
     CandidateApprovalBinding,
+    LiveVerificationEvidence,
     ReleaseManifestV2,
     ReleaseState,
+    compute_candidate_binding_digest,
     compute_manifest_digest,
     validate_asset_path_map,
     validate_safe_public_asset_path,
@@ -46,12 +48,22 @@ from careeros.release.receipts import (
     HmacReceiptVerifierAdapter,
     SigningKeyPolicy,
 )
-from careeros.release.state_machine import create_draft_release
+from careeros.release.state_machine import (
+    AuthenticatedTransitionToken,
+    ReleaseLifecycleRecord,
+    ReleaseTransitionEvent,
+    create_draft_release,
+    transition_release_state,
+)
 from careeros.release.store import (
     FileReleaseStorage,
     InMemoryReleaseStorage,
     build_release_store_snapshot,
     validate_release_store_snapshot,
+)
+from careeros.release.verification import (
+    DeploymentVerificationEvidence,
+    SyntheticDeploymentVerifier,
 )
 
 _T0 = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
@@ -205,6 +217,168 @@ def _manifest(binding: CandidateApprovalBinding) -> ReleaseManifestV2:
         validation_results={"qa_schema_integrity": "pass"},
     )
     return base.model_copy(update={"manifest_digest": compute_manifest_digest(base)})
+
+
+def _published_lifecycle(binding: CandidateApprovalBinding) -> ReleaseLifecycleRecord:
+    """Build a valid synthetic PUBLISHED lifecycle for store fixtures."""
+    auth = _auth()
+    b_digest = compute_candidate_binding_digest(binding)
+    rec = create_draft_release(candidate_binding=binding, created_at=_T0)
+    rec = transition_release_state(
+        rec,
+        ReleaseTransitionEvent(
+            event_id="pub_e1",
+            release_id=rec.release_id,
+            expected_revision=0,
+            from_state=ReleaseState.DRAFT,
+            to_state=ReleaseState.VALIDATING,
+            occurred_at=_T0,
+            actor="job_6",
+            reason="validate",
+        ),
+    )
+    rec = transition_release_state(
+        rec,
+        ReleaseTransitionEvent(
+            event_id="pub_e2",
+            release_id=rec.release_id,
+            expected_revision=1,
+            from_state=ReleaseState.VALIDATING,
+            to_state=ReleaseState.AWAITING_APPROVAL,
+            occurred_at=_T0,
+            actor="job_8",
+            reason="await",
+        ),
+    )
+    appr_env = auth.issue_receipt(
+        receipt_id="rcpt_pub_appr",
+        purpose="release_approval",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=binding.release_id,
+        payload_digest=b_digest,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    rec = transition_release_state(
+        rec,
+        ReleaseTransitionEvent(
+            event_id="pub_e3",
+            release_id=rec.release_id,
+            expected_revision=2,
+            from_state=ReleaseState.AWAITING_APPROVAL,
+            to_state=ReleaseState.APPROVED,
+            occurred_at=_T0,
+            actor="owner",
+            reason="approve",
+        ),
+        approval_authorization=AuthenticatedTransitionToken(
+            purpose="release_approval",
+            release_id=binding.release_id,
+            binding_digest=b_digest,
+            expected_payload_digest=b_digest,
+            authority_mode="simulation",
+            receipt_envelope=appr_env,
+        ),
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        expected_payload_digest=b_digest,
+        trusted_evaluation_time=_T0,
+    )
+    dep_env = auth.issue_receipt(
+        receipt_id="rcpt_pub_dep",
+        purpose="deployment_authorization",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=binding.release_id,
+        payload_digest=b_digest,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    rec = transition_release_state(
+        rec,
+        ReleaseTransitionEvent(
+            event_id="pub_e4",
+            release_id=rec.release_id,
+            expected_revision=3,
+            from_state=ReleaseState.APPROVED,
+            to_state=ReleaseState.DEPLOYING,
+            occurred_at=_T0,
+            actor="job_9",
+            reason="deploy",
+            deployment_identifier="dep_store_001",
+            target_commit_sha="commit_001",
+        ),
+        deployment_authorization=AuthenticatedTransitionToken(
+            purpose="deployment_authorization",
+            release_id=binding.release_id,
+            binding_digest=b_digest,
+            expected_payload_digest=b_digest,
+            authority_mode="simulation",
+            receipt_envelope=dep_env,
+        ),
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        expected_payload_digest=b_digest,
+        trusted_evaluation_time=_T0,
+    )
+    rec = transition_release_state(
+        rec,
+        ReleaseTransitionEvent(
+            event_id="pub_e5",
+            release_id=rec.release_id,
+            expected_revision=4,
+            from_state=ReleaseState.DEPLOYING,
+            to_state=ReleaseState.VERIFYING,
+            occurred_at=_T0,
+            actor="job_9",
+            reason="verify",
+        ),
+    )
+    dep_ev = DeploymentVerificationEvidence(
+        release_id=binding.release_id,
+        binding_digest=b_digest,
+        expected_source_revision=binding.expected_portfolio_revision,
+        deployment_target="portfolio_synth",
+        target_commit_sha="commit_001",
+        deployment_identifier="dep_store_001",
+        expected_content_digest=binding.approved_content_digest,
+        observed_content_digest=binding.approved_content_digest,
+        expected_cv_sha256=binding.cv_pdf_digest,
+        observed_cv_sha256=binding.cv_pdf_digest,
+        observed_artifact_digests=dict(binding.public_asset_digests),
+        site_http_status=200,
+        cv_http_status=200,
+        verified_at=_T0,
+        evidence_classification="synthetic",
+        verifier_id="synth_v1",
+    )
+    return transition_release_state(
+        rec,
+        ReleaseTransitionEvent(
+            event_id="pub_e6",
+            release_id=rec.release_id,
+            expected_revision=5,
+            from_state=ReleaseState.VERIFYING,
+            to_state=ReleaseState.PUBLISHED,
+            occurred_at=_T0,
+            actor="job_9",
+            reason="published",
+            live_verification_evidence=LiveVerificationEvidence(
+                verified_at=_T0,
+                site_http_status=200,
+                cv_http_status=200,
+                cv_live_sha256=binding.cv_pdf_digest,
+            ),
+        ),
+        trusted_evaluation_time=_T0,
+        deployment_verification_evidence=dep_ev,
+        deployment_verifier=SyntheticDeploymentVerifier(verifier_id="synth_v1"),
+        expected_deployment_target="portfolio_synth",
+        allow_synthetic_deployment_evidence=True,
+    )
 
 
 def test_group_a_b_receipt_auth_and_end_to_end_authorization() -> None:
@@ -488,7 +662,7 @@ def test_group_e_durable_release_persistence_and_file_adapter(tmp_path: Path) ->
     qa_rep, _, _ = _qa_bundle()
     binding = _binding(qa_rep)
     manifest = _manifest(binding)
-    lifecycle = create_draft_release(candidate_binding=binding, created_at=_T0)
+    lifecycle = _published_lifecycle(binding)
 
     snap0 = build_release_store_snapshot(
         revision=0,
@@ -701,7 +875,7 @@ def test_store_invalid_state_cas_and_atomic_write_cleanup(
     qa_rep, _, _ = _qa_bundle()
     binding = _binding(qa_rep)
     manifest = _manifest(binding)
-    lifecycle = create_draft_release(candidate_binding=binding, created_at=_T0)
+    lifecycle = _published_lifecycle(binding)
     snap0 = build_release_store_snapshot(
         revision=0,
         updated_at=_T0,

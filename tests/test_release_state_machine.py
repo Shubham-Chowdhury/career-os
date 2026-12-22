@@ -26,6 +26,10 @@ from careeros.release.state_machine import (
     create_draft_release,
     transition_release_state,
 )
+from careeros.release.verification import (
+    DeploymentVerificationEvidence,
+    SyntheticDeploymentVerifier,
+)
 
 _T0 = datetime(2026, 12, 22, 1, 0, tzinfo=UTC)
 _SHA_A = f"sha256:{'a' * 64}"
@@ -304,7 +308,33 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
         reason="Live HTTP 200 verified",
         live_verification_evidence=_live_ok(t_pub),
     )
-    rec = transition_release_state(rec, ev_pub)
+    dep_evidence = DeploymentVerificationEvidence(
+        release_id=rec.release_id,
+        binding_digest=rec.binding_digest,
+        expected_source_revision=bnd.expected_portfolio_revision,
+        deployment_target="portfolio_synth",
+        target_commit_sha="def5678",
+        deployment_identifier="dep_001",
+        expected_content_digest=bnd.approved_content_digest,
+        observed_content_digest=bnd.approved_content_digest,
+        expected_cv_sha256=bnd.cv_pdf_digest,
+        observed_cv_sha256=bnd.cv_pdf_digest,
+        observed_artifact_digests=dict(bnd.public_asset_digests),
+        site_http_status=200,
+        cv_http_status=200,
+        verified_at=t_pub,
+        evidence_classification="synthetic",
+        verifier_id="synth_dep_verifier",
+    )
+    rec = transition_release_state(
+        rec,
+        ev_pub,
+        trusted_evaluation_time=t_pub,
+        deployment_verification_evidence=dep_evidence,
+        deployment_verifier=SyntheticDeploymentVerifier(verifier_id="synth_dep_verifier"),
+        expected_deployment_target="portfolio_synth",
+        allow_synthetic_deployment_evidence=True,
+    )
     assert rec.state == ReleaseState.PUBLISHED
     assert rec.revision == 6
     assert len(rec.audit_history) == 6

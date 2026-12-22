@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), **`T-701` Parts 1 & 2** (`CI #85`), **`T-702 Part 1`** (`CI #87`), and **`T-702 Part 2A` baseline** (`CI #89` at `878fa46`: `404 passed`, `96%` overall, `95.59%` aggregate, `store.py` `100.00%`) are **Cloud-Verified with synthetic fixtures**. **`Prompt 015-B2`** (`REL-F01`–`F04`, `REL-F07`) is **implemented and awaiting hosted CI #90** (`REL-F05`, `REL-F06`, `REL-F08` remain **OPEN** for `015-B3`). `T-702 Part 2B`, `T-703`, `CP-6`, and `CP-7` are **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production publishing is DISABLED (`release_ready=False`).** Zero modifications have been made to `Portfolio-v2`.
+> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), **`T-701` Parts 1 & 2** (`CI #85`), **`T-702 Part 1`** (`CI #87`), and **`T-702 Part 2A` (`CI #92` at `35aaa64`: `413 passed`, `96%` overall, `95.62%` aggregate, `receipts.py` `100.00%`, `store.py` `100.00%`)** are **Cloud-Verified with synthetic fixtures**. **`Prompt 015-B3`** (`REL-F05`, `REL-F06`, `REL-F08`, and persisted authorization orchestration) is **implemented and awaiting hosted CI #93**. `T-702 Part 2B`, `T-703`, `CP-6`, and `CP-7` are **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production publishing is DISABLED (`release_ready=False`).** Zero modifications have been made to `Portfolio-v2`.
 
 ---
 

@@ -47,6 +47,7 @@ CareerOS uses **no paid recovery infrastructure**. All recovery relies on Git co
 
 ---
 
-## 3. State-Machine Recovery Enforcement (`T-702 Part 2A` — `Prompt 015-B`)
+## 3. State-Machine & Authoritative Recovery Enforcement (`T-702 Part 2A` — `Prompt 015-B3`)
 
-- `src/careeros/release/state_machine.py` enforces explicit `RecoveryVerificationContext` for **both** `ROLLING_BACK -> RESTORED` and `RECOVERY_REQUIRED -> RESTORED`: verifies prior manifest integrity, `prior_release_id`, live HTTP `200` for site and CV, `cv_live_sha256 == prior_manifest.cv_pdf_digest`, freshness window, and `prior_content_still_public_authorized=True` (revoked/private prior content fails closed with `PRIOR_CONTENT_REVOKED`). Rejects illegal transitions out of terminal states and tampered `binding_digest`s. Live `Job 11` recovery execution remains pending in `T-702 Part 2B`.
+- `src/careeros/release/state_machine.py` enforces explicit `RecoveryVerificationContext` for **both** `ROLLING_BACK -> RESTORED` and `RECOVERY_REQUIRED -> RESTORED`: verifies prior manifest integrity, `prior_release_id`, live HTTP `200` for site and CV, `cv_live_sha256 == prior_manifest.cv_pdf_digest`, freshness window, optional restored content digest & artifact inventory, and `prior_content_still_public_authorized=True` (revoked/private prior content fails closed with `PRIOR_CONTENT_REVOKED`).
+- `src/careeros/release/orchestrator.py` (`restore_from_authoritative_prior_release()`, `IMPLEMENTED — AWAITING HOSTED CI #93`) resolves the prior working release strictly from `ReleaseStorage.last_verified_release_id`, requires `PUBLISHED` state and independent `PriorContentAuthorizationProtocol`, validates deployment target/commit/ID, rejects synthetic evidence when `allow_synthetic=False`, preserves `last_verified_release_id` on failure, and keeps `RECOVERY_REQUIRED` until verified restoration commits atomically. Live `Job 11` recovery execution remains pending in `T-702 Part 2B`.
