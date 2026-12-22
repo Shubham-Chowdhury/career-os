@@ -2,7 +2,7 @@
 
 A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
 
-> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), **`T-701` Parts 1 & 2** (`CI #85`), **`T-702 Part 1`** (`CI #87`), **`T-702 Part 2A`** (`CI #97`), **`015-C1a`** (`CI #99` at `49831ca`), and **`015-C2` (`CI #100` at `a36a5c3`: `437 passed`, `96%` overall, `95.74%` aggregate, `deployment.py` `97.97%`)** are **Hosted Synthetic CI-Verified (not production-qualified)**. **`Prompt 015-C3`** (`T-702 Part 2B`: mocked provider-native deployment transport & durable reconciliation) is **implemented and awaiting hosted CI #101**. Live HTTP verification, rollback execution, `T-703`, `CP-6`, and `CP-7` are **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production publishing is DISABLED (`release_ready=False`).** Zero modifications have been made to `Portfolio-v2`.
+> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), **`T-701` Parts 1 & 2** (`CI #85`), **`T-702 Part 1`** (`CI #87`), **`T-702 Part 2A`** (`CI #97`), and **`015-C1a`–`015-C3b` (`CI #103` at `8cc4fc3`: `451 passed`, `96%` overall, `95.70%` aggregate, all release modules `>= 91.24%`)** are **Hosted Synthetic CI-Verified (not production-qualified)**. **`Prompt 015-C4`** (`T-702 Part 2B`: independent HTTP verification, authenticated publication finalization & forward-only rollback) is **implemented and awaiting hosted CI #104**. `T-703`, `CP-6`, `CP-7`, and `Phase 8` are **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production publishing is DISABLED (`release_ready=False`).** Zero modifications have been made to `Portfolio-v2`.
 
 ---
 
