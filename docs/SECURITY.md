@@ -152,4 +152,13 @@ flowchart TB
   5. `FIX-005` (Implemented): Both `ROLLING_BACK`/`RECOVERY_REQUIRED -> RESTORED` require `RecoveryVerificationContext` with prior manifest integrity, prior CV digest match, freshness, and current public authorization.
   6. `FIX-006` (Implemented): Canonical `event_digest` distinguishes identical replay from conflicting reuse (`CONFLICTING_EVENT_REPLAY`); `_revalidate_record()` guards against shallow/`model_copy` tampering.
   7. `FIX-007` (Implemented — fixture scope): `ReleaseStorage` (`ReleaseStoreSnapshot` `1.0.0`, separate from `VaultStateBundle` `1.0.0`) enforces atomic CAS revision checks in `InMemoryReleaseStorage` and single-host `FileReleaseStorage` (not distributed cloud locking).
+- **Open Release-Security Findings (`REL-F01`–`REL-F08`, OPEN — NOT implemented in `015-B1`):**
+  - **`REL-F01`:** Deployment receipt must bind exact deployment target, expected lifecycle revision, and transition intent.
+  - **`REL-F02`:** Deployment auth must independently match QA report digest to approved QA digest and recheck original approval identity & revocation status.
+  - **`REL-F03`:** Transition receipt verification must use trusted orchestration evaluation time, not caller-provided `event.occurred_at`.
+  - **`REL-F04`:** Authorization must independently verify designated CV and canonical portfolio content bytes against candidate digests.
+  - **`REL-F05`:** Recovery must independently resolve last verified working release from trusted storage and revalidate current privacy permissions.
+  - **`REL-F06`:** `validate_release_store_snapshot()` must cross-check approvals, receipts, manifests, lifecycles, and require `last_verified_release_id` to reference a verified `PUBLISHED` lifecycle.
+  - **`REL-F07`:** Signing key policy must enforce minimum key length, issuer/key authorization, bounded receipt validity periods, rotation, and safe invalid-key handling.
+  - **`REL-F08`:** `VERIFYING -> PUBLISHED` must require authoritative, fresh, candidate-bound deployment verification evidence including managed portfolio content integrity.
 - **Still Open Before Production Cutover:** Real KMS/GitHub secret key provisioning, distributed GitHub-backed release store adapter, live deployment/rollback execution (`T-702 Part 2B`), and `OQ-07` owner policy.

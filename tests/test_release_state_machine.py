@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import pytest
 
@@ -79,13 +80,13 @@ def _live_ok(at: datetime, *, cv_sha: str = _SHA_C) -> LiveVerificationEvidence:
 def _sim_token(
     binding: CandidateApprovalBinding,
     *,
-    purpose: str,
-    mode: str = "simulation",
+    purpose: Literal["release_approval", "deployment_authorization"],
+    mode: Literal["simulation", "production"] = "simulation",
 ) -> AuthenticatedTransitionToken:
     digest = compute_candidate_binding_digest(binding)
     env = _AUTH.issue_receipt(
         receipt_id=f"rcpt_{purpose[:4]}_001",
-        purpose=purpose,  # type: ignore[arg-type]
+        purpose=purpose,
         issuer_id=_ISSUER,
         key_id="k1",
         release_id=binding.release_id,
@@ -95,10 +96,10 @@ def _sim_token(
         expires_at=_T0 + timedelta(hours=1),
     )
     return AuthenticatedTransitionToken(
-        purpose=purpose,  # type: ignore[arg-type]
+        purpose=purpose,
         release_id=binding.release_id,
         binding_digest=digest,
-        authority_mode=mode,  # type: ignore[arg-type]
+        authority_mode=mode,
         receipt_envelope=env,
     )
 

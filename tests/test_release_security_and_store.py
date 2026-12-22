@@ -601,3 +601,114 @@ def test_remaining_branch_coverage_guards() -> None:
             )
         )
     assert exc_lv.value.code == "RELEASE_STORE_REFERENCE_MISSING"
+
+
+def test_store_invalid_state_cas_and_atomic_write_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    qa_rep, _, _ = _qa_bundle()
+    binding = _binding(qa_rep)
+    manifest = _manifest(binding)
+    lifecycle = create_draft_release(candidate_binding=binding, created_at=_T0)
+    snap0 = build_release_store_snapshot(
+        revision=0,
+        updated_at=_T0,
+        pending_release_id=lifecycle.release_id,
+        last_verified_release_id=manifest.release_id,
+        manifests={manifest.release_id: manifest},
+        lifecycles={lifecycle.release_id: lifecycle},
+    )
+
+    # Group A: invalid persisted state with valid enclosing snapshot_digest where applicable
+    with pytest.raises(ReleaseError) as exc_schema:
+        validate_release_store_snapshot(snap0.model_copy(update={"revision": -1}))
+    assert exc_schema.value.code == "RELEASE_STORE_CORRUPT"
+
+    bad_manifest = manifest.model_copy(update={"manifest_digest": _SNAP_SHA})
+    snap_bad_man = build_release_store_snapshot(
+        revision=0,
+        updated_at=_T0,
+        manifests={manifest.release_id: bad_manifest},
+    )
+    with pytest.raises(ReleaseError) as exc_man:
+        validate_release_store_snapshot(snap_bad_man)
+    assert exc_man.value.code == "RELEASE_STORE_MANIFEST_INVALID"
+
+    bad_lifecycle = lifecycle.model_copy(update={"binding_digest": _SNAP_SHA})
+    snap_bad_lc = build_release_store_snapshot(
+        revision=0,
+        updated_at=_T0,
+        lifecycles={lifecycle.release_id: bad_lifecycle},
+    )
+    with pytest.raises(ReleaseError) as exc_lc:
+        validate_release_store_snapshot(snap_bad_lc)
+    assert exc_lc.value.code == "CANDIDATE_BINDING_TAMPERED"
+
+    # Group B: FileReleaseStorage identical recommit, stale expected revision, invalid jump
+    store_path = tmp_path / "cas_store.json"
+    fs = FileReleaseStorage(store_path)
+    fs.initialize(snap0)
+    orig_bytes = store_path.read_bytes()
+
+    assert fs.commit_snapshot(snap0, expected_revision=0) == snap0
+    assert store_path.read_bytes() == orig_bytes
+
+    snap1 = build_release_store_snapshot(
+        revision=1,
+        updated_at=_T0 + timedelta(seconds=10),
+        pending_release_id=lifecycle.release_id,
+        last_verified_release_id=manifest.release_id,
+        manifests={manifest.release_id: manifest},
+        lifecycles={lifecycle.release_id: lifecycle},
+    )
+    with pytest.raises(StaleRevisionError):
+        fs.commit_snapshot(snap1, expected_revision=99)
+    assert store_path.read_bytes() == orig_bytes
+    assert fs.load_snapshot().revision == 0
+
+    snap_jump = build_release_store_snapshot(
+        revision=3,
+        updated_at=_T0 + timedelta(seconds=10),
+        manifests={manifest.release_id: manifest},
+        lifecycles={lifecycle.release_id: lifecycle},
+    )
+    with pytest.raises(ReleaseError) as exc_jump:
+        fs.commit_snapshot(snap_jump, expected_revision=0)
+    assert exc_jump.value.code == "RELEASE_STORE_REVISION_INVALID"
+    assert store_path.read_bytes() == orig_bytes
+    assert fs.load_snapshot().revision == 0
+
+    # Group C: mocked os.replace() failure cleans temp file and releases lockfile
+    def _fail_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        raise OSError("simulated replace failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _fail_replace)
+        with pytest.raises(OSError, match="simulated replace failure"):
+            fs.commit_snapshot(snap1, expected_revision=0)
+    assert store_path.read_bytes() == orig_bytes
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert not store_path.with_suffix(".json.lock").exists()
+
+    # Already-missing temp file during replace failure cleanup
+    real_unlink = os.unlink
+
+    def _fail_replace_missing_tmp(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        real_unlink(src)
+        raise OSError("simulated replace failure after tmp gone")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _fail_replace_missing_tmp)
+        with pytest.raises(OSError, match="after tmp gone"):
+            fs.commit_snapshot(snap1, expected_revision=0)
+    assert store_path.read_bytes() == orig_bytes
+    assert not store_path.with_suffix(".json.lock").exists()
+
+    # Already-missing lockfile during release cleanup
+    fd = fs._acquire_lock()
+    real_unlink(store_path.with_suffix(".json.lock"))
+    fs._release_lock(fd)
+    assert not store_path.with_suffix(".json.lock").exists()

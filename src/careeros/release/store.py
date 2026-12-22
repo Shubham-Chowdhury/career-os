@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Final, Literal, Protocol
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationError
 from pydantic_core import PydanticSerializationError
@@ -24,7 +24,7 @@ from careeros.release.models import (
 from careeros.release.receipts import AuthenticatedReceiptEnvelope
 from careeros.release.state_machine import ReleaseLifecycleRecord
 
-RELEASE_STORE_SCHEMA_VERSION = "1.0.0"
+RELEASE_STORE_SCHEMA_VERSION: Final[Literal["1.0.0"]] = "1.0.0"
 _RELEASE_ID_PATTERN = r"^rel_[a-zA-Z0-9_-]{3,64}$"
 
 
