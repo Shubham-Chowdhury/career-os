@@ -330,18 +330,20 @@ class AuthenticatedReleasePersistence:
                             "Deployment target_commit_sha contradicts authenticated event.",
                             code="DEPLOYMENT_METADATA_CONTRADICTION",
                         )
-                    native_fields = (
+                    native_only_fields = (
                         dep_rec.repository,
                         dep_rec.branch,
                         dep_rec.base_commit_sha,
                         dep_rec.prepared_tree_sha,
-                        dep_rec.target_commit_sha,
                         dep_rec.deployment_plan_digest,
                         dep_rec.deployment_authorization_receipt_id,
                     )
                     native_prep_digest: Sha256Digest | None = None
-                    if any(f is not None for f in native_fields):
-                        if not all(f is not None for f in native_fields):
+                    if any(f is not None for f in native_only_fields):
+                        if (
+                            not all(f is not None for f in native_only_fields)
+                            or dep_rec.target_commit_sha is None
+                        ):
                             raise ReleaseError(
                                 "Native deployment preparation metadata must be complete.",
                                 code="DEPLOYMENT_METADATA_INCOMPLETE",
