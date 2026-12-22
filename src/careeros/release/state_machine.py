@@ -47,6 +47,7 @@ class AuthenticatedTransitionToken(StrictBaseModel):
     purpose: Literal["release_approval", "deployment_authorization"]
     release_id: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")]
     binding_digest: Sha256Digest
+    expected_payload_digest: Sha256Digest | None = None
     authority_mode: Literal["simulation", "production"] = "simulation"
     receipt_envelope: AuthenticatedReceiptEnvelope
 
@@ -200,6 +201,8 @@ def transition_release_state(
     deployment_authorization: AuthenticatedTransitionToken | None = None,
     receipt_authority: HmacReceiptAuthority | None = None,
     expected_issuer_id: str | None = None,
+    expected_payload_digest: Sha256Digest | None = None,
+    trusted_evaluation_time: datetime | None = None,
     recovery_context: RecoveryVerificationContext | None = None,
 ) -> ReleaseLifecycleRecord:
     """Apply a validated, fail-closed transition returning a new immutable lifecycle record.
@@ -263,6 +266,10 @@ def transition_release_state(
             code="MANUAL_APPROVAL_REQUIRED",
         )
 
+    eval_time = (
+        trusted_evaluation_time if trusted_evaluation_time is not None else event.occurred_at
+    )
+
     # FIX-001: AWAITING_APPROVAL -> APPROVED requires authenticated approval token + HMAC verify.
     if (
         validated.state == ReleaseState.AWAITING_APPROVAL
@@ -292,13 +299,27 @@ def transition_release_state(
                 "Trusted receipt_authority and expected_issuer_id are required for approval.",
                 code="APPROVAL_RECEIPT_VERIFIER_REQUIRED",
             )
+        expected_appr_payload = (
+            expected_payload_digest
+            if expected_payload_digest is not None
+            else (approval_authorization.expected_payload_digest or validated.binding_digest)
+        )
+        if (
+            expected_payload_digest is not None
+            and approval_authorization.expected_payload_digest is not None
+            and approval_authorization.expected_payload_digest != expected_payload_digest
+        ):
+            raise ReleaseError(
+                "Approval authorization payload digest does not match expected context.",
+                code="APPROVAL_AUTHORIZATION_MISMATCH",
+            )
         ok_env, env_errs = receipt_authority.verify_envelope(
             approval_authorization.receipt_envelope,
             expected_purpose="release_approval",
             expected_issuer_id=expected_issuer_id,
             expected_release_id=validated.release_id,
-            expected_payload_digest=validated.binding_digest,
-            evaluation_time=event.occurred_at,
+            expected_payload_digest=expected_appr_payload,
+            evaluation_time=eval_time,
             allow_synthetic=True,
         )
         if not ok_env:
@@ -333,13 +354,27 @@ def transition_release_state(
                 "Trusted receipt_authority and expected_issuer_id are required for deployment.",
                 code="DEPLOYMENT_RECEIPT_VERIFIER_REQUIRED",
             )
+        expected_dep_payload = (
+            expected_payload_digest
+            if expected_payload_digest is not None
+            else (deployment_authorization.expected_payload_digest or validated.binding_digest)
+        )
+        if (
+            expected_payload_digest is not None
+            and deployment_authorization.expected_payload_digest is not None
+            and deployment_authorization.expected_payload_digest != expected_payload_digest
+        ):
+            raise ReleaseError(
+                "Deployment authorization payload digest does not match expected context.",
+                code="DEPLOYMENT_AUTHORIZATION_MISMATCH",
+            )
         ok_env, env_errs = receipt_authority.verify_envelope(
             deployment_authorization.receipt_envelope,
             expected_purpose="deployment_authorization",
             expected_issuer_id=expected_issuer_id,
             expected_release_id=validated.release_id,
-            expected_payload_digest=validated.binding_digest,
-            evaluation_time=event.occurred_at,
+            expected_payload_digest=expected_dep_payload,
+            evaluation_time=eval_time,
             allow_synthetic=True,
         )
         if not ok_env:

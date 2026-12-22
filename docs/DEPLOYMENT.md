@@ -79,24 +79,16 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 
 ---
 
-## 4. Implementation Status (`T-702` — `Prompt 015-B`)
+## 4. Implementation Status (`T-702` — `Prompt 015-B2`)
 
-- **Part 1 (`HOSTED CI #87 VERIFIED — SYNTHETIC` at `2de8981`, `runs/51063719636`):** `399 passed in 43.50s`, `95.66%` aggregate protected coverage (`release/approval.py` `97.30%`, `release/models.py` `96.92%`, `release/state_machine.py` `100.00%`).
-- **Part 2A (`CORRECTED — AWAITING HOSTED CI #89`, `CI #88` `runs/51066549898` failed mypy + `store.py` `88.57%`):**
-  1. `FIX-001`: **IMPLEMENTED** — `AWAITING_APPROVAL -> APPROVED` requires `AuthenticatedTransitionToken` issued by `authorize_approval_transition()`; `VALIDATING -> APPROVED` unconditionally blocked while `OQ-07` unresolved.
-  2. `FIX-002`: **IMPLEMENTED** — `APPROVED -> DEPLOYING` requires `AuthenticatedTransitionToken` from `authorize_deployment_transition()` (simulation only; `for_production=True` fails closed with `production_publishing_disabled`).
-  3. `FIX-003`: **IMPLEMENTED** — Reuses `verify_trusted_qa_report()` via `HmacReceiptAuthority` / `HmacReceiptVerifierAdapter` (domain-separated HMAC-SHA256, `hmac.compare_digest()`, injected keys, fail-closed exceptions).
-  4. `FIX-004`: **IMPLEMENTED** — `verify_artifact_inventory()` rejects missing, modified, and unexpected undeclared artifacts; `validate_safe_public_asset_path()` & `validate_asset_path_map()` block traversal, encoded paths, alternate streams, repeated slashes, and case collisions.
-  5. `FIX-005`: **IMPLEMENTED** — Both `ROLLING_BACK -> RESTORED` and `RECOVERY_REQUIRED -> RESTORED` require `RecoveryVerificationContext` (verified prior manifest, prior CV digest match, fresh HTTP `200`, `prior_content_still_public_authorized=True`).
-  6. `FIX-006`: **IMPLEMENTED** — `processed_event_digests` distinguishes exact replay from conflicting reuse (`CONFLICTING_EVENT_REPLAY`); `_revalidate_record()` verifies `binding_digest` before every transition.
-  7. `FIX-007`: **IMPLEMENTED** — Dedicated `ReleaseStorage` (`ReleaseStoreSnapshot` `1.0.0`, separate from `VaultStateBundle` `1.0.0`) with `InMemoryReleaseStorage` and `FileReleaseStorage` (single-host lockfile + atomic rename fixture; not distributed cloud locking).
-- **Open Release-Security Findings (`REL-F01`–`REL-F08`, NOT yet implemented):**
-  - **`REL-F01`** (Deployment receipt binding): Bind exact deployment target, expected lifecycle revision, and transition intent.
-  - **`REL-F02`** (QA and approval revalidation): Independently confirm QA report digest matches approved QA digest and recheck original approval identity & revocation status.
-  - **`REL-F03`** (Trusted evaluation time): Supply evaluation time from trusted orchestration, not caller-provided `event.occurred_at`.
-  - **`REL-F04`** (Actual content and CV byte binding): Require independent verification of designated CV and canonical portfolio content bytes against candidate digests.
-  - **`REL-F05`** (Authoritative recovery context): Independently resolve last verified working release from trusted storage and revalidate current privacy permissions.
-  - **`REL-F06`** (Persistence integrity): Cross-check approvals, receipts, manifest bindings, lifecycle history, and require `last_verified_release_id` to reference a verified `PUBLISHED` lifecycle (update positive `DRAFT` fixture when hardened).
-  - **`REL-F07`** (Signing key policy): Enforce minimum key length, issuer/key authorization, bounded validity periods, rotation, and safe invalid-key handling.
-  - **`REL-F08`** (Publication evidence): Require authoritative, fresh, candidate-bound deployment verification evidence including managed portfolio content integrity on `VERIFYING -> PUBLISHED`.
+- **Part 1 (`CI #87` at `2de8981`) & Part 2A Baseline (`CI #89` at `878fa46`, `runs/51069073471`):** `404 passed in 40.90s`, `96%` overall, `95.59%` aggregate protected (`approval.py` `96.35%`, `models.py` `95.11%`, `receipts.py` `94.87%`, `state_machine.py` `92.53%`, `store.py` `100.00%`).
+- **Hardening Status (`Prompt 015-B2`, awaiting `CI #90`):**
+  - **`REL-F01`** (`IMPLEMENTED — AWAITING CI #90`): `AuthorizationPayloadContext` binds exact release, binding, approval, QA, state, revision, target, deployment ID, event digest, and policy version.
+  - **`REL-F02`** (`IMPLEMENTED — AWAITING CI #90`): Deployment authorization independently matches `qa_report.report_digest == binding.qa_report_digest` and revalidates original approval identity/revocation/expiry.
+  - **`REL-F03`** (`IMPLEMENTED — AWAITING CI #90`): `TrustedAuthorizationContext` and `trusted_evaluation_time` prevent backdated `event.occurred_at` from resurrecting expired receipts.
+  - **`REL-F04`** (`IMPLEMENTED — AWAITING CI #90`): `verify_designated_artifact_bytes()` verifies designated CV and canonical portfolio content bytes against approved digests, rejecting swapped paths.
+  - **`REL-F07`** (`IMPLEMENTED — AWAITING CI #90`): `SigningKeyPolicy` enforces min 32-byte key length, issuer/purpose/rotation window/revocation, bounded lifetime, redacted `__repr__`, and envelope revalidation. *(Note: min key length alone does not guarantee sufficient production entropy.)*
+  - **`REL-F05`** (`OPEN` — `Prompt 015-B3`): Authoritative recovery context resolved from trusted storage.
+  - **`REL-F06`** (`OPEN` — `Prompt 015-B3`): Cross-record release-store integrity & `PUBLISHED` `last_verified_release_id` check.
+  - **`REL-F08`** (`OPEN` — `Prompt 015-B3`): Authoritative, fresh, candidate-bound deployment verification evidence on `VERIFYING -> PUBLISHED`.
 - **Still Open:** Live production key provisioning, distributed GitHub-backed release store adapter, real external deployment adapter, live HTTP verification, and automated rollback execution (`T-702 Part 2B`). **Production publishing remains DISABLED (`release_ready=False`).**

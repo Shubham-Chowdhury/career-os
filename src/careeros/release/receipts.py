@@ -1,4 +1,8 @@
-"""HMAC-SHA256 authenticated receipt envelopes and QA verifier adapter (`MOD-08`, `T-702`)."""
+"""HMAC-SHA256 authenticated receipt envelopes and key policy (`MOD-08`, `T-702`, `REL-F07`).
+
+Note: Minimum 32-byte key length alone does not guarantee sufficient production entropy.
+Production keys must be provisioned via CSPRNG/KMS outside candidate control (`T-801`).
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,8 @@ import hmac
 from datetime import datetime
 from typing import Annotated, Any, Final, Literal
 
-from pydantic import Field, StrictStr
+from pydantic import Field, StrictBool, StrictStr, ValidationError
+from pydantic_core import PydanticSerializationError
 
 from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel, UtcDatetime
@@ -19,12 +24,27 @@ _RECEIPT_ID_PATTERN: Final[str] = r"^rcpt_[a-zA-Z0-9_-]{3,64}$"
 _RELEASE_ID_PATTERN: Final[str] = r"^rel_[a-zA-Z0-9_-]{3,64}$"
 _HEX64_PATTERN: Final[str] = r"^[0-9a-f]{64}$"
 
+MIN_SIGNING_KEY_BYTES: Final[int] = 32
+MAX_RECEIPT_LIFETIME_SECONDS: Final[int] = 86400
+DEFAULT_MAX_CLOCK_SKEW_SECONDS: Final[int] = 60
+
 ReceiptPurpose = Literal[
     "qa_execution",
     "release_approval",
     "deployment_authorization",
     "recovery_verification",
 ]
+
+
+class SigningKeyPolicy(StrictBaseModel):
+    """Per-key authorization, rotation window, and revocation policy (`REL-F07`)."""
+
+    key_id: NonEmptyStr = Field(max_length=128)
+    authorized_issuers: frozenset[StrictStr] = Field(default_factory=frozenset)
+    authorized_purposes: frozenset[ReceiptPurpose] = Field(default_factory=frozenset)
+    revoked: StrictBool = False
+    not_before: UtcDatetime | None = None
+    not_after: UtcDatetime | None = None
 
 
 class AuthenticatedReceiptEnvelope(StrictBaseModel):
@@ -73,13 +93,61 @@ def _compute_hmac_hex(key: bytes, message: bytes) -> str:
 
 
 class HmacReceiptAuthority:
-    """Trusted HMAC-SHA256 receipt issuer/verifier with injected key material.
+    """Trusted HMAC-SHA256 receipt issuer/verifier with injected key material and policy.
 
     Keys must be supplied outside candidate control. No production secrets are embedded here.
     """
 
-    def __init__(self, key_ring: dict[str, bytes]) -> None:
+    def __init__(
+        self,
+        key_ring: dict[str, bytes],
+        *,
+        key_policies: dict[str, SigningKeyPolicy] | None = None,
+        max_lifetime_seconds: int = MAX_RECEIPT_LIFETIME_SECONDS,
+        max_clock_skew_seconds: int = DEFAULT_MAX_CLOCK_SKEW_SECONDS,
+    ) -> None:
         self._key_ring: dict[str, bytes] = dict(key_ring)
+        self._key_policies: dict[str, SigningKeyPolicy] = (
+            dict(key_policies) if key_policies is not None else {}
+        )
+        self._max_lifetime_seconds = max_lifetime_seconds
+        self._max_clock_skew_seconds = max_clock_skew_seconds
+
+    def __repr__(self) -> str:
+        return "HmacReceiptAuthority(<redacted>)"
+
+    def _check_key_and_policy(
+        self,
+        *,
+        key_id: str,
+        issuer_id: str,
+        purpose: ReceiptPurpose,
+        evaluation_time: datetime,
+    ) -> tuple[bytes | None, list[str]]:
+        errors: list[str] = []
+        key = self._key_ring.get(key_id)
+        if not key:
+            return None, ["receipt_signing_key_unknown"]
+        if len(key) < MIN_SIGNING_KEY_BYTES:
+            return None, ["receipt_signing_key_too_short"]
+
+        policy = self._key_policies.get(key_id)
+        if self._key_policies and policy is None:
+            return None, ["receipt_signing_key_unauthorized"]
+        if policy is not None:
+            if policy.revoked:
+                errors.append("receipt_signing_key_revoked")
+            if issuer_id not in policy.authorized_issuers:
+                errors.append("receipt_signing_key_issuer_unauthorized")
+            if purpose not in policy.authorized_purposes:
+                errors.append("receipt_signing_key_purpose_unauthorized")
+            if policy.not_before is not None and evaluation_time < policy.not_before:
+                errors.append("receipt_signing_key_not_yet_valid")
+            if policy.not_after is not None and evaluation_time > policy.not_after:
+                errors.append("receipt_signing_key_expired")
+        if errors:
+            return None, errors
+        return key, []
 
     def issue_receipt(
         self,
@@ -94,12 +162,21 @@ class HmacReceiptAuthority:
         issued_at: datetime,
         expires_at: datetime,
     ) -> AuthenticatedReceiptEnvelope:
-        """Sign and return a domain-separated receipt envelope."""
-        key = self._key_ring.get(key_id)
-        if not key:
-            raise ValueError("Unknown or empty signing key_id.")
+        """Sign and return a domain-separated receipt envelope enforcing key policy."""
         if expires_at <= issued_at:
             raise ValueError("Receipt expires_at must be after issued_at.")
+        lifetime = (expires_at - issued_at).total_seconds()
+        if lifetime > self._max_lifetime_seconds:
+            raise ValueError("Receipt lifetime exceeds configured maximum.")
+        key, key_errors = self._check_key_and_policy(
+            key_id=key_id,
+            issuer_id=issuer_id,
+            purpose=purpose,
+            evaluation_time=issued_at,
+        )
+        if key is None or key_errors:
+            code = key_errors[0] if key_errors else "receipt_signing_key_unknown"
+            raise ValueError(f"Unknown or unauthorized signing key: {code}.")
         sig = _compute_hmac_hex(
             key,
             _signing_bytes(
@@ -142,43 +219,60 @@ class HmacReceiptAuthority:
         if envelope is None:
             return False, ["receipt_envelope_missing"]
         try:
+            validated = AuthenticatedReceiptEnvelope.model_validate(
+                envelope.model_dump(mode="python", warnings="error")
+            )
+        except (ValidationError, PydanticSerializationError):
+            return False, ["receipt_envelope_schema_invalid"]
+
+        try:
             errors: list[str] = []
-            if envelope.purpose != expected_purpose:
+            if validated.purpose != expected_purpose:
                 errors.append("receipt_purpose_mismatch")
-            if envelope.issuer_id != expected_issuer_id:
+            if validated.issuer_id != expected_issuer_id:
                 errors.append("receipt_issuer_mismatch")
-            if envelope.release_id != expected_release_id:
+            if validated.release_id != expected_release_id:
                 errors.append("receipt_release_id_mismatch")
-            if envelope.payload_digest != expected_payload_digest:
+            if validated.payload_digest != expected_payload_digest:
                 errors.append("receipt_payload_digest_mismatch")
-            if envelope.expires_at <= envelope.issued_at:
+            if validated.expires_at <= validated.issued_at:
                 errors.append("receipt_validity_window_invalid")
-            if evaluation_time < envelope.issued_at:
+            else:
+                lifetime = (validated.expires_at - validated.issued_at).total_seconds()
+                if lifetime > self._max_lifetime_seconds:
+                    errors.append("receipt_lifetime_exceeded")
+            if (validated.issued_at - evaluation_time).total_seconds() > (
+                self._max_clock_skew_seconds
+            ):
                 errors.append("receipt_issued_in_future")
-            if evaluation_time > envelope.expires_at:
+            if evaluation_time > validated.expires_at:
                 errors.append("receipt_expired")
-            if not allow_synthetic and envelope.evidence_classification != "production":
+            if not allow_synthetic and validated.evidence_classification != "production":
                 errors.append("synthetic_receipt_not_production_authorized")
 
-            key = self._key_ring.get(envelope.key_id)
-            if not key:
-                errors.append("receipt_signing_key_unknown")
-            else:
+            key, key_errors = self._check_key_and_policy(
+                key_id=validated.key_id,
+                issuer_id=validated.issuer_id,
+                purpose=validated.purpose,
+                evaluation_time=evaluation_time,
+            )
+            errors.extend(key_errors)
+            if key is not None:
                 expected_sig = _compute_hmac_hex(
                     key,
                     _signing_bytes(
-                        receipt_id=envelope.receipt_id,
-                        purpose=envelope.purpose,
-                        issuer_id=envelope.issuer_id,
-                        key_id=envelope.key_id,
-                        release_id=envelope.release_id,
-                        payload_digest=envelope.payload_digest,
-                        evidence_classification=envelope.evidence_classification,
-                        issued_at=envelope.issued_at,
-                        expires_at=envelope.expires_at,
+                        receipt_id=validated.receipt_id,
+                        purpose=validated.purpose,
+                        issuer_id=validated.issuer_id,
+                        key_id=validated.key_id,
+                        release_id=validated.release_id,
+                        payload_digest=validated.payload_digest,
+                        evidence_classification=validated.evidence_classification,
+                        issued_at=validated.issued_at,
+                        expires_at=validated.expires_at,
                     ),
                 )
-                if not hmac.compare_digest(envelope.signature, expected_sig):
+                if not hmac.compare_digest(validated.signature, expected_sig):
                     errors.append("receipt_signature_invalid")
 
             return not errors, sorted(set(errors))
