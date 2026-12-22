@@ -491,14 +491,14 @@ def _publish_via_orchestrator(
         ),
         expected_revision=1,
     )
-    dep_ev = _dep_evidence(binding)
+    deployment_evidence = _dep_evidence(binding)
     vr_env = auth.issue_receipt(
         receipt_id=f"rcpt_vr_{release_id.removeprefix('rel_')}",
         purpose="deployment_verification",
         issuer_id=_ISSUER,
         key_id="k1",
         release_id=release_id,
-        payload_digest=compute_deployment_verification_digest(dep_ev),
+        payload_digest=compute_deployment_verification_digest(deployment_evidence),
         evidence_classification="synthetic",
         issued_at=_T0,
         expires_at=_T0 + timedelta(hours=1),
@@ -510,7 +510,7 @@ def _publish_via_orchestrator(
         actor="job_9",
         reason="publish",
         manifest=manifest,
-        deployment_verification_evidence=dep_ev,
+        deployment_verification_evidence=deployment_evidence,
         deployment_verifier=SyntheticDeploymentVerifier(verifier_id=_VERIFIER_ID),
         verification_receipt_envelope=vr_env,
         receipt_authority=auth,
@@ -793,13 +793,29 @@ def test_group_a_d_f_end_to_end_orchestration_and_authoritative_recovery() -> No
         )
     assert exc_synth.value.code == "SYNTHETIC_RECOVERY_NOT_AUTHORIZED"
 
-    # Wrong deployment ID / commit / content / inventory rejected
-    for bad_ev in (
-        rec_ev.model_copy(update={"deployment_identifier": "dep_wrong"}),
-        rec_ev.model_copy(update={"target_commit_sha": "commit_wrong"}),
-        rec_ev.model_copy(update={"observed_content_digest": _OTHER_SHA}),
-        rec_ev.model_copy(update={"observed_artifact_digests": {_CV_PATH: _CV_SHA}}),
-    ):
+    # Wrong deployment ID / commit / content / inventory rejected with exact diagnostics
+    before_snap = storage.load_snapshot()
+    before_failing_state = before_snap.lifecycles[rec2.release_id].state
+    before_failing_audit = before_snap.lifecycles[rec2.release_id].audit_history
+    mutation_matrix: tuple[tuple[RecoveryVerificationEvidence, str], ...] = (
+        (
+            rec_ev.model_copy(update={"deployment_identifier": "dep_wrong"}),
+            "RECOVERY_EVIDENCE_INVALID",
+        ),
+        (
+            rec_ev.model_copy(update={"target_commit_sha": "commit_wrong"}),
+            "RECOVERY_EVIDENCE_INVALID",
+        ),
+        (
+            rec_ev.model_copy(update={"observed_content_digest": _OTHER_SHA}),
+            "PRIOR_CONTENT_DIGEST_MISMATCH",
+        ),
+        (
+            rec_ev.model_copy(update={"observed_artifact_digests": {_CV_PATH: _CV_SHA}}),
+            "PRIOR_ARTIFACT_INVENTORY_MISMATCH",
+        ),
+    )
+    for bad_ev, expected_code in mutation_matrix:
         with pytest.raises(ReleaseError) as exc_bad:
             restore_from_authoritative_prior_release(
                 storage,
@@ -817,7 +833,14 @@ def test_group_a_d_f_end_to_end_orchestration_and_authoritative_recovery() -> No
                 prior_content_auth=_StubPriorAuth(),
                 allow_synthetic=True,
             )
-        assert exc_bad.value.code == "RECOVERY_EVIDENCE_INVALID"
+        assert exc_bad.value.code == expected_code
+        after_snap = storage.load_snapshot()
+        assert after_snap.last_verified_release_id == "rel_b3_001"
+        assert after_snap.lifecycles[rec2.release_id].state == before_failing_state
+        assert after_snap.revision == before_snap.revision
+        assert after_snap.snapshot_digest == before_snap.snapshot_digest
+        assert after_snap.receipts == before_snap.receipts
+        assert after_snap.lifecycles[rec2.release_id].audit_history == before_failing_audit
 
     # Valid authoritative recovery succeeds and preserves last_verified_release_id
     restored, final_snap = restore_from_authoritative_prior_release(
