@@ -11,8 +11,10 @@ from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel
 from careeros.release.approval import (
     AuthorizationPayloadContext,
+    NativeDeploymentPreparationBinding,
     compute_approval_digest,
     compute_authorization_payload_digest,
+    compute_native_preparation_binding_digest,
 )
 from careeros.release.models import (
     ReleaseState,
@@ -320,6 +322,65 @@ class AuthenticatedReleasePersistence:
                             "Deployment metadata contradicts authenticated transition context.",
                             code="DEPLOYMENT_METADATA_CONTRADICTION",
                         )
+                    if (
+                        entry.event.target_commit_sha is not None
+                        and dep_rec.target_commit_sha != entry.event.target_commit_sha
+                    ):
+                        raise ReleaseError(
+                            "Deployment target_commit_sha contradicts authenticated event.",
+                            code="DEPLOYMENT_METADATA_CONTRADICTION",
+                        )
+                    native_fields = (
+                        dep_rec.repository,
+                        dep_rec.branch,
+                        dep_rec.base_commit_sha,
+                        dep_rec.prepared_tree_sha,
+                        dep_rec.target_commit_sha,
+                        dep_rec.deployment_plan_digest,
+                        dep_rec.deployment_authorization_receipt_id,
+                    )
+                    native_prep_digest: Sha256Digest | None = None
+                    if any(f is not None for f in native_fields):
+                        if not all(f is not None for f in native_fields):
+                            raise ReleaseError(
+                                "Native deployment preparation metadata must be complete.",
+                                code="DEPLOYMENT_METADATA_INCOMPLETE",
+                            )
+                        assert dep_rec.repository is not None
+                        assert dep_rec.branch is not None
+                        assert dep_rec.base_commit_sha is not None
+                        assert dep_rec.prepared_tree_sha is not None
+                        assert dep_rec.target_commit_sha is not None
+                        assert dep_rec.deployment_plan_digest is not None
+                        assert dep_rec.deployment_identifier is not None
+                        if (
+                            not is_valid_git_oid(dep_rec.base_commit_sha)
+                            or not is_valid_git_oid(dep_rec.prepared_tree_sha)
+                            or not is_valid_git_oid(dep_rec.target_commit_sha)
+                        ):
+                            raise ReleaseError(
+                                "Native deployment metadata contains invalid Git OID.",
+                                code="INVALID_GIT_OID",
+                            )
+                        if dep_rec.base_commit_sha != bnd.expected_portfolio_revision:
+                            raise ReleaseError(
+                                "Native base_commit_sha contradicts candidate binding revision.",
+                                code="DEPLOYMENT_METADATA_CONTRADICTION",
+                            )
+                        native_prep_digest = compute_native_preparation_binding_digest(
+                            NativeDeploymentPreparationBinding(
+                                repository=dep_rec.repository,
+                                branch=dep_rec.branch,
+                                qualified_ref=f"refs/heads/{dep_rec.branch}",
+                                base_commit_sha=dep_rec.base_commit_sha,
+                                prepared_commit_sha=dep_rec.target_commit_sha,
+                                prepared_tree_sha=dep_rec.prepared_tree_sha,
+                                deployment_plan_digest=dep_rec.deployment_plan_digest,
+                                artifact_digests=dict(sorted(bnd.public_asset_digests.items())),
+                                release_id=rel_id,
+                                deployment_identifier=dep_rec.deployment_identifier,
+                            )
+                        )
                     reconstructed_dep = compute_authorization_payload_digest(
                         AuthorizationPayloadContext(
                             purpose="deployment_authorization",
@@ -338,6 +399,7 @@ class AuthenticatedReleasePersistence:
                             deployment_identifier=authorization_context.deployment_identifier,
                             event_digest=compute_event_payload_digest(entry.event),
                             policy_version=authorization_context.policy_version,
+                            native_preparation_digest=native_prep_digest,
                         )
                     )
                     _check_optional_caller_digest(
@@ -359,52 +421,14 @@ class AuthenticatedReleasePersistence:
                         error_code="DEPLOYMENT_RECEIPT_INVALID",
                     )
                     if (
-                        entry.event.target_commit_sha is not None
-                        and dep_rec.target_commit_sha != entry.event.target_commit_sha
+                        native_prep_digest is not None
+                        and dep_env is not None
+                        and dep_rec.deployment_authorization_receipt_id != dep_env.receipt_id
                     ):
                         raise ReleaseError(
-                            "Deployment target_commit_sha contradicts authenticated event.",
+                            "Deployment receipt ID contradicts persisted envelope.",
                             code="DEPLOYMENT_METADATA_CONTRADICTION",
                         )
-                    native_fields = (
-                        dep_rec.repository,
-                        dep_rec.branch,
-                        dep_rec.base_commit_sha,
-                        dep_rec.prepared_tree_sha,
-                        dep_rec.deployment_plan_digest,
-                        dep_rec.deployment_authorization_receipt_id,
-                    )
-                    if any(f is not None for f in native_fields):
-                        if not all(f is not None for f in native_fields):
-                            raise ReleaseError(
-                                "Native deployment preparation metadata must be complete.",
-                                code="DEPLOYMENT_METADATA_INCOMPLETE",
-                            )
-                        assert dep_rec.base_commit_sha is not None
-                        assert dep_rec.prepared_tree_sha is not None
-                        assert dep_rec.target_commit_sha is not None
-                        if (
-                            not is_valid_git_oid(dep_rec.base_commit_sha)
-                            or not is_valid_git_oid(dep_rec.prepared_tree_sha)
-                            or not is_valid_git_oid(dep_rec.target_commit_sha)
-                        ):
-                            raise ReleaseError(
-                                "Native deployment metadata contains invalid Git OID.",
-                                code="INVALID_GIT_OID",
-                            )
-                        if dep_rec.base_commit_sha != bnd.expected_portfolio_revision:
-                            raise ReleaseError(
-                                "Native base_commit_sha contradicts candidate binding revision.",
-                                code="DEPLOYMENT_METADATA_CONTRADICTION",
-                            )
-                        if (
-                            dep_env is not None
-                            and dep_rec.deployment_authorization_receipt_id != dep_env.receipt_id
-                        ):
-                            raise ReleaseError(
-                                "Deployment receipt ID contradicts persisted envelope.",
-                                code="DEPLOYMENT_METADATA_CONTRADICTION",
-                            )
                 elif entry.to_state == ReleaseState.PUBLISHED:
                     if old_lc is None or old_lc.state != ReleaseState.VERIFYING:
                         raise ReleaseError(
@@ -515,6 +539,38 @@ class AuthenticatedReleasePersistence:
                         evaluation_time=evaluation_time,
                         error_code="RECOVERY_RECEIPT_INVALID",
                     )
+                if not (
+                    entry.from_state == ReleaseState.APPROVED
+                    and entry.to_state == ReleaseState.DEPLOYING
+                ):
+                    old_dep = old_lc.deployment_record if old_lc is not None else None
+                    new_dep = new_lc.deployment_record
+                    old_native = (
+                        (
+                            old_dep.repository,
+                            old_dep.branch,
+                            old_dep.base_commit_sha,
+                            old_dep.prepared_tree_sha,
+                            old_dep.deployment_plan_digest,
+                            old_dep.deployment_authorization_receipt_id,
+                        )
+                        if old_dep is not None
+                        else (None, None, None, None, None, None)
+                    )
+                    new_native = (
+                        new_dep.repository,
+                        new_dep.branch,
+                        new_dep.base_commit_sha,
+                        new_dep.prepared_tree_sha,
+                        new_dep.deployment_plan_digest,
+                        new_dep.deployment_authorization_receipt_id,
+                    )
+                    if new_native != old_native:
+                        raise ReleaseError(
+                            "Native deployment metadata cannot be introduced or altered "
+                            "outside APPROVED -> DEPLOYING.",
+                            code="DEPLOYMENT_METADATA_IMMUTABLE",
+                        )
 
         # Independently verify any newly promoted last_verified_release_id receipt.
         if (

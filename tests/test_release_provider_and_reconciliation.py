@@ -21,9 +21,11 @@ from careeros.qa.models import (
 )
 from careeros.release.approval import (
     AuthorizationPayloadContext,
+    NativeDeploymentPreparationBinding,
     ReleaseApprovalSubmission,
     compute_approval_digest,
     compute_authorization_payload_digest,
+    compute_native_preparation_binding_digest,
 )
 from careeros.release.deployment import (
     DeploymentTargetConfig,
@@ -44,6 +46,7 @@ from careeros.release.provider import (
     MockGitHubNativeTransport,
     PreparedNativeCommit,
     ProviderNativeAmbiguousError,
+    ProviderNativeCommitReadback,
     is_valid_git_oid,
     verify_native_readback,
 )
@@ -365,6 +368,20 @@ def _approved_and_prepared(
         deployment_identifier=_DEP_ID,
         target_commit_sha=prepared.prepared_commit_sha,
     )
+    native_prep_digest = compute_native_preparation_binding_digest(
+        NativeDeploymentPreparationBinding(
+            repository=prepared.repository,
+            branch=prepared.branch,
+            qualified_ref=prepared.qualified_ref,
+            base_commit_sha=prepared.base_commit_sha,
+            prepared_commit_sha=prepared.prepared_commit_sha,
+            prepared_tree_sha=prepared.prepared_tree_sha,
+            deployment_plan_digest=plan.plan_digest,
+            artifact_digests=dict(sorted(bnd.public_asset_digests.items())),
+            release_id=release_id,
+            deployment_identifier=_DEP_ID,
+        )
+    )
     dep_dig = compute_authorization_payload_digest(
         AuthorizationPayloadContext(
             purpose="deployment_authorization",
@@ -383,6 +400,7 @@ def _approved_and_prepared(
             deployment_identifier=_DEP_ID,
             event_digest=compute_event_payload_digest(ev_dep),
             policy_version=_POLICY_VER,
+            native_preparation_digest=native_prep_digest,
         )
     )
     dep_env = auth.issue_receipt(
@@ -617,7 +635,7 @@ def test_prepared_validation_and_mock_transport_security_guards() -> None:
             after_oid=prepared.prepared_commit_sha,
         )
 
-    # Corrupt readback fails verification
+    # Corrupt readback fails pre-mutation verification with ZERO ref updates
     t_corrupt = _mock_transport(corrupt_readback_digest=True)
     p2, _, appr2, ae2, de2, prep2 = _approved_and_prepared("rel_c3_rb", auth, t_corrupt)
     with pytest.raises(ReleaseError) as exc_rb:
@@ -643,6 +661,7 @@ def test_prepared_validation_and_mock_transport_security_guards() -> None:
             for_production=False,
         )
     assert exc_rb.value.code == "DEPLOYMENT_READBACK_MISMATCH"
+    assert t_corrupt.update_ref_calls == 0
 
 
 def test_retries_ambiguous_post_write_failure_and_full_reconciliation_matrix() -> None:
@@ -1319,3 +1338,396 @@ def test_provider_and_reconciliation_edge_branches_for_coverage() -> None:
             for_production=False,
         )
     assert exc_bnc.value.code == "CAS_UNSUPPORTED"
+
+
+def test_fix001_002_003_004_native_binding_immutability_and_replay_auth() -> None:
+    from careeros.release.store import validate_snapshot_transition
+
+    auth = _auth()
+    t = _mock_transport()
+    p, _, appr, ae, de, prep = _approved_and_prepared("rel_c3_imm", auth, t)
+
+    # Execute valid native deploy to establish immutable native metadata
+    res = execute_native_atomic_deployment(
+        persistence=p,
+        transport=t,
+        target_config=_cfg(),
+        release_id="rel_c3_imm",
+        approval_id=appr.approval_id,
+        approval_receipt_id=ae.receipt_id,
+        qa_receipt_execution_id=_QA_EXEC_ID,
+        policy_version=_POLICY_VER,
+        deployment_identifier=_DEP_ID,
+        artifact_bytes=_artifacts(),
+        deploy_event_id="rel_c3_imm_e4",
+        verify_event_id="rel_c3_imm_e5",
+        actor="job_9",
+        deploy_authorization_envelope=de,
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        evaluation_time=_T0,
+        prepared_commit=prep,
+        for_production=False,
+    )
+    assert res.persisted_state == ReleaseState.VERIFYING
+
+    # FIX-003: Authenticated VERIFYING replay rejects wrong policy_version / missing approval
+    with pytest.raises(ReleaseError) as exc_rpv:
+        reconcile_deploying_release(
+            persistence=p,
+            transport=t,
+            target_config=_cfg(),
+            release_id="rel_c3_imm",
+            deployment_identifier=_DEP_ID,
+            verify_event_id="rel_c3_imm_e5",
+            actor="job_9",
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            approval_id=appr.approval_id,
+            approval_receipt_id=ae.receipt_id,
+            qa_receipt_execution_id=_QA_EXEC_ID,
+            policy_version="9.9.9-bad",
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_rpv.value.code == "DEPLOYMENT_RECEIPT_INVALID"
+    with pytest.raises(ReleaseError) as exc_rap:
+        reconcile_deploying_release(
+            persistence=p,
+            transport=t,
+            target_config=_cfg(),
+            release_id="rel_c3_imm",
+            deployment_identifier=_DEP_ID,
+            verify_event_id="rel_c3_imm_e5",
+            actor="job_9",
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            approval_id="appr_missing",
+            approval_receipt_id=ae.receipt_id,
+            qa_receipt_execution_id=_QA_EXEC_ID,
+            policy_version=_POLICY_VER,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_rap.value.code == "APPROVAL_RECORD_REQUIRED"
+
+    # FIX-001: validate_snapshot_transition rejects mutation of any established native field
+    snap = p.load_snapshot()
+    lc = snap.lifecycles["rel_c3_imm"]
+    rb_lc = transition_release_state(
+        lc,
+        ReleaseTransitionEvent(
+            event_id="rel_c3_imm_rb",
+            release_id="rel_c3_imm",
+            expected_revision=lc.revision,
+            from_state=ReleaseState.VERIFYING,
+            to_state=ReleaseState.ROLLING_BACK,
+            occurred_at=_T0,
+            actor="job_11",
+            reason="immutability test transition",
+        ),
+    )
+    for field_name, bad_val in (
+        ("repository", "other/repo"),
+        ("branch", "other"),
+        ("base_commit_sha", _OTHER_SHA),
+        ("prepared_tree_sha", _OTHER_SHA),
+        ("deployment_plan_digest", f"sha256:{'9' * 64}"),
+        ("deployment_authorization_receipt_id", "rcpt_forged"),
+    ):
+        mut_lc = rb_lc.model_copy(
+            update={
+                "deployment_record": rb_lc.deployment_record.model_copy(
+                    update={field_name: bad_val}
+                )
+            }
+        )
+        mut_snap = build_release_store_snapshot(
+            revision=snap.revision + 1,
+            updated_at=_T0,
+            pending_release_id=snap.pending_release_id,
+            last_verified_release_id=snap.last_verified_release_id,
+            manifests=dict(snap.manifests),
+            lifecycles={**snap.lifecycles, "rel_c3_imm": mut_lc},
+            approvals=dict(snap.approvals),
+            receipts=dict(snap.receipts),
+        )
+        with pytest.raises(ReleaseError) as exc_mut:
+            validate_snapshot_transition(snap, mut_snap)
+        assert exc_mut.value.code == "DEPLOYMENT_METADATA_IMMUTABLE"
+
+    # FIX-004: execute_native_atomic_deployment rejects VERIFYING (non-APPROVED) state
+    with pytest.raises(ReleaseError) as exc_na:
+        execute_native_atomic_deployment(
+            persistence=p,
+            transport=t,
+            target_config=_cfg(),
+            release_id="rel_c3_imm",
+            approval_id=appr.approval_id,
+            approval_receipt_id=ae.receipt_id,
+            qa_receipt_execution_id=_QA_EXEC_ID,
+            policy_version=_POLICY_VER,
+            deployment_identifier=_DEP_ID,
+            artifact_bytes=_artifacts(),
+            deploy_event_id="e_na",
+            verify_event_id="e_na2",
+            actor="job_9",
+            deploy_authorization_envelope=de,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            prepared_commit=prep,
+            for_production=False,
+        )
+    assert exc_na.value.code == "RELEASE_NOT_APPROVED"
+
+
+def test_fix002_004_ambiguous_head_fail_wrong_commit_and_reconcile_retry_edges() -> None:
+    auth = _auth()
+
+    # Wrong commit SHA returned by provider
+    class _WrongCommitTransport(MockGitHubNativeTransport):
+        def update_ref_exact_cas(
+            self,
+            *,
+            repository: str,
+            branch: str,
+            qualified_ref: str,
+            before_oid: str,
+            after_oid: str,
+            force: bool = False,
+        ) -> str:
+            super().update_ref_exact_cas(
+                repository=repository,
+                branch=branch,
+                qualified_ref=qualified_ref,
+                before_oid=before_oid,
+                after_oid=after_oid,
+                force=force,
+            )
+            return _OTHER_SHA
+
+    t_wc = _WrongCommitTransport(
+        repository=_REPO,
+        branch=_BRANCH,
+        initial_commit_sha=_BASE_SHA,
+        initial_files={_CV_PATH: _CV_BYTES, _CONTENT_PATH: _CONTENT_BYTES},
+    )
+    p_wc, _, appr_wc, ae_wc, de_wc, prep_wc = _approved_and_prepared("rel_c3_wc", auth, t_wc)
+    with pytest.raises(ReleaseError) as exc_wc:
+        execute_native_atomic_deployment(
+            persistence=p_wc,
+            transport=t_wc,
+            target_config=_cfg(),
+            release_id="rel_c3_wc",
+            approval_id=appr_wc.approval_id,
+            approval_receipt_id=ae_wc.receipt_id,
+            qa_receipt_execution_id=_QA_EXEC_ID,
+            policy_version=_POLICY_VER,
+            deployment_identifier=_DEP_ID,
+            artifact_bytes=_artifacts(),
+            deploy_event_id="rel_c3_wc_e4",
+            verify_event_id="rel_c3_wc_e5",
+            actor="job_9",
+            deploy_authorization_envelope=de_wc,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            prepared_commit=prep_wc,
+            for_production=False,
+        )
+    assert exc_wc.value.code == "DEPLOYMENT_COMMIT_MISMATCH"
+
+    # Ambiguous timeout followed by failed HEAD read
+    class _AmbiguousThenReadFail(MockGitHubNativeTransport):
+        def update_ref_exact_cas(
+            self,
+            *,
+            repository: str,
+            branch: str,
+            qualified_ref: str,
+            before_oid: str,
+            after_oid: str,
+            force: bool = False,
+        ) -> str:
+            self.set_read_head_error(True)
+            raise ProviderNativeAmbiguousError("lost", code="TRANSPORT_AMBIGUOUS_TIMEOUT")
+
+    t_af = _AmbiguousThenReadFail(
+        repository=_REPO,
+        branch=_BRANCH,
+        initial_commit_sha=_BASE_SHA,
+        initial_files={_CV_PATH: _CV_BYTES, _CONTENT_PATH: _CONTENT_BYTES},
+    )
+    p_af, _, appr_af, ae_af, de_af, prep_af = _approved_and_prepared("rel_c3_af", auth, t_af)
+    with pytest.raises(ReleaseError) as exc_af:
+        execute_native_atomic_deployment(
+            persistence=p_af,
+            transport=t_af,
+            target_config=_cfg(),
+            release_id="rel_c3_af",
+            approval_id=appr_af.approval_id,
+            approval_receipt_id=ae_af.receipt_id,
+            qa_receipt_execution_id=_QA_EXEC_ID,
+            policy_version=_POLICY_VER,
+            deployment_identifier=_DEP_ID,
+            artifact_bytes=_artifacts(),
+            deploy_event_id="rel_c3_af_e4",
+            verify_event_id="rel_c3_af_e5",
+            actor="job_9",
+            deploy_authorization_envelope=de_af,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            prepared_commit=prep_af,
+            for_production=False,
+        )
+    assert exc_af.value.code == "RECONCILIATION_READ_FAILED"
+
+    # Reconcile Case (B): transient retry exhaustion + invalid mode rejection before ref update
+    t_af.set_read_head_error(False)
+
+    class _BadModeTransport(MockGitHubNativeTransport):
+        def read_commit_and_artifacts(
+            self,
+            *,
+            repository: str,
+            branch: str,
+            commit_sha: str,
+            artifact_paths: frozenset[str],
+        ) -> ProviderNativeCommitReadback:
+            rb = super().read_commit_and_artifacts(
+                repository=repository,
+                branch=branch,
+                commit_sha=commit_sha,
+                artifact_paths=artifact_paths,
+            )
+            return rb.model_copy(update={"file_modes": {p: "120000" for p in rb.file_modes}})
+
+    t_bm = _BadModeTransport(
+        repository=_REPO,
+        branch=_BRANCH,
+        initial_commit_sha=_BASE_SHA,
+        initial_files={_CV_PATH: _CV_BYTES, _CONTENT_PATH: _CONTENT_BYTES},
+    )
+    p_bm, _, appr_bm, ae_bm, de_bm, prep_bm = _approved_and_prepared("rel_c3_bm", auth, t_bm)
+    with pytest.raises(ReleaseError) as exc_bm:
+        execute_native_atomic_deployment(
+            persistence=p_bm,
+            transport=t_bm,
+            target_config=_cfg(),
+            release_id="rel_c3_bm",
+            approval_id=appr_bm.approval_id,
+            approval_receipt_id=ae_bm.receipt_id,
+            qa_receipt_execution_id=_QA_EXEC_ID,
+            policy_version=_POLICY_VER,
+            deployment_identifier=_DEP_ID,
+            artifact_bytes=_artifacts(),
+            deploy_event_id="rel_c3_bm_e4",
+            verify_event_id="rel_c3_bm_e5",
+            actor="job_9",
+            deploy_authorization_envelope=de_bm,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            prepared_commit=prep_bm,
+            for_production=False,
+        )
+    assert exc_bm.value.code == "DEPLOYMENT_READBACK_MISMATCH"
+    assert t_bm.update_ref_calls == 0
+
+    # Reconcile Case (B) with transient retry exhaustion preserves DEPLOYING
+    t_exh = _mock_transport(fail_transient_count=10)
+    p_exh, _, appr_exh, ae_exh, de_exh, prep_exh = _approved_and_prepared("rel_c3_exh", auth, t_exh)
+    with pytest.raises(ReleaseError) as exc_e1:
+        execute_native_atomic_deployment(
+            persistence=p_exh,
+            transport=t_exh,
+            target_config=_cfg(),
+            release_id="rel_c3_exh",
+            approval_id=appr_exh.approval_id,
+            approval_receipt_id=ae_exh.receipt_id,
+            qa_receipt_execution_id=_QA_EXEC_ID,
+            policy_version=_POLICY_VER,
+            deployment_identifier=_DEP_ID,
+            artifact_bytes=_artifacts(),
+            deploy_event_id="rel_c3_exh_e4",
+            verify_event_id="rel_c3_exh_e5",
+            actor="job_9",
+            deploy_authorization_envelope=de_exh,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            prepared_commit=prep_exh,
+            for_production=False,
+        )
+    assert exc_e1.value.code == "DEPLOYMENT_TRANSPORT_FAILED"
+    with pytest.raises(ReleaseError) as exc_e2:
+        reconcile_deploying_release(
+            persistence=p_exh,
+            transport=t_exh,
+            target_config=_cfg(),
+            release_id="rel_c3_exh",
+            deployment_identifier=_DEP_ID,
+            verify_event_id="rel_c3_exh_e5",
+            actor="job_9",
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            approval_id=appr_exh.approval_id,
+            approval_receipt_id=ae_exh.receipt_id,
+            qa_receipt_execution_id=_QA_EXEC_ID,
+            policy_version=_POLICY_VER,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_e2.value.code == "DEPLOYMENT_TRANSPORT_FAILED"
+    assert p_exh.load_snapshot().lifecycles["rel_c3_exh"].state == ReleaseState.DEPLOYING
+
+    # Ambiguous timeout during reconcile Case (B) where commit landed recovers cleanly
+    t_amb_rec = _mock_transport(fail_transient_count=3, ambiguous_after_write=True)
+    p_ar, _, appr_ar, ae_ar, de_ar, prep_ar = _approved_and_prepared("rel_c3_ar", auth, t_amb_rec)
+    with pytest.raises(ReleaseError):
+        execute_native_atomic_deployment(
+            persistence=p_ar,
+            transport=t_amb_rec,
+            target_config=_cfg(),
+            release_id="rel_c3_ar",
+            approval_id=appr_ar.approval_id,
+            approval_receipt_id=ae_ar.receipt_id,
+            qa_receipt_execution_id=_QA_EXEC_ID,
+            policy_version=_POLICY_VER,
+            deployment_identifier=_DEP_ID,
+            artifact_bytes=_artifacts(),
+            deploy_event_id="rel_c3_ar_e4",
+            verify_event_id="rel_c3_ar_e5",
+            actor="job_9",
+            deploy_authorization_envelope=de_ar,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            prepared_commit=prep_ar,
+            for_production=False,
+        )
+    res_ar = reconcile_deploying_release(
+        persistence=p_ar,
+        transport=t_amb_rec,
+        target_config=_cfg(),
+        release_id="rel_c3_ar",
+        deployment_identifier=_DEP_ID,
+        verify_event_id="rel_c3_ar_e5",
+        actor="job_9",
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        evaluation_time=_T0,
+        approval_id=appr_ar.approval_id,
+        approval_receipt_id=ae_ar.receipt_id,
+        qa_receipt_execution_id=_QA_EXEC_ID,
+        policy_version=_POLICY_VER,
+        allow_synthetic=True,
+        for_production=False,
+    )
+    assert res_ar.status == "applied"
+    assert res_ar.persisted_state == ReleaseState.VERIFYING

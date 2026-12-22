@@ -444,6 +444,25 @@ def validate_snapshot_transition(
                 old_dep.target_commit_sha is not None
                 and new_dep.target_commit_sha != old_dep.target_commit_sha
             )
+            or (old_dep.repository is not None and new_dep.repository != old_dep.repository)
+            or (old_dep.branch is not None and new_dep.branch != old_dep.branch)
+            or (
+                old_dep.base_commit_sha is not None
+                and new_dep.base_commit_sha != old_dep.base_commit_sha
+            )
+            or (
+                old_dep.prepared_tree_sha is not None
+                and new_dep.prepared_tree_sha != old_dep.prepared_tree_sha
+            )
+            or (
+                old_dep.deployment_plan_digest is not None
+                and new_dep.deployment_plan_digest != old_dep.deployment_plan_digest
+            )
+            or (
+                old_dep.deployment_authorization_receipt_id is not None
+                and new_dep.deployment_authorization_receipt_id
+                != old_dep.deployment_authorization_receipt_id
+            )
         ):
             raise ReleaseError(
                 f"Established deployment metadata modified for lifecycle '{rel_id}'.",

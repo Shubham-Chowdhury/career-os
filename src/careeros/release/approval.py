@@ -54,6 +54,29 @@ class TrustedAuthorizationContext(StrictBaseModel):
     max_clock_skew_seconds: StrictInt = Field(default=60, ge=0, le=300)
 
 
+class NativeDeploymentPreparationBinding(StrictBaseModel):
+    """Canonical native Git preparation binding signed inside deployment authorization."""
+
+    repository: NonEmptyStr = Field(max_length=200)
+    branch: NonEmptyStr = Field(max_length=128)
+    qualified_ref: NonEmptyStr = Field(max_length=200)
+    base_commit_sha: NonEmptyStr = Field(max_length=128)
+    prepared_commit_sha: NonEmptyStr = Field(max_length=128)
+    prepared_tree_sha: NonEmptyStr = Field(max_length=128)
+    deployment_plan_digest: Sha256Digest
+    artifact_digests: dict[StrictStr, Sha256Digest]
+    release_id: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")]
+    deployment_identifier: NonEmptyStr = Field(max_length=128)
+
+
+def compute_native_preparation_binding_digest(
+    binding: NativeDeploymentPreparationBinding,
+) -> Sha256Digest:
+    """Compute canonical SHA-256 digest of NativeDeploymentPreparationBinding."""
+    payload = binding.model_dump(mode="json", warnings="error")
+    return sha256_bytes(canonical_release_json(payload))
+
+
 class AuthorizationPayloadContext(StrictBaseModel):
     """Exact non-circular operation context signed inside transition receipts (`REL-F01`)."""
 
@@ -73,11 +96,19 @@ class AuthorizationPayloadContext(StrictBaseModel):
     deployment_identifier: StrictStr | None = Field(default=None, max_length=128)
     event_digest: Sha256Digest | None = None
     policy_version: NonEmptyStr = Field(default="1.0.0", max_length=64)
+    native_preparation_digest: Sha256Digest | None = None
 
 
 def compute_authorization_payload_digest(context: AuthorizationPayloadContext) -> Sha256Digest:
-    """Compute canonical SHA-256 digest of exact operation authorization context."""
-    payload = context.model_dump(mode="json", warnings="error")
+    """Compute canonical SHA-256 digest of exact operation authorization context.
+
+    Omits `native_preparation_digest` when None to preserve exact canonical compatibility
+    with historical legacy/synthetic signed receipts.
+    """
+    exclude: set[str] = set()
+    if context.native_preparation_digest is None:
+        exclude.add("native_preparation_digest")
+    payload = context.model_dump(mode="json", warnings="error", exclude=exclude)
     return sha256_bytes(canonical_release_json(payload))
 
 

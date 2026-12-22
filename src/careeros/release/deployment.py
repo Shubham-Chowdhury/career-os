@@ -13,8 +13,10 @@ from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel
 from careeros.release.approval import (
     AuthorizationPayloadContext,
+    NativeDeploymentPreparationBinding,
     compute_approval_digest,
     compute_authorization_payload_digest,
+    compute_native_preparation_binding_digest,
 )
 from careeros.release.models import (
     CandidateApprovalBinding,
@@ -48,6 +50,7 @@ from careeros.release.state_machine import (
 from careeros.release.store import build_release_store_snapshot
 
 _FORBIDDEN_DEPLOY_PATH_TOKENS = (".env", "secret", "credential", "career-vault", ".github/")
+_PERMITTED_GIT_FILE_MODES = frozenset({"100644", "100755"})
 
 
 class DeploymentTargetConfig(StrictBaseModel):
@@ -675,6 +678,67 @@ def _validate_prepared_commit(
         )
 
 
+def _verify_native_commit_readback(
+    *,
+    transport: ProviderNativeTransportProtocol,
+    repository: str,
+    branch: str,
+    base_commit_sha: str,
+    commit_sha: str,
+    tree_sha: str,
+    expected_artifact_digests: dict[str, Sha256Digest],
+    existing_base_paths: frozenset[str] | None = None,
+    phase: str,
+) -> None:
+    try:
+        readback = transport.read_commit_and_artifacts(
+            repository=repository,
+            branch=branch,
+            commit_sha=commit_sha,
+            artifact_paths=frozenset(expected_artifact_digests),
+        )
+    except ReleaseError as exc:
+        raise ReleaseError(
+            f"Provider readback failed during {phase}; recovery context preserved.",
+            code="RECONCILIATION_READ_FAILED",
+        ) from exc
+    ok_rb, rb_errs = verify_native_readback(
+        readback,
+        expected_repository=repository,
+        expected_branch=branch,
+        expected_parent_sha=base_commit_sha,
+        expected_commit_sha=commit_sha,
+        expected_tree_sha=tree_sha,
+        expected_artifact_digests=expected_artifact_digests,
+    )
+    if not ok_rb:
+        raise ReleaseError(
+            f"Native commit readback verification failed ({phase}): {', '.join(rb_errs)}.",
+            code="DEPLOYMENT_READBACK_MISMATCH",
+        )
+    for path in sorted(expected_artifact_digests):
+        mode = readback.file_modes.get(path)
+        if mode not in _PERMITTED_GIT_FILE_MODES:
+            raise ReleaseError(
+                f"Unexpected Git file mode '{mode}' for '{path}' during {phase}.",
+                code="DEPLOYMENT_READBACK_MISMATCH",
+            )
+    if existing_base_paths is not None:
+        try:
+            prepared_paths = transport.read_tree_paths(repository, commit_sha)
+        except ReleaseError as exc:
+            raise ReleaseError(
+                f"Provider tree read failed during {phase}; recovery context preserved.",
+                code="RECONCILIATION_READ_FAILED",
+            ) from exc
+        dropped = existing_base_paths - prepared_paths
+        if dropped:
+            raise ReleaseError(
+                f"Prepared commit dropped unrelated base tree entries: {sorted(dropped)}.",
+                code="DEPLOYMENT_READBACK_MISMATCH",
+            )
+
+
 def _persist_verifying_after_native_commit(
     *,
     persistence: AuthenticatedReleasePersistence,
@@ -817,6 +881,33 @@ def execute_native_atomic_deployment(
         plan_digest=plan.plan_digest,
     )
     _validate_prepared_commit(prepared, plan=plan, expected_base_sha=current_head)
+    # FIX-002: Independently verify prepared commit BEFORE persisting/mutating branch ref.
+    _verify_native_commit_readback(
+        transport=transport,
+        repository=prepared.repository,
+        branch=prepared.branch,
+        base_commit_sha=prepared.base_commit_sha,
+        commit_sha=prepared.prepared_commit_sha,
+        tree_sha=prepared.prepared_tree_sha,
+        expected_artifact_digests=plan.artifact_digests,
+        existing_base_paths=existing_paths,
+        phase="pre_mutation",
+    )
+
+    native_prep_digest = compute_native_preparation_binding_digest(
+        NativeDeploymentPreparationBinding(
+            repository=prepared.repository,
+            branch=prepared.branch,
+            qualified_ref=prepared.qualified_ref,
+            base_commit_sha=prepared.base_commit_sha,
+            prepared_commit_sha=prepared.prepared_commit_sha,
+            prepared_tree_sha=prepared.prepared_tree_sha,
+            deployment_plan_digest=plan.plan_digest,
+            artifact_digests=dict(sorted(plan.artifact_digests.items())),
+            release_id=release_id,
+            deployment_identifier=deployment_identifier,
+        )
+    )
 
     deploy_event = ReleaseTransitionEvent(
         event_id=deploy_event_id,
@@ -849,6 +940,7 @@ def execute_native_atomic_deployment(
             deployment_identifier=deployment_identifier,
             event_digest=compute_event_payload_digest(deploy_event),
             policy_version=policy_version,
+            native_preparation_digest=native_prep_digest,
         )
     )
     deploying = transition_release_state(
@@ -964,26 +1056,30 @@ def execute_native_atomic_deployment(
             code="DEPLOYMENT_COMMIT_MISMATCH",
         )
 
-    readback = transport.read_commit_and_artifacts(
+    try:
+        post_head = transport.read_head_commit(prepared.repository, prepared.branch)
+    except ReleaseError as exc:
+        raise ReleaseError(
+            "Provider HEAD read failed after mutation; recovery context preserved.",
+            code="RECONCILIATION_READ_FAILED",
+        ) from exc
+    if post_head != prepared.prepared_commit_sha:
+        raise ReleaseError(
+            f"Target branch HEAD '{post_head}' does not match expected commit "
+            f"'{prepared.prepared_commit_sha}'.",
+            code="DEPLOYMENT_COMMIT_MISMATCH",
+        )
+    _verify_native_commit_readback(
+        transport=transport,
         repository=prepared.repository,
         branch=prepared.branch,
+        base_commit_sha=prepared.base_commit_sha,
         commit_sha=landed_sha,
-        artifact_paths=frozenset(plan.artifact_digests),
-    )
-    ok_rb, rb_errs = verify_native_readback(
-        readback,
-        expected_repository=prepared.repository,
-        expected_branch=prepared.branch,
-        expected_parent_sha=prepared.base_commit_sha,
-        expected_commit_sha=prepared.prepared_commit_sha,
-        expected_tree_sha=prepared.prepared_tree_sha,
+        tree_sha=prepared.prepared_tree_sha,
         expected_artifact_digests=plan.artifact_digests,
+        existing_base_paths=existing_paths,
+        phase="post_mutation",
     )
-    if not ok_rb:
-        raise ReleaseError(
-            f"Independent commit readback verification failed: {', '.join(rb_errs)}.",
-            code="DEPLOYMENT_READBACK_MISMATCH",
-        )
 
     _persist_verifying_after_native_commit(
         persistence=persistence,
@@ -1092,36 +1188,15 @@ def reconcile_deploying_release(
             code="RECONCILIATION_TARGET_MISMATCH",
         )
 
-    # Case (F): Already reconciled -> idempotent replay without any external write.
-    if lifecycle.state == ReleaseState.VERIFYING:
-        if verify_event_id in lifecycle.processed_event_digests:
-            return DeploymentExecutionResult(
-                release_id=release_id,
-                deployment_identifier=dep.deployment_identifier,
-                repository=dep.repository,
-                branch=dep.branch,
-                deployment_target=dep.deployment_target,
-                base_commit_sha=dep.base_commit_sha,
-                target_commit_sha=dep.target_commit_sha,
-                plan_digest=dep.deployment_plan_digest,
-                status="replayed",
-                persisted_state=ReleaseState.VERIFYING,
-                attempts_used=0,
-                transport_kind=transport.transport_kind,
-                hosting_atomicity_verified=False,
-            )
-        raise ReleaseError(
-            "VERIFYING release already reconciled under a different verify_event_id.",
-            code="RECONCILIATION_EVENT_CONFLICT",
-        )
-
-    if lifecycle.state != ReleaseState.DEPLOYING:
+    if lifecycle.state not in {ReleaseState.DEPLOYING, ReleaseState.VERIFYING}:
         raise ReleaseError(
             f"Reconciliation requires DEPLOYING or VERIFYING lifecycle, "
             f"got '{lifecycle.state.value}'.",
             code="RECONCILIATION_INVALID_STATE",
         )
 
+    # FIX-003: Authenticate original approval, audit entry, native preparation binding,
+    # and deployment_authorization receipt BEFORE allowing either reconciliation OR replay.
     orig_approval = snap.approvals.get(approval_id)
     if orig_approval is None or orig_approval.release_id != release_id:
         raise ReleaseError(
@@ -1155,6 +1230,21 @@ def reconcile_deploying_release(
             "Persisted target_commit_sha contradicts signed DEPLOYING audit event.",
             code="RECONCILIATION_TARGET_MISMATCH",
         )
+    expected_digests = dict(sorted(bnd.public_asset_digests.items()))
+    native_prep_digest = compute_native_preparation_binding_digest(
+        NativeDeploymentPreparationBinding(
+            repository=dep.repository,
+            branch=dep.branch,
+            qualified_ref=f"refs/heads/{dep.branch}",
+            base_commit_sha=dep.base_commit_sha,
+            prepared_commit_sha=dep.target_commit_sha,
+            prepared_tree_sha=dep.prepared_tree_sha,
+            deployment_plan_digest=dep.deployment_plan_digest,
+            artifact_digests=expected_digests,
+            release_id=release_id,
+            deployment_identifier=dep.deployment_identifier,
+        )
+    )
     reconstructed_dep_digest = compute_authorization_payload_digest(
         AuthorizationPayloadContext(
             purpose="deployment_authorization",
@@ -1173,6 +1263,7 @@ def reconcile_deploying_release(
             deployment_identifier=dep.deployment_identifier,
             event_digest=compute_event_payload_digest(deploy_entry.event),
             policy_version=policy_version,
+            native_preparation_digest=native_prep_digest,
         )
     )
     dep_receipt = snap.receipts.get(dep.deployment_authorization_receipt_id)
@@ -1197,6 +1288,41 @@ def reconcile_deploying_release(
             code="DEPLOYMENT_RECEIPT_INVALID",
         )
 
+    # Case (F): Authenticated VERIFYING replay checks the actual stored VERIFYING event.
+    if lifecycle.state == ReleaseState.VERIFYING:
+        verify_entries = [
+            e
+            for e in lifecycle.audit_history
+            if e.from_state == ReleaseState.DEPLOYING and e.to_state == ReleaseState.VERIFYING
+        ]
+        if (
+            len(verify_entries) != 1
+            or verify_entries[0].event_id != verify_event_id
+            or verify_entries[0].event is None
+            or verify_entries[0].event.release_id != release_id
+            or verify_entries[0].event.from_state != ReleaseState.DEPLOYING
+            or verify_entries[0].event.to_state != ReleaseState.VERIFYING
+        ):
+            raise ReleaseError(
+                "VERIFYING release already reconciled under a different or invalid event.",
+                code="RECONCILIATION_EVENT_CONFLICT",
+            )
+        return DeploymentExecutionResult(
+            release_id=release_id,
+            deployment_identifier=dep.deployment_identifier,
+            repository=dep.repository,
+            branch=dep.branch,
+            deployment_target=dep.deployment_target,
+            base_commit_sha=dep.base_commit_sha,
+            target_commit_sha=dep.target_commit_sha,
+            plan_digest=dep.deployment_plan_digest,
+            status="replayed",
+            persisted_state=ReleaseState.VERIFYING,
+            attempts_used=0,
+            transport_kind=transport.transport_kind,
+            hosting_atomicity_verified=False,
+        )
+
     # Case (D): Provider read failure fails closed, preserving DEPLOYING recovery context.
     try:
         current_head = transport.read_head_commit(dep.repository, dep.branch)
@@ -1206,20 +1332,38 @@ def reconcile_deploying_release(
             code="RECONCILIATION_READ_FAILED",
         ) from exc
 
-    expected_digests = dict(sorted(bnd.public_asset_digests.items()))
     attempts = 0
     status: Literal["applied", "replayed", "reconciled"] = "reconciled"
+    existing_base_paths: frozenset[str] | None = None
+    try:
+        existing_base_paths = transport.read_tree_paths(dep.repository, dep.base_commit_sha)
+    except ReleaseError as exc:
+        raise ReleaseError(
+            "Provider base tree read failed during reconciliation; recovery context preserved.",
+            code="RECONCILIATION_READ_FAILED",
+        ) from exc
 
     if current_head == dep.target_commit_sha:
         # Case (A) / (E): Prepared commit already landed; verify readback without writing.
         status = "reconciled"
     elif current_head == dep.base_commit_sha:
-        # Case (B): HEAD still at authorized base; retry exact-CAS with bounded retries.
+        # Case (B): HEAD still at authorized base; pre-verify prepared commit then retry CAS.
         if not transport.supports_exact_ref_cas:
             raise ReleaseError(
                 "Provider does not guarantee exact compare-and-swap ref updates.",
                 code="CAS_UNSUPPORTED",
             )
+        _verify_native_commit_readback(
+            transport=transport,
+            repository=dep.repository,
+            branch=dep.branch,
+            base_commit_sha=dep.base_commit_sha,
+            commit_sha=dep.target_commit_sha,
+            tree_sha=dep.prepared_tree_sha,
+            expected_artifact_digests=expected_digests,
+            existing_base_paths=existing_base_paths,
+            phase="pre_mutation_retry",
+        )
         qualified_ref = f"refs/heads/{dep.branch}"
         max_attempts = target_config.max_retries + 1
         landed: str | None = None
@@ -1272,31 +1416,29 @@ def reconcile_deploying_release(
         )
 
     try:
-        readback = transport.read_commit_and_artifacts(
-            repository=dep.repository,
-            branch=dep.branch,
-            commit_sha=dep.target_commit_sha,
-            artifact_paths=frozenset(expected_digests),
-        )
+        post_head = transport.read_head_commit(dep.repository, dep.branch)
     except ReleaseError as exc:
         raise ReleaseError(
-            "Provider readback failed during reconciliation; recovery context preserved.",
+            "Provider HEAD read failed after reconciliation; recovery context preserved.",
             code="RECONCILIATION_READ_FAILED",
         ) from exc
-    ok_rb, rb_errs = verify_native_readback(
-        readback,
-        expected_repository=dep.repository,
-        expected_branch=dep.branch,
-        expected_parent_sha=dep.base_commit_sha,
-        expected_commit_sha=dep.target_commit_sha,
-        expected_tree_sha=dep.prepared_tree_sha,
-        expected_artifact_digests=expected_digests,
-    )
-    if not ok_rb:
+    if post_head != dep.target_commit_sha:
         raise ReleaseError(
-            f"Reconciliation readback verification failed: {', '.join(rb_errs)}.",
-            code="DEPLOYMENT_READBACK_MISMATCH",
+            f"Target branch HEAD '{post_head}' does not match expected commit "
+            f"'{dep.target_commit_sha}'.",
+            code="DEPLOYMENT_COMMIT_MISMATCH",
         )
+    _verify_native_commit_readback(
+        transport=transport,
+        repository=dep.repository,
+        branch=dep.branch,
+        base_commit_sha=dep.base_commit_sha,
+        commit_sha=dep.target_commit_sha,
+        tree_sha=dep.prepared_tree_sha,
+        expected_artifact_digests=expected_digests,
+        existing_base_paths=existing_base_paths,
+        phase="post_mutation_reconcile",
+    )
 
     _persist_verifying_after_native_commit(
         persistence=persistence,
