@@ -213,15 +213,16 @@ def validate_release_store_snapshot(snapshot: ReleaseStoreSnapshot) -> ReleaseSt
                 code="CANDIDATE_BINDING_TAMPERED",
             )
         validate_release_audit_history(lifecycle)
-        manifest = validated.manifests.get(rel_id)
-        if manifest is not None:
+        associated_manifest = validated.manifests.get(rel_id)
+        if associated_manifest is not None:
             bnd = lifecycle.candidate_binding
             if (
-                manifest.input_snapshot_digest != bnd.input_snapshot_digest
-                or manifest.expected_portfolio_revision != bnd.expected_portfolio_revision
-                or manifest.approved_content_digest != bnd.approved_content_digest
-                or manifest.cv_pdf_digest != bnd.cv_pdf_digest
-                or dict(sorted(manifest.public_asset_digests.items()))
+                associated_manifest.input_snapshot_digest != bnd.input_snapshot_digest
+                or associated_manifest.expected_portfolio_revision
+                != bnd.expected_portfolio_revision
+                or associated_manifest.approved_content_digest != bnd.approved_content_digest
+                or associated_manifest.cv_pdf_digest != bnd.cv_pdf_digest
+                or dict(sorted(associated_manifest.public_asset_digests.items()))
                 != dict(sorted(bnd.public_asset_digests.items()))
             ):
                 raise ReleaseError(
@@ -235,13 +236,13 @@ def validate_release_store_snapshot(snapshot: ReleaseStoreSnapshot) -> ReleaseSt
                 "Approval key does not match approval_id.",
                 code="RELEASE_STORE_CORRUPT",
             )
-        lifecycle = validated.lifecycles.get(approval.release_id)
-        if lifecycle is None:
+        associated_lifecycle = validated.lifecycles.get(approval.release_id)
+        if associated_lifecycle is None:
             raise ReleaseError(
                 f"Persisted approval '{appr_id}' references unknown lifecycle.",
                 code="RELEASE_STORE_REFERENCE_MISSING",
             )
-        bnd = lifecycle.candidate_binding
+        bnd = associated_lifecycle.candidate_binding
         if (
             approval.input_snapshot_digest != bnd.input_snapshot_digest
             or approval.expected_portfolio_revision != bnd.expected_portfolio_revision

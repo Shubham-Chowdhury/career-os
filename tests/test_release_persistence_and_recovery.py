@@ -1568,3 +1568,141 @@ def test_orchestrator_guard_branches_for_coverage() -> None:
             allow_synthetic=True,
         )
     assert exc_nv.value.code == "PRIOR_CONTENT_AUTH_VERIFIER_REQUIRED"
+
+
+def test_verification_coverage_groups_a_to_d() -> None:
+    qa_rep, _, _ = _qa("rel_b3_vcov")
+    bnd = _binding("rel_b3_vcov", qa_rep.report_digest)
+    ev = _dep_evidence(bnd)
+    verifier = SyntheticDeploymentVerifier(verifier_id=_VERIFIER_ID)
+
+    # Group A: Direct SyntheticDeploymentVerifier.verify_deployment() cases (9/9)
+    assert verifier.verify_deployment(
+        ev,
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+    )
+    assert not SyntheticDeploymentVerifier(
+        verifier_id=_VERIFIER_ID, accept=False
+    ).verify_deployment(
+        ev,
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+    )
+    assert not verifier.verify_deployment(
+        ev.model_copy(update={"evidence_classification": "production"}),
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+    )
+    assert not verifier.verify_deployment(
+        ev.model_copy(update={"verifier_id": "other_verifier"}),
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+    )
+    assert not verifier.verify_deployment(
+        ev.model_copy(update={"release_id": "rel_other_999"}),
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+    )
+    assert not verifier.verify_deployment(
+        ev.model_copy(update={"binding_digest": _OTHER_SHA}),
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+    )
+    assert not verifier.verify_deployment(
+        ev.model_copy(update={"deployment_identifier": "dep_wrong"}),
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+    )
+    assert not verifier.verify_deployment(
+        ev.model_copy(update={"target_commit_sha": "commit_wrong"}),
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+    )
+    assert not verifier.verify_deployment(
+        ev.model_copy(update={"deployment_target": "target_wrong"}),
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+    )
+
+    # Group B: Schema revalidation failure (lines 125-126)
+    bad_schema_ev = ev.model_copy(update={"site_http_status": 999})
+    ok_schema, errs_schema = verify_deployment_evidence(
+        bad_schema_ev,
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+        verifier=verifier,
+        evaluation_time=_T0,
+        allow_synthetic=True,
+    )
+    assert not ok_schema
+    assert errs_schema == ["deployment_verification_schema_invalid"]
+
+    # Group C: Missing expected deployment context (lines 129, 134, 139, branch 183->200)
+    class _SpyVerifier:
+        def __init__(self) -> None:
+            self.called = False
+
+        def verify_deployment(
+            self,
+            evidence: DeploymentVerificationEvidence,
+            *,
+            expected_binding: CandidateApprovalBinding,
+            expected_deployment_identifier: str,
+            expected_target_commit_sha: str,
+            expected_deployment_target: str,
+        ) -> bool:
+            self.called = True
+            return True
+
+    spy = _SpyVerifier()
+    ok_miss, errs_miss = verify_deployment_evidence(
+        ev,
+        expected_binding=bnd,
+        expected_deployment_identifier=None,
+        expected_target_commit_sha="",
+        expected_deployment_target=None,
+        verifier=spy,
+        evaluation_time=_T0,
+        allow_synthetic=True,
+    )
+    assert not ok_miss
+    assert not spy.called
+    assert "expected_deployment_identifier_required" in errs_miss
+    assert "expected_target_commit_sha_required" in errs_miss
+    assert "expected_deployment_target_required" in errs_miss
+
+    # Group D: Unsafe observed artifact path (line 166)
+    bad_path_ev = ev.model_copy(update={"observed_artifact_digests": {"public/../x.pdf": _CV_SHA}})
+    ok_path, errs_path = verify_deployment_evidence(
+        bad_path_ev,
+        expected_binding=bnd,
+        expected_deployment_identifier="dep_b3_001",
+        expected_target_commit_sha="commit_b3_001",
+        expected_deployment_target=_TARGET,
+        verifier=verifier,
+        evaluation_time=_T0,
+        allow_synthetic=True,
+    )
+    assert not ok_path
+    assert any(err.startswith("observed_artifact_path_invalid:") for err in errs_path)

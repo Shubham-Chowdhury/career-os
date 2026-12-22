@@ -82,7 +82,12 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 ## 4. Implementation Status (`T-702` — `Prompt 015-B3`)
 
 - **Verified Baseline (`CI #92` at `35aaa64`, `runs/51082560176`, Job `157731278071`):** `SUCCESS` — `413 passed in 34.72s`, Ruff lint/format passed (`165` files), strict mypy zero issues (`165` source files), `31` locked packages verified, `96%` overall, `95.62%` aggregate protected (`approval.py` `93.56%`, `models.py` `95.11%`, `receipts.py` `100.00%`, `state_machine.py` `94.07%`, `store.py` `100.00%`).
-- **Hardening Status (`Prompt 015-B3`, awaiting hosted `CI #93`):**
+- **Hardening Status (`Prompt 015-B3a`, `IMPLEMENTED — AWAITING HOSTED CI #94`; `CI #93` `runs/51085558395` failed solely on `store.py` mypy lines 216/238 & `verification.py` `86.34%`):**
+  - **`REL-P01` (`OPEN` — `Prompt 015-B3b`):** Persist complete verified `DeploymentVerificationEvidence` and `deployment_target` on `DeploymentRecord`.
+  - **`REL-P02` (`OPEN` — `Prompt 015-B3b`):** Enforce append-only lifecycle audit history against previously committed snapshots in storage adapters.
+  - **`REL-P03` (`OPEN` — `Prompt 015-B3b`):** Independently authenticate recovery evidence tied to authoritative previous deployment and current privacy authorization.
+  - **`REL-P04` (`OPEN` — `Prompt 015-B3b`):** Bind `commit_published_release()` to authoritative predecessor lifecycle and complete verified deployment evidence (plus deployment metadata immutability & event payload reconstruction).
+  - **`REL-F05`, `REL-F06`, `REL-F08`:** Not yet production-qualified while `REL-P01`–`REL-P04` remain `OPEN`.
   - **`REL-F01`–`REL-F04`, `REL-F07`:** Verified in `CI #92` (`35aaa64`).
   - **Persisted Authorization Orchestration (`orchestrator.py`):** `IMPLEMENTED — AWAITING HOSTED CI #93` — Loads lifecycle, original approval, and receipt envelope from trusted `ReleaseStorage`, reconstructs expected approval payload digest from persisted records & audit entry, and mandates `event_digest`.
   - **`REL-F05` (`IMPLEMENTED — AWAITING HOSTED CI #93`):** `restore_from_authoritative_prior_release()` resolves prior working release strictly from `ReleaseStorage.last_verified_release_id`, enforces `PUBLISHED` state, independent `PriorContentAuthorizationProtocol`, deployment ID/commit/target match, content/artifact inventory match, and preserves `last_verified_release_id` on failure.
