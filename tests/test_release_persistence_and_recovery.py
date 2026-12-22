@@ -28,27 +28,33 @@ from careeros.release.approval import (
 )
 from careeros.release.models import (
     CandidateApprovalBinding,
-    LiveVerificationEvidence,
+    DeploymentVerificationEvidence,
     ReleaseManifestV2,
     ReleaseState,
     compute_candidate_binding_digest,
+    compute_deployment_verification_digest,
     compute_manifest_digest,
 )
 from careeros.release.orchestrator import (
     authorize_persisted_approval_transition,
     authorize_persisted_deployment_transition,
+    publish_pending_release,
     restore_from_authoritative_prior_release,
 )
 from careeros.release.receipts import (
+    AuthenticatedReceiptEnvelope,
     HmacReceiptAuthority,
     HmacReceiptVerifierAdapter,
     SigningKeyPolicy,
 )
 from careeros.release.state_machine import (
     AuthenticatedTransitionToken,
+    RecoveryPayloadContext,
     ReleaseAuditEntry,
     ReleaseLifecycleRecord,
     ReleaseTransitionEvent,
+    compute_event_payload_digest,
+    compute_recovery_payload_digest,
     create_draft_release,
     transition_release_state,
 )
@@ -60,8 +66,10 @@ from careeros.release.store import (
     validate_release_store_snapshot,
 )
 from careeros.release.verification import (
-    DeploymentVerificationEvidence,
+    RecoveryVerificationEvidence,
     SyntheticDeploymentVerifier,
+    SyntheticRecoveryVerifier,
+    compute_recovery_verification_digest,
     verify_deployment_evidence,
 )
 
@@ -133,6 +141,7 @@ def _auth() -> HmacReceiptAuthority:
                         "qa_execution",
                         "release_approval",
                         "deployment_authorization",
+                        "deployment_verification",
                         "recovery_verification",
                     }
                 ),
@@ -466,39 +475,119 @@ def _publish_via_orchestrator(
             reason="verify",
         ),
     )
-    published = transition_release_state(
-        verifying,
-        ReleaseTransitionEvent(
-            event_id=f"{release_id}_e6",
-            release_id=release_id,
-            expected_revision=verifying.revision,
-            from_state=ReleaseState.VERIFYING,
-            to_state=ReleaseState.PUBLISHED,
-            occurred_at=_T0,
-            actor="job_9",
-            reason="publish",
-            live_verification_evidence=LiveVerificationEvidence(
-                verified_at=_T0,
-                site_http_status=200,
-                cv_http_status=200,
-                cv_live_sha256=_CV_SHA,
-            ),
+    snap2 = storage.load_snapshot()
+    storage.commit_snapshot(
+        build_release_store_snapshot(
+            revision=2,
+            updated_at=_T0,
+            pending_release_id=release_id,
+            manifests={release_id: manifest},
+            lifecycles={release_id: verifying},
+            approvals={approval_id: approval},
+            receipts={
+                **snap2.receipts,
+                dep_tok.receipt_envelope.receipt_id: dep_tok.receipt_envelope,
+            },
         ),
-        trusted_evaluation_time=_T0,
-        deployment_verification_evidence=_dep_evidence(binding),
-        deployment_verifier=SyntheticDeploymentVerifier(verifier_id=_VERIFIER_ID),
-        expected_deployment_target=_TARGET,
-        allow_synthetic_deployment_evidence=True,
+        expected_revision=1,
     )
-    commit_published_release(
-        storage,
-        expected_store_revision=1,
+    dep_ev = _dep_evidence(binding)
+    vr_env = auth.issue_receipt(
+        receipt_id=f"rcpt_vr_{release_id.removeprefix('rel_')}",
+        purpose="deployment_verification",
+        issuer_id=_ISSUER,
+        key_id="k1",
         release_id=release_id,
-        published_lifecycle=published,
+        payload_digest=compute_deployment_verification_digest(dep_ev),
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    published, _ = publish_pending_release(
+        storage,
+        release_id=release_id,
+        event_id=f"{release_id}_e6",
+        actor="job_9",
+        reason="publish",
         manifest=manifest,
-        updated_at=_T0,
+        deployment_verification_evidence=dep_ev,
+        deployment_verifier=SyntheticDeploymentVerifier(verifier_id=_VERIFIER_ID),
+        verification_receipt_envelope=vr_env,
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        evaluation_time=_T0,
+        allow_synthetic=True,
     )
     return storage, published, manifest
+
+
+def _rec_bundle(
+    auth: HmacReceiptAuthority,
+    *,
+    failing: ReleaseLifecycleRecord,
+    event_id: str,
+    prior_bnd: CandidateApprovalBinding,
+    prior_man: ReleaseManifestV2,
+    receipt_id: str = "rcpt_rec_b3",
+    actor: str = "owner",
+    reason: str = "verified restore",
+) -> tuple[RecoveryVerificationEvidence, AuthenticatedReceiptEnvelope]:
+    assert prior_man.manifest_digest is not None
+    rec_ev = RecoveryVerificationEvidence(
+        failing_release_id=failing.release_id,
+        prior_release_id=prior_bnd.release_id,
+        prior_binding_digest=compute_candidate_binding_digest(prior_bnd),
+        prior_manifest_digest=prior_man.manifest_digest,
+        incident_reference="inc_b3",
+        deployment_target=_TARGET,
+        target_commit_sha="commit_b3_001",
+        deployment_identifier="dep_b3_001",
+        observed_content_digest=prior_bnd.approved_content_digest,
+        observed_cv_sha256=prior_bnd.cv_pdf_digest,
+        observed_artifact_digests=dict(prior_bnd.public_asset_digests),
+        site_http_status=200,
+        cv_http_status=200,
+        verified_at=_T0,
+        evidence_classification="synthetic",
+        verifier_id=_VERIFIER_ID,
+    )
+    ev = ReleaseTransitionEvent(
+        event_id=event_id,
+        release_id=failing.release_id,
+        expected_revision=failing.revision,
+        from_state=failing.state,
+        to_state=ReleaseState.RESTORED,
+        occurred_at=_T0,
+        actor=actor,
+        reason=reason,
+    )
+    p_dig = compute_recovery_payload_digest(
+        RecoveryPayloadContext(
+            failing_release_id=failing.release_id,
+            prior_release_id=prior_bnd.release_id,
+            prior_binding_digest=compute_candidate_binding_digest(prior_bnd),
+            prior_manifest_digest=prior_man.manifest_digest,
+            recovery_evidence_digest=compute_recovery_verification_digest(rec_ev),
+            event_digest=compute_event_payload_digest(ev),
+            expected_lifecycle_revision=failing.revision,
+            incident_reference=rec_ev.incident_reference,
+            deployment_target=rec_ev.deployment_target,
+            deployment_identifier=rec_ev.deployment_identifier,
+            target_commit_sha=rec_ev.target_commit_sha,
+        )
+    )
+    rec_env = auth.issue_receipt(
+        receipt_id=receipt_id,
+        purpose="recovery_verification",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=failing.release_id,
+        payload_digest=p_dig,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    return rec_ev, rec_env
 
 
 def test_group_a_d_f_end_to_end_orchestration_and_authoritative_recovery() -> None:
@@ -632,27 +721,30 @@ def test_group_a_d_f_end_to_end_orchestration_and_authoritative_recovery() -> No
         expected_revision=snap.revision,
     )
 
-    live_ok = LiveVerificationEvidence(
-        verified_at=_T0,
-        site_http_status=200,
-        cv_http_status=200,
-        cv_live_sha256=_CV_SHA,
+    rec_ev, rec_env = _rec_bundle(
+        auth,
+        failing=rec2,
+        event_id="rec_ok",
+        prior_bnd=pub1.candidate_binding,
+        prior_man=man1,
+        receipt_id="rcpt_rec_ok_b3",
     )
+    rec_verifier = SyntheticRecoveryVerifier(verifier_id=_VERIFIER_ID)
+
     # Revoked prior content fails closed and preserves last_verified_release_id
     with pytest.raises(ReleaseError) as exc_rev:
         restore_from_authoritative_prior_release(
             storage,
             failing_release_id=rec2.release_id,
-            event_id="rec_rev",
+            event_id="rec_ok",
             operator="owner",
             incident_reference="inc_b3",
-            reason="restore",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="commit_b3_001",
-            observed_deployment_identifier="dep_b3_001",
-            restored_content_digest=man1.approved_content_digest,
-            restored_artifact_digests=dict(man1.public_asset_digests),
-            live_verification_evidence=live_ok,
+            reason="verified restore",
+            recovery_verification_evidence=rec_ev,
+            recovery_verifier=rec_verifier,
+            recovery_receipt_envelope=rec_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
             evaluation_time=_T0,
             prior_content_auth=_StubPriorAuth(allowed=False),
             allow_synthetic=True,
@@ -665,16 +757,15 @@ def test_group_a_d_f_end_to_end_orchestration_and_authoritative_recovery() -> No
         restore_from_authoritative_prior_release(
             storage,
             failing_release_id=rec2.release_id,
-            event_id="rec_boom",
+            event_id="rec_ok",
             operator="owner",
             incident_reference="inc_b3",
-            reason="restore",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="commit_b3_001",
-            observed_deployment_identifier="dep_b3_001",
-            restored_content_digest=man1.approved_content_digest,
-            restored_artifact_digests=dict(man1.public_asset_digests),
-            live_verification_evidence=live_ok,
+            reason="verified restore",
+            recovery_verification_evidence=rec_ev,
+            recovery_verifier=rec_verifier,
+            recovery_receipt_envelope=rec_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
             evaluation_time=_T0,
             prior_content_auth=_StubPriorAuth(boom=True),
             allow_synthetic=True,
@@ -687,122 +778,46 @@ def test_group_a_d_f_end_to_end_orchestration_and_authoritative_recovery() -> No
         restore_from_authoritative_prior_release(
             storage,
             failing_release_id=rec2.release_id,
-            event_id="rec_synth",
+            event_id="rec_ok",
             operator="owner",
             incident_reference="inc_b3",
-            reason="restore",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="commit_b3_001",
-            observed_deployment_identifier="dep_b3_001",
-            restored_content_digest=man1.approved_content_digest,
-            restored_artifact_digests=dict(man1.public_asset_digests),
-            live_verification_evidence=live_ok,
+            reason="verified restore",
+            recovery_verification_evidence=rec_ev,
+            recovery_verifier=rec_verifier,
+            recovery_receipt_envelope=rec_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
             evaluation_time=_T0,
             prior_content_auth=_StubPriorAuth(),
             allow_synthetic=False,
         )
     assert exc_synth.value.code == "SYNTHETIC_RECOVERY_NOT_AUTHORIZED"
 
-    # Wrong deployment ID / commit / content / inventory / missing target rejected
-    with pytest.raises(ReleaseError) as exc_dep_id:
-        restore_from_authoritative_prior_release(
-            storage,
-            failing_release_id=rec2.release_id,
-            event_id="rec_bad_dep",
-            operator="owner",
-            incident_reference="inc_b3",
-            reason="restore",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="commit_b3_001",
-            observed_deployment_identifier="dep_wrong",
-            restored_content_digest=man1.approved_content_digest,
-            restored_artifact_digests=dict(man1.public_asset_digests),
-            live_verification_evidence=live_ok,
-            evaluation_time=_T0,
-            prior_content_auth=_StubPriorAuth(),
-            allow_synthetic=True,
-        )
-    assert exc_dep_id.value.code == "PRIOR_DEPLOYMENT_ID_MISMATCH"
-
-    with pytest.raises(ReleaseError) as exc_commit:
-        restore_from_authoritative_prior_release(
-            storage,
-            failing_release_id=rec2.release_id,
-            event_id="rec_bad_com",
-            operator="owner",
-            incident_reference="inc_b3",
-            reason="restore",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="commit_wrong",
-            observed_deployment_identifier="dep_b3_001",
-            restored_content_digest=man1.approved_content_digest,
-            restored_artifact_digests=dict(man1.public_asset_digests),
-            live_verification_evidence=live_ok,
-            evaluation_time=_T0,
-            prior_content_auth=_StubPriorAuth(),
-            allow_synthetic=True,
-        )
-    assert exc_commit.value.code == "PRIOR_TARGET_COMMIT_MISMATCH"
-
-    with pytest.raises(ReleaseError) as exc_tgt:
-        restore_from_authoritative_prior_release(
-            storage,
-            failing_release_id=rec2.release_id,
-            event_id="rec_bad_tgt",
-            operator="owner",
-            incident_reference="inc_b3",
-            reason="restore",
-            expected_deployment_target="",
-            observed_target_commit_sha="commit_b3_001",
-            observed_deployment_identifier="dep_b3_001",
-            restored_content_digest=man1.approved_content_digest,
-            restored_artifact_digests=dict(man1.public_asset_digests),
-            live_verification_evidence=live_ok,
-            evaluation_time=_T0,
-            prior_content_auth=_StubPriorAuth(),
-            allow_synthetic=True,
-        )
-    assert exc_tgt.value.code == "PRIOR_DEPLOYMENT_TARGET_REQUIRED"
-
-    with pytest.raises(ReleaseError) as exc_cnt:
-        restore_from_authoritative_prior_release(
-            storage,
-            failing_release_id=rec2.release_id,
-            event_id="rec_bad_cnt",
-            operator="owner",
-            incident_reference="inc_b3",
-            reason="restore",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="commit_b3_001",
-            observed_deployment_identifier="dep_b3_001",
-            restored_content_digest=_OTHER_SHA,
-            restored_artifact_digests=dict(man1.public_asset_digests),
-            live_verification_evidence=live_ok,
-            evaluation_time=_T0,
-            prior_content_auth=_StubPriorAuth(),
-            allow_synthetic=True,
-        )
-    assert exc_cnt.value.code == "PRIOR_CONTENT_DIGEST_MISMATCH"
-
-    with pytest.raises(ReleaseError) as exc_inv:
-        restore_from_authoritative_prior_release(
-            storage,
-            failing_release_id=rec2.release_id,
-            event_id="rec_bad_inv",
-            operator="owner",
-            incident_reference="inc_b3",
-            reason="restore",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="commit_b3_001",
-            observed_deployment_identifier="dep_b3_001",
-            restored_content_digest=man1.approved_content_digest,
-            restored_artifact_digests={_CV_PATH: _CV_SHA},
-            live_verification_evidence=live_ok,
-            evaluation_time=_T0,
-            prior_content_auth=_StubPriorAuth(),
-            allow_synthetic=True,
-        )
-    assert exc_inv.value.code == "PRIOR_ARTIFACT_INVENTORY_MISMATCH"
+    # Wrong deployment ID / commit / content / inventory rejected
+    for bad_ev in (
+        rec_ev.model_copy(update={"deployment_identifier": "dep_wrong"}),
+        rec_ev.model_copy(update={"target_commit_sha": "commit_wrong"}),
+        rec_ev.model_copy(update={"observed_content_digest": _OTHER_SHA}),
+        rec_ev.model_copy(update={"observed_artifact_digests": {_CV_PATH: _CV_SHA}}),
+    ):
+        with pytest.raises(ReleaseError) as exc_bad:
+            restore_from_authoritative_prior_release(
+                storage,
+                failing_release_id=rec2.release_id,
+                event_id="rec_ok",
+                operator="owner",
+                incident_reference="inc_b3",
+                reason="verified restore",
+                recovery_verification_evidence=bad_ev,
+                recovery_verifier=rec_verifier,
+                recovery_receipt_envelope=rec_env,
+                receipt_authority=auth,
+                expected_issuer_id=_ISSUER,
+                evaluation_time=_T0,
+                prior_content_auth=_StubPriorAuth(),
+                allow_synthetic=True,
+            )
+        assert exc_bad.value.code == "RECOVERY_EVIDENCE_INVALID"
 
     # Valid authoritative recovery succeeds and preserves last_verified_release_id
     restored, final_snap = restore_from_authoritative_prior_release(
@@ -812,12 +827,11 @@ def test_group_a_d_f_end_to_end_orchestration_and_authoritative_recovery() -> No
         operator="owner",
         incident_reference="inc_b3",
         reason="verified restore",
-        expected_deployment_target=_TARGET,
-        observed_target_commit_sha="commit_b3_001",
-        observed_deployment_identifier="dep_b3_001",
-        restored_content_digest=man1.approved_content_digest,
-        restored_artifact_digests=dict(man1.public_asset_digests),
-        live_verification_evidence=live_ok,
+        recovery_verification_evidence=rec_ev,
+        recovery_verifier=rec_verifier,
+        recovery_receipt_envelope=rec_env,
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
         evaluation_time=_T0,
         prior_content_auth=_StubPriorAuth(),
         allow_synthetic=True,
@@ -935,6 +949,7 @@ def test_group_b_c_audit_history_cross_record_and_atomic_publish() -> None:
 
     # commit_published_release rejects stale CAS and non-PUBLISHED
     snap = storage.load_snapshot()
+    vr_env = snap.receipts["rcpt_vr_b3_pub"]
     with pytest.raises(StaleRevisionError):
         commit_published_release(
             storage,
@@ -942,6 +957,7 @@ def test_group_b_c_audit_history_cross_record_and_atomic_publish() -> None:
             release_id=pub.release_id,
             published_lifecycle=pub,
             manifest=man,
+            verification_receipt=vr_env,
             updated_at=_T0,
         )
     with pytest.raises(ReleaseError) as exc_np:
@@ -951,6 +967,7 @@ def test_group_b_c_audit_history_cross_record_and_atomic_publish() -> None:
             release_id=draft.release_id,
             published_lifecycle=draft,
             manifest=bad_man,
+            verification_receipt=vr_env,
             updated_at=_T0,
         )
     assert exc_np.value.code == "LAST_VERIFIED_RELEASE_NOT_PUBLISHED"
@@ -1116,12 +1133,6 @@ def test_orchestrator_guard_branches_for_coverage() -> None:
     )
     qa_ad = _qa_adapter(auth, qa_rep, bnd.release_id)
     artifacts = {_CV_PATH: _CV_BYTES, _CONTENT_PATH: _CONTENT_BYTES}
-    live_ok = LiveVerificationEvidence(
-        verified_at=_T0,
-        site_http_status=200,
-        cv_http_status=200,
-        cv_live_sha256=_CV_SHA,
-    )
     storage = InMemoryReleaseStorage(
         build_release_store_snapshot(
             revision=0,
@@ -1371,12 +1382,11 @@ def test_orchestrator_guard_branches_for_coverage() -> None:
             operator="owner",
             incident_reference="inc",
             reason="r",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="com",
-            observed_deployment_identifier="dep",
-            restored_content_digest=man.approved_content_digest,
-            restored_artifact_digests=dict(man.public_asset_digests),
-            live_verification_evidence=live_ok,
+            recovery_verification_evidence=None,
+            recovery_verifier=None,
+            recovery_receipt_envelope=None,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
             evaluation_time=_T0,
             prior_content_auth=_StubPriorAuth(),
             allow_synthetic=True,
@@ -1391,12 +1401,11 @@ def test_orchestrator_guard_branches_for_coverage() -> None:
             operator="owner",
             incident_reference="inc",
             reason="r",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="com",
-            observed_deployment_identifier="dep",
-            restored_content_digest=man.approved_content_digest,
-            restored_artifact_digests=dict(man.public_asset_digests),
-            live_verification_evidence=live_ok,
+            recovery_verification_evidence=None,
+            recovery_verifier=None,
+            recovery_receipt_envelope=None,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
             evaluation_time=_T0,
             prior_content_auth=_StubPriorAuth(),
             allow_synthetic=True,
@@ -1511,29 +1520,109 @@ def test_orchestrator_guard_branches_for_coverage() -> None:
             operator="owner",
             incident_reference="inc",
             reason="r",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="com",
-            observed_deployment_identifier="dep",
-            restored_content_digest=man.approved_content_digest,
-            restored_artifact_digests=dict(man.public_asset_digests),
-            live_verification_evidence=live_ok,
+            recovery_verification_evidence=None,
+            recovery_verifier=None,
+            recovery_receipt_envelope=None,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
             evaluation_time=_T0,
             prior_content_auth=_StubPriorAuth(),
             allow_synthetic=True,
         )
     assert exc_mp.value.code == "PRIOR_RELEASE_MISSING"
 
-    # With a published prior release, missing prior_content_auth verifier fails closed
-    pub_storage, _, pub_man = _publish_via_orchestrator("rel_b3_p2", "appr_b3_p2")
+    # With a published prior release, missing recovery_verification_evidence fails closed
+    pub_storage, pub_p2, pub_man = _publish_via_orchestrator("rel_b3_p2", "appr_b3_p2")
     p2_snap = pub_storage.load_snapshot()
     rb2_qa, _, _ = _qa("rel_b3_rb2")
     rb2_bnd = _binding("rel_b3_rb2", rb2_qa.report_digest)
-    rb2_rec = rb_rec.model_copy(
-        update={
-            "release_id": rb2_bnd.release_id,
-            "candidate_binding": rb2_bnd,
-            "binding_digest": compute_candidate_binding_digest(rb2_bnd),
-        }
+    rb2_rec = _awaiting(rb2_bnd)
+    rb2_dig = compute_candidate_binding_digest(rb2_bnd)
+    rb2_a = auth.issue_receipt(
+        receipt_id="rcpt_rb2_a",
+        purpose="release_approval",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=rb2_bnd.release_id,
+        payload_digest=rb2_dig,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    rb2_rec = transition_release_state(
+        rb2_rec,
+        ReleaseTransitionEvent(
+            event_id="rb2_e3",
+            release_id=rb2_bnd.release_id,
+            expected_revision=2,
+            from_state=ReleaseState.AWAITING_APPROVAL,
+            to_state=ReleaseState.APPROVED,
+            occurred_at=_T0,
+            actor="owner",
+            reason="a",
+        ),
+        approval_authorization=AuthenticatedTransitionToken(
+            purpose="release_approval",
+            release_id=rb2_bnd.release_id,
+            binding_digest=rb2_dig,
+            expected_payload_digest=rb2_dig,
+            authority_mode="simulation",
+            receipt_envelope=rb2_a,
+        ),
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        expected_payload_digest=rb2_dig,
+        trusted_evaluation_time=_T0,
+    )
+    rb2_d = auth.issue_receipt(
+        receipt_id="rcpt_rb2_d",
+        purpose="deployment_authorization",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=rb2_bnd.release_id,
+        payload_digest=rb2_dig,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    rb2_rec = transition_release_state(
+        rb2_rec,
+        ReleaseTransitionEvent(
+            event_id="rb2_e4",
+            release_id=rb2_bnd.release_id,
+            expected_revision=3,
+            from_state=ReleaseState.APPROVED,
+            to_state=ReleaseState.DEPLOYING,
+            occurred_at=_T0,
+            actor="job_9",
+            reason="d",
+            deployment_identifier="dep_rb2",
+        ),
+        deployment_authorization=AuthenticatedTransitionToken(
+            purpose="deployment_authorization",
+            release_id=rb2_bnd.release_id,
+            binding_digest=rb2_dig,
+            expected_payload_digest=rb2_dig,
+            authority_mode="simulation",
+            receipt_envelope=rb2_d,
+        ),
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        expected_payload_digest=rb2_dig,
+        trusted_evaluation_time=_T0,
+    )
+    rb2_rec = transition_release_state(
+        rb2_rec,
+        ReleaseTransitionEvent(
+            event_id="rb2_e5",
+            release_id=rb2_bnd.release_id,
+            expected_revision=4,
+            from_state=ReleaseState.DEPLOYING,
+            to_state=ReleaseState.ROLLING_BACK,
+            occurred_at=_T0,
+            actor="job_11",
+            reason="rb",
+        ),
     )
     p2_lcs = dict(p2_snap.lifecycles)
     p2_lcs[rb2_rec.release_id] = rb2_rec
@@ -1549,6 +1638,33 @@ def test_orchestrator_guard_branches_for_coverage() -> None:
         ),
         expected_revision=p2_snap.revision,
     )
+    with pytest.raises(ReleaseError) as exc_ev_req:
+        restore_from_authoritative_prior_release(
+            pub_storage,
+            failing_release_id=rb2_rec.release_id,
+            event_id="rg4",
+            operator="owner",
+            incident_reference="inc",
+            reason="r",
+            recovery_verification_evidence=None,
+            recovery_verifier=None,
+            recovery_receipt_envelope=None,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            prior_content_auth=None,
+            allow_synthetic=True,
+        )
+    assert exc_ev_req.value.code == "RECOVERY_EVIDENCE_REQUIRED"
+
+    rb2_ev, rb2_env = _rec_bundle(
+        auth,
+        failing=rb2_rec,
+        event_id="rg4",
+        prior_bnd=pub_p2.candidate_binding,
+        prior_man=pub_man,
+        receipt_id="rcpt_rb2_rec",
+    )
     with pytest.raises(ReleaseError) as exc_nv:
         restore_from_authoritative_prior_release(
             pub_storage,
@@ -1557,12 +1673,11 @@ def test_orchestrator_guard_branches_for_coverage() -> None:
             operator="owner",
             incident_reference="inc",
             reason="r",
-            expected_deployment_target=_TARGET,
-            observed_target_commit_sha="commit_b3_001",
-            observed_deployment_identifier="dep_b3_001",
-            restored_content_digest=pub_man.approved_content_digest,
-            restored_artifact_digests=dict(pub_man.public_asset_digests),
-            live_verification_evidence=live_ok,
+            recovery_verification_evidence=rb2_ev,
+            recovery_verifier=SyntheticRecoveryVerifier(verifier_id=_VERIFIER_ID),
+            recovery_receipt_envelope=rb2_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
             evaluation_time=_T0,
             prior_content_auth=None,
             allow_synthetic=True,

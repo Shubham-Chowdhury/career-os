@@ -20,11 +20,15 @@ from careeros.release.models import (
     ReleaseState,
     canonical_release_json,
     compute_candidate_binding_digest,
+    compute_deployment_verification_digest,
     sha256_bytes,
     verify_manifest_integrity,
 )
 from careeros.release.receipts import AuthenticatedReceiptEnvelope
-from careeros.release.state_machine import ReleaseLifecycleRecord
+from careeros.release.state_machine import (
+    ReleaseLifecycleRecord,
+    compute_event_payload_digest,
+)
 
 RELEASE_STORE_SCHEMA_VERSION: Final[Literal["1.0.0"]] = "1.0.0"
 _RELEASE_ID_PATTERN = r"^rel_[a-zA-Z0-9_-]{3,64}$"
@@ -143,6 +147,22 @@ def validate_release_audit_history(lifecycle: ReleaseLifecycleRecord) -> None:
                 f"Lifecycle '{lifecycle.release_id}' event digest mismatch for '{entry.event_id}'.",
                 code="RELEASE_AUDIT_HISTORY_INVALID",
             )
+        if entry.event is not None:
+            if (
+                entry.event.event_id != entry.event_id
+                or entry.event.release_id != lifecycle.release_id
+                or entry.event.from_state != entry.from_state
+                or entry.event.to_state != entry.to_state
+                or entry.event.occurred_at != entry.occurred_at
+                or entry.event.actor != entry.actor
+                or entry.event.reason != entry.reason
+                or entry.event.expected_revision + 1 != entry.revision_after
+                or compute_event_payload_digest(entry.event) != entry.event_digest
+            ):
+                raise ReleaseError(
+                    f"Lifecycle '{lifecycle.release_id}' event payload mismatch at entry {idx}.",
+                    code="RELEASE_AUDIT_EVENT_TAMPERED",
+                )
         expected_state = entry.to_state
         prev_time = entry.occurred_at
 
@@ -288,19 +308,195 @@ def validate_release_store_snapshot(snapshot: ReleaseStoreSnapshot) -> ReleaseSt
                 "last_verified_release_id must reference a PUBLISHED release lifecycle.",
                 code="LAST_VERIFIED_RELEASE_NOT_PUBLISHED",
             )
-        live = lv_lifecycle.deployment_record.live_verification_evidence
+        dep = lv_lifecycle.deployment_record
+        live = dep.live_verification_evidence
+        full_ev = dep.deployment_verification_evidence
         if (
-            not lv_lifecycle.deployment_record.deployment_identifier
+            not dep.deployment_identifier
+            or not dep.deployment_target
+            or not dep.target_commit_sha
             or live is None
+            or full_ev is None
+            or dep.verification_evidence_digest is None
+            or not dep.verifier_id
+            or not dep.verification_receipt_id
             or live.site_http_status != 200
             or live.cv_http_status != 200
             or live.cv_live_sha256 != lv_lifecycle.candidate_binding.cv_pdf_digest
         ):
             raise ReleaseError(
-                "last_verified_release_id lacks valid verified publication evidence.",
+                "last_verified_release_id lacks complete verified publication evidence.",
+                code="LAST_VERIFIED_RELEASE_UNVERIFIED",
+            )
+        lv_bnd = lv_lifecycle.candidate_binding
+        recomputed_ev_digest = compute_deployment_verification_digest(full_ev)
+        if (
+            dep.verification_evidence_digest != recomputed_ev_digest
+            or full_ev.release_id != lv_id
+            or full_ev.binding_digest != lv_lifecycle.binding_digest
+            or full_ev.expected_source_revision != lv_bnd.expected_portfolio_revision
+            or full_ev.expected_content_digest != lv_bnd.approved_content_digest
+            or full_ev.observed_content_digest != lv_bnd.approved_content_digest
+            or full_ev.expected_cv_sha256 != lv_bnd.cv_pdf_digest
+            or dict(sorted(full_ev.observed_artifact_digests.items()))
+            != dict(sorted(lv_bnd.public_asset_digests.items()))
+            or full_ev.deployment_target != dep.deployment_target
+            or full_ev.deployment_identifier != dep.deployment_identifier
+            or full_ev.target_commit_sha != dep.target_commit_sha
+            or full_ev.site_http_status != live.site_http_status
+            or full_ev.cv_http_status != live.cv_http_status
+            or full_ev.observed_cv_sha256 != live.cv_live_sha256
+            or full_ev.verified_at != live.verified_at
+            or full_ev.verifier_id != dep.verifier_id
+        ):
+            raise ReleaseError(
+                "last_verified_release_id verification evidence is inconsistent or tampered.",
+                code="LAST_VERIFIED_RELEASE_UNVERIFIED",
+            )
+        vr_env = validated.receipts.get(dep.verification_receipt_id)
+        if (
+            vr_env is None
+            or vr_env.purpose != "deployment_verification"
+            or vr_env.release_id != lv_id
+            or vr_env.payload_digest != dep.verification_evidence_digest
+        ):
+            raise ReleaseError(
+                "last_verified_release_id lacks valid persisted deployment_verification receipt.",
                 code="LAST_VERIFIED_RELEASE_UNVERIFIED",
             )
     return validated
+
+
+def validate_snapshot_transition(
+    current: ReleaseStoreSnapshot,
+    proposed: ReleaseStoreSnapshot,
+) -> None:
+    """Enforce append-only lifecycle history, immutability, and no fabricated publications."""
+    if proposed.updated_at < current.updated_at:
+        raise ReleaseError(
+            "Proposed release store snapshot timestamp regresses.",
+            code="RELEASE_STORE_TIMESTAMP_REGRESSION",
+        )
+
+    for rel_id, old_lc in current.lifecycles.items():
+        new_lc = proposed.lifecycles.get(rel_id)
+        if new_lc is None:
+            raise ReleaseError(
+                f"Cannot delete existing release lifecycle '{rel_id}'.",
+                code="RELEASE_LIFECYCLE_DELETED",
+            )
+        if (
+            new_lc.release_id != old_lc.release_id
+            or new_lc.created_at != old_lc.created_at
+            or new_lc.candidate_binding != old_lc.candidate_binding
+            or new_lc.binding_digest != old_lc.binding_digest
+        ):
+            raise ReleaseError(
+                f"Immutable fields of lifecycle '{rel_id}' cannot be modified.",
+                code="RELEASE_LIFECYCLE_IMMUTABLE",
+            )
+        old_len = len(old_lc.audit_history)
+        if len(new_lc.audit_history) < old_len:
+            raise ReleaseError(
+                f"Audit history truncation detected for lifecycle '{rel_id}'.",
+                code="RELEASE_AUDIT_TRUNCATED",
+            )
+        if new_lc.audit_history[:old_len] != old_lc.audit_history:
+            raise ReleaseError(
+                f"Historical audit entries modified or reordered for lifecycle '{rel_id}'.",
+                code="RELEASE_AUDIT_REWRITTEN",
+            )
+        for ev_id, ev_dig in old_lc.processed_event_digests.items():
+            if new_lc.processed_event_digests.get(ev_id) != ev_dig:
+                raise ReleaseError(
+                    f"Processed event digest altered or removed for '{rel_id}:{ev_id}'.",
+                    code="RELEASE_AUDIT_REWRITTEN",
+                )
+        for appended in new_lc.audit_history[old_len:]:
+            if appended.event is None:
+                raise ReleaseError(
+                    f"Newly appended audit entry in '{rel_id}' lacks canonical event payload.",
+                    code="RELEASE_AUDIT_EVENT_MISSING",
+                )
+        expected_rev = old_lc.revision + (len(new_lc.audit_history) - old_len)
+        if new_lc.revision != expected_rev:
+            raise ReleaseError(
+                f"Lifecycle '{rel_id}' revision does not match appended audit entries.",
+                code="RELEASE_STORE_REVISION_INVALID",
+            )
+        if len(new_lc.audit_history) == old_len and new_lc != old_lc:
+            raise ReleaseError(
+                f"Lifecycle '{rel_id}' mutated without a recorded state transition.",
+                code="RELEASE_LIFECYCLE_IMMUTABLE",
+            )
+        old_dep = old_lc.deployment_record
+        new_dep = new_lc.deployment_record
+        if (
+            (
+                old_dep.deployment_target is not None
+                and new_dep.deployment_target != old_dep.deployment_target
+            )
+            or (
+                old_dep.deployment_identifier is not None
+                and new_dep.deployment_identifier != old_dep.deployment_identifier
+            )
+            or (
+                old_dep.target_commit_sha is not None
+                and new_dep.target_commit_sha != old_dep.target_commit_sha
+            )
+        ):
+            raise ReleaseError(
+                f"Established deployment metadata modified for lifecycle '{rel_id}'.",
+                code="DEPLOYMENT_METADATA_IMMUTABLE",
+            )
+
+    for rel_id, new_lc in proposed.lifecycles.items():
+        if rel_id not in current.lifecycles and new_lc.state in {
+            ReleaseState.PUBLISHED,
+            ReleaseState.RESTORED,
+        }:
+            raise ReleaseError(
+                f"Cannot insert preconstructed '{new_lc.state.value}' lifecycle '{rel_id}'.",
+                code="RELEASE_STORE_FABRICATED_LIFECYCLE",
+            )
+
+    for rcpt_id, old_env in current.receipts.items():
+        new_env = proposed.receipts.get(rcpt_id)
+        if new_env is None or new_env != old_env:
+            raise ReleaseError(
+                f"Existing signed receipt '{rcpt_id}' cannot be deleted or replaced.",
+                code="RELEASE_RECEIPT_IMMUTABLE",
+            )
+
+    for appr_id, old_appr in current.approvals.items():
+        new_appr = proposed.approvals.get(appr_id)
+        if new_appr is None or new_appr != old_appr:
+            raise ReleaseError(
+                f"Existing approval record '{appr_id}' cannot be deleted or replaced.",
+                code="RELEASE_APPROVAL_IMMUTABLE",
+            )
+
+    for man_id, old_man in current.manifests.items():
+        new_man = proposed.manifests.get(man_id)
+        if new_man is None or new_man != old_man:
+            raise ReleaseError(
+                f"Existing release manifest '{man_id}' cannot be deleted or replaced.",
+                code="RELEASE_MANIFEST_IMMUTABLE",
+            )
+
+    if proposed.last_verified_release_id != current.last_verified_release_id:
+        lv_id = proposed.last_verified_release_id
+        if lv_id is None:
+            raise ReleaseError(
+                "Cannot clear established last_verified_release_id.",
+                code="LAST_VERIFIED_POINTER_PROTECTED",
+            )
+        prior_lc = current.lifecycles.get(lv_id)
+        if prior_lc is None or prior_lc.state != ReleaseState.VERIFYING:
+            raise ReleaseError(
+                "last_verified_release_id may only advance from a stored VERIFYING lifecycle.",
+                code="RELEASE_PUBLICATION_BYPASS_REJECTED",
+            )
 
 
 def commit_published_release(
@@ -310,9 +506,10 @@ def commit_published_release(
     release_id: str,
     published_lifecycle: ReleaseLifecycleRecord,
     manifest: ReleaseManifestV2,
+    verification_receipt: AuthenticatedReceiptEnvelope,
     updated_at: UtcDatetime,
 ) -> ReleaseStoreSnapshot:
-    """Atomically record a verified PUBLISHED release and advance last_verified_release_id."""
+    """Atomically advance last_verified_release_id from a stored VERIFYING lifecycle."""
     current = storage.load_snapshot()
     if expected_store_revision != current.revision:
         raise StaleRevisionError(
@@ -329,10 +526,18 @@ def commit_published_release(
             "Only a verified PUBLISHED lifecycle may advance last_verified_release_id.",
             code="LAST_VERIFIED_RELEASE_NOT_PUBLISHED",
         )
+    predecessor = current.lifecycles.get(release_id)
+    if predecessor is None or predecessor.state != ReleaseState.VERIFYING:
+        raise ReleaseError(
+            "Publication requires an existing VERIFYING predecessor lifecycle in storage.",
+            code="RELEASE_PUBLICATION_BYPASS_REJECTED",
+        )
     new_lifecycles = dict(current.lifecycles)
     new_lifecycles[release_id] = published_lifecycle
     new_manifests = dict(current.manifests)
     new_manifests[release_id] = manifest
+    new_receipts = dict(current.receipts)
+    new_receipts[verification_receipt.receipt_id] = verification_receipt
     next_pending = None if current.pending_release_id == release_id else current.pending_release_id
     next_snapshot = build_release_store_snapshot(
         revision=current.revision + 1,
@@ -344,7 +549,7 @@ def commit_published_release(
         manifests=new_manifests,
         lifecycles=new_lifecycles,
         approvals=dict(current.approvals),
-        receipts=dict(current.receipts),
+        receipts=new_receipts,
     )
     return storage.commit_snapshot(next_snapshot, expected_revision=expected_store_revision)
 
@@ -395,6 +600,7 @@ class InMemoryReleaseStorage:
                 "Committed snapshot revision must increment by exactly 1.",
                 code="RELEASE_STORE_REVISION_INVALID",
             )
+        validate_snapshot_transition(current, validated)
         self._raw = validated.model_dump_json()
         return self.load_snapshot()
 
@@ -473,6 +679,7 @@ class FileReleaseStorage:
                     "Committed snapshot revision must increment by exactly 1.",
                     code="RELEASE_STORE_REVISION_INVALID",
                 )
+            validate_snapshot_transition(current, validated)
             self._atomic_write(validated.model_dump_json())
             return validated
         finally:

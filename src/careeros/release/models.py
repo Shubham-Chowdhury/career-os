@@ -144,6 +144,35 @@ class LiveVerificationEvidence(StrictBaseModel):
     cv_live_sha256: Sha256Digest
 
 
+class DeploymentVerificationEvidence(StrictBaseModel):
+    """Non-circular post-deployment verification evidence bound to candidate & target."""
+
+    release_id: Annotated[str, Field(pattern=_RELEASE_ID_PATTERN)]
+    binding_digest: Sha256Digest
+    expected_source_revision: NonEmptyStr = Field(max_length=128)
+    deployment_target: NonEmptyStr = Field(max_length=128)
+    target_commit_sha: NonEmptyStr = Field(max_length=128)
+    deployment_identifier: NonEmptyStr = Field(max_length=128)
+    expected_content_digest: Sha256Digest
+    observed_content_digest: Sha256Digest
+    expected_cv_sha256: Sha256Digest
+    observed_cv_sha256: Sha256Digest
+    observed_artifact_digests: dict[StrictStr, Sha256Digest] = Field(default_factory=dict)
+    site_http_status: StrictInt = Field(ge=100, le=599)
+    cv_http_status: StrictInt = Field(ge=100, le=599)
+    verified_at: UtcDatetime
+    evidence_classification: Literal["synthetic", "hosted_ci", "production"] = "synthetic"
+    verifier_id: NonEmptyStr = Field(max_length=128)
+
+
+def compute_deployment_verification_digest(
+    evidence: DeploymentVerificationEvidence,
+) -> Sha256Digest:
+    """Compute canonical SHA-256 digest of DeploymentVerificationEvidence."""
+    payload = evidence.model_dump(mode="json", warnings="error")
+    return sha256_bytes(canonical_release_json(payload))
+
+
 class CandidateApprovalBinding(StrictBaseModel):
     """Immutable candidate approval binding separated from mutable deployment records."""
 
@@ -173,11 +202,20 @@ def compute_candidate_binding_digest(binding: CandidateApprovalBinding) -> Sha25
 
 
 class DeploymentRecord(StrictBaseModel):
-    """Mutable deployment/verification execution state stored separately from approval binding."""
+    """Deployment/verification execution state stored separately from approval binding."""
 
+    deployment_target: StrictStr | None = Field(default=None, max_length=128)
     deployment_identifier: StrictStr | None = Field(default=None, max_length=128)
     target_commit_sha: StrictStr | None = Field(default=None, max_length=128)
     live_verification_evidence: LiveVerificationEvidence | None = None
+    deployment_verification_evidence: DeploymentVerificationEvidence | None = None
+    verification_evidence_digest: Sha256Digest | None = None
+    verifier_id: StrictStr | None = Field(default=None, max_length=128)
+    verification_evidence_classification: Literal["synthetic", "hosted_ci", "production"] | None = (
+        None
+    )
+    verification_receipt_id: StrictStr | None = Field(default=None, max_length=128)
+    verified_at: UtcDatetime | None = None
     updated_at: UtcDatetime | None = None
 
 

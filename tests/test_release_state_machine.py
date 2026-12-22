@@ -12,23 +12,30 @@ from careeros.release.models import (
     PERMITTED_TRANSITIONS,
     TERMINAL_STATES,
     CandidateApprovalBinding,
+    DeploymentVerificationEvidence,
     LiveVerificationEvidence,
     ReleaseManifestV2,
     ReleaseState,
     compute_candidate_binding_digest,
+    compute_deployment_verification_digest,
     compute_manifest_digest,
 )
 from careeros.release.receipts import HmacReceiptAuthority, SigningKeyPolicy
 from careeros.release.state_machine import (
     AuthenticatedTransitionToken,
+    RecoveryPayloadContext,
     RecoveryVerificationContext,
     ReleaseTransitionEvent,
+    compute_event_payload_digest,
+    compute_recovery_payload_digest,
     create_draft_release,
     transition_release_state,
 )
 from careeros.release.verification import (
-    DeploymentVerificationEvidence,
+    RecoveryVerificationEvidence,
     SyntheticDeploymentVerifier,
+    SyntheticRecoveryVerifier,
+    compute_recovery_verification_digest,
 )
 
 _T0 = datetime(2026, 12, 22, 1, 0, tzinfo=UTC)
@@ -45,11 +52,27 @@ _AUTH = HmacReceiptAuthority(
             key_id="k1",
             authorized_issuers=frozenset({_ISSUER}),
             authorized_purposes=frozenset(
-                {"qa_execution", "release_approval", "deployment_authorization"}
+                {
+                    "qa_execution",
+                    "release_approval",
+                    "deployment_authorization",
+                    "deployment_verification",
+                    "recovery_verification",
+                }
             ),
         )
     },
 )
+
+
+class _AllowPriorAuth:
+    def is_prior_content_authorized(
+        self,
+        *,
+        prior_release_id: str,
+        prior_binding: CandidateApprovalBinding,
+    ) -> bool:
+        return prior_release_id == prior_binding.release_id
 
 
 def _binding(*, release_id: str = "rel_20261222_001") -> CandidateApprovalBinding:
@@ -326,12 +349,27 @@ def test_state_machine_covers_all_13_states_and_happy_publish_path() -> None:
         evidence_classification="synthetic",
         verifier_id="synth_dep_verifier",
     )
+    dep_ev_digest = compute_deployment_verification_digest(dep_evidence)
+    vr_env = _AUTH.issue_receipt(
+        receipt_id="rcpt_vr_sm_001",
+        purpose="deployment_verification",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=rec.release_id,
+        payload_digest=dep_ev_digest,
+        evidence_classification="synthetic",
+        issued_at=t_pub,
+        expires_at=t_pub + timedelta(hours=1),
+    )
     rec = transition_release_state(
         rec,
         ev_pub,
+        receipt_authority=_AUTH,
+        expected_issuer_id=_ISSUER,
         trusted_evaluation_time=t_pub,
         deployment_verification_evidence=dep_evidence,
         deployment_verifier=SyntheticDeploymentVerifier(verifier_id="synth_dep_verifier"),
+        verification_receipt_envelope=vr_env,
         expected_deployment_target="portfolio_synth",
         allow_synthetic_deployment_evidence=True,
     )
@@ -589,6 +627,7 @@ def test_rollback_manual_recovery_and_prior_release_integrity() -> None:
                 actor="owner",
                 reason="stale",
             ),
+            trusted_evaluation_time=_T0,
             recovery_context=RecoveryVerificationContext(
                 operator="owner",
                 incident_reference="inc_001",
@@ -602,27 +641,91 @@ def test_rollback_manual_recovery_and_prior_release_integrity() -> None:
     assert exc_stale.value.code == "RECOVERY_VERIFICATION_STALE"
 
     # Valid manual recovery succeeds
+    prior_bnd = _binding(release_id=prior.release_id).model_copy(
+        update={
+            "previous_release_id": None,
+            "expected_portfolio_revision": prior.expected_portfolio_revision,
+        }
+    )
+    t_rec = _T0 + timedelta(seconds=6)
+    rec_ev_ok = RecoveryVerificationEvidence(
+        failing_release_id=rec.release_id,
+        prior_release_id=prior.release_id,
+        prior_binding_digest=compute_candidate_binding_digest(prior_bnd),
+        prior_manifest_digest=prior.manifest_digest or _SHA_A,
+        incident_reference="inc_001",
+        deployment_target="portfolio_synth",
+        target_commit_sha="prior_commit_001",
+        deployment_identifier="dep_000",
+        observed_content_digest=prior.approved_content_digest,
+        observed_cv_sha256=prior.cv_pdf_digest or _SHA_C,
+        observed_artifact_digests=dict(prior.public_asset_digests),
+        site_http_status=200,
+        cv_http_status=200,
+        verified_at=t_rec,
+        evidence_classification="synthetic",
+        verifier_id="synth_rec_verifier",
+    )
+    ev_rec_ok = ReleaseTransitionEvent(
+        event_id="e6_ok",
+        release_id=rec.release_id,
+        expected_revision=6,
+        from_state=ReleaseState.RECOVERY_REQUIRED,
+        to_state=ReleaseState.RESTORED,
+        occurred_at=t_rec,
+        actor="owner",
+        reason="manual restore verified",
+    )
+    rec_payload_dig = compute_recovery_payload_digest(
+        RecoveryPayloadContext(
+            failing_release_id=rec.release_id,
+            prior_release_id=prior.release_id,
+            prior_binding_digest=compute_candidate_binding_digest(prior_bnd),
+            prior_manifest_digest=prior.manifest_digest or _SHA_A,
+            recovery_evidence_digest=compute_recovery_verification_digest(rec_ev_ok),
+            event_digest=compute_event_payload_digest(ev_rec_ok),
+            expected_lifecycle_revision=rec.revision,
+            incident_reference="inc_001",
+            deployment_target="portfolio_synth",
+            deployment_identifier="dep_000",
+            target_commit_sha="prior_commit_001",
+        )
+    )
+    rec_env_ok = _AUTH.issue_receipt(
+        receipt_id="rcpt_rec_sm_001",
+        purpose="recovery_verification",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=rec.release_id,
+        payload_digest=rec_payload_dig,
+        evidence_classification="synthetic",
+        issued_at=t_rec,
+        expires_at=t_rec + timedelta(hours=1),
+    )
     rec = transition_release_state(
         rec,
-        ReleaseTransitionEvent(
-            event_id="e6_ok",
-            release_id=rec.release_id,
-            expected_revision=6,
-            from_state=ReleaseState.RECOVERY_REQUIRED,
-            to_state=ReleaseState.RESTORED,
-            occurred_at=_T0 + timedelta(seconds=6),
-            actor="owner",
-            reason="manual restore verified",
-        ),
+        ev_rec_ok,
+        receipt_authority=_AUTH,
+        expected_issuer_id=_ISSUER,
+        trusted_evaluation_time=t_rec,
         recovery_context=RecoveryVerificationContext(
             operator="owner",
             incident_reference="inc_001",
             prior_release_id=prior.release_id,
             prior_manifest=prior,
+            prior_binding=prior_bnd,
             prior_content_still_public_authorized=True,
-            live_verification_evidence=_live_ok(_T0 + timedelta(seconds=6)),
-            evaluation_time=_T0 + timedelta(seconds=6),
+            live_verification_evidence=_live_ok(t_rec),
+            evaluation_time=t_rec,
+            deployment_target="portfolio_synth",
+            target_commit_sha="prior_commit_001",
+            deployment_identifier="dep_000",
+            recovery_verification_evidence=rec_ev_ok,
+            recovery_receipt_envelope=rec_env_ok,
         ),
+        recovery_verifier=SyntheticRecoveryVerifier(verifier_id="synth_rec_verifier"),
+        prior_content_auth=_AllowPriorAuth(),
+        allow_synthetic_deployment_evidence=True,
     )
     assert rec.state == ReleaseState.RESTORED
 

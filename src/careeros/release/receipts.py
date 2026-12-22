@@ -33,6 +33,7 @@ ReceiptPurpose = Literal[
     "qa_execution",
     "release_approval",
     "deployment_authorization",
+    "deployment_verification",
     "recovery_verification",
 ]
 

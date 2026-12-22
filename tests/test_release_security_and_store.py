@@ -33,10 +33,12 @@ from careeros.release.approval import (
 )
 from careeros.release.models import (
     CandidateApprovalBinding,
+    DeploymentVerificationEvidence,
     LiveVerificationEvidence,
     ReleaseManifestV2,
     ReleaseState,
     compute_candidate_binding_digest,
+    compute_deployment_verification_digest,
     compute_manifest_digest,
     validate_asset_path_map,
     validate_safe_public_asset_path,
@@ -44,6 +46,7 @@ from careeros.release.models import (
     verify_manifest_integrity,
 )
 from careeros.release.receipts import (
+    AuthenticatedReceiptEnvelope,
     HmacReceiptAuthority,
     HmacReceiptVerifierAdapter,
     SigningKeyPolicy,
@@ -61,10 +64,7 @@ from careeros.release.store import (
     build_release_store_snapshot,
     validate_release_store_snapshot,
 )
-from careeros.release.verification import (
-    DeploymentVerificationEvidence,
-    SyntheticDeploymentVerifier,
-)
+from careeros.release.verification import SyntheticDeploymentVerifier
 
 _T0 = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
 _CV_BYTES = b"%PDF-1.4\n%%EOF\n"
@@ -87,7 +87,13 @@ def _auth() -> HmacReceiptAuthority:
                 key_id="k1",
                 authorized_issuers=frozenset({_ISSUER}),
                 authorized_purposes=frozenset(
-                    {"qa_execution", "release_approval", "deployment_authorization"}
+                    {
+                        "qa_execution",
+                        "release_approval",
+                        "deployment_authorization",
+                        "deployment_verification",
+                        "recovery_verification",
+                    }
                 ),
             )
         },
@@ -219,8 +225,10 @@ def _manifest(binding: CandidateApprovalBinding) -> ReleaseManifestV2:
     return base.model_copy(update={"manifest_digest": compute_manifest_digest(base)})
 
 
-def _published_lifecycle(binding: CandidateApprovalBinding) -> ReleaseLifecycleRecord:
-    """Build a valid synthetic PUBLISHED lifecycle for store fixtures."""
+def _published_lifecycle(
+    binding: CandidateApprovalBinding,
+) -> tuple[ReleaseLifecycleRecord, AuthenticatedReceiptEnvelope]:
+    """Build a valid synthetic PUBLISHED lifecycle + verification receipt for store fixtures."""
     auth = _auth()
     b_digest = compute_candidate_binding_digest(binding)
     rec = create_draft_release(candidate_binding=binding, created_at=_T0)
@@ -355,7 +363,18 @@ def _published_lifecycle(binding: CandidateApprovalBinding) -> ReleaseLifecycleR
         evidence_classification="synthetic",
         verifier_id="synth_v1",
     )
-    return transition_release_state(
+    vr_env = auth.issue_receipt(
+        receipt_id="rcpt_pub_vr",
+        purpose="deployment_verification",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=binding.release_id,
+        payload_digest=compute_deployment_verification_digest(dep_ev),
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    pub_rec = transition_release_state(
         rec,
         ReleaseTransitionEvent(
             event_id="pub_e6",
@@ -373,12 +392,16 @@ def _published_lifecycle(binding: CandidateApprovalBinding) -> ReleaseLifecycleR
                 cv_live_sha256=binding.cv_pdf_digest,
             ),
         ),
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
         trusted_evaluation_time=_T0,
         deployment_verification_evidence=dep_ev,
         deployment_verifier=SyntheticDeploymentVerifier(verifier_id="synth_v1"),
+        verification_receipt_envelope=vr_env,
         expected_deployment_target="portfolio_synth",
         allow_synthetic_deployment_evidence=True,
     )
+    return pub_rec, vr_env
 
 
 def test_group_a_b_receipt_auth_and_end_to_end_authorization() -> None:
@@ -662,7 +685,7 @@ def test_group_e_durable_release_persistence_and_file_adapter(tmp_path: Path) ->
     qa_rep, _, _ = _qa_bundle()
     binding = _binding(qa_rep)
     manifest = _manifest(binding)
-    lifecycle = _published_lifecycle(binding)
+    lifecycle, vr_env = _published_lifecycle(binding)
 
     snap0 = build_release_store_snapshot(
         revision=0,
@@ -671,6 +694,7 @@ def test_group_e_durable_release_persistence_and_file_adapter(tmp_path: Path) ->
         last_verified_release_id=manifest.release_id,
         manifests={manifest.release_id: manifest},
         lifecycles={lifecycle.release_id: lifecycle},
+        receipts={vr_env.receipt_id: vr_env},
     )
     mem = InMemoryReleaseStorage(snap0)
     assert mem.load_snapshot() == snap0
@@ -683,6 +707,7 @@ def test_group_e_durable_release_persistence_and_file_adapter(tmp_path: Path) ->
         last_verified_release_id=manifest.release_id,
         manifests={manifest.release_id: manifest},
         lifecycles={lifecycle.release_id: lifecycle},
+        receipts={vr_env.receipt_id: vr_env},
     )
     with pytest.raises(StaleRevisionError):
         mem.commit_snapshot(snap1, expected_revision=99)
@@ -875,7 +900,7 @@ def test_store_invalid_state_cas_and_atomic_write_cleanup(
     qa_rep, _, _ = _qa_bundle()
     binding = _binding(qa_rep)
     manifest = _manifest(binding)
-    lifecycle = _published_lifecycle(binding)
+    lifecycle, vr_env = _published_lifecycle(binding)
     snap0 = build_release_store_snapshot(
         revision=0,
         updated_at=_T0,
@@ -883,6 +908,7 @@ def test_store_invalid_state_cas_and_atomic_write_cleanup(
         last_verified_release_id=manifest.release_id,
         manifests={manifest.release_id: manifest},
         lifecycles={lifecycle.release_id: lifecycle},
+        receipts={vr_env.receipt_id: vr_env},
     )
 
     with pytest.raises(ReleaseError) as exc_schema:
@@ -922,6 +948,7 @@ def test_store_invalid_state_cas_and_atomic_write_cleanup(
         last_verified_release_id=manifest.release_id,
         manifests={manifest.release_id: manifest},
         lifecycles={lifecycle.release_id: lifecycle},
+        receipts={vr_env.receipt_id: vr_env},
     )
     with pytest.raises(StaleRevisionError):
         fs.commit_snapshot(snap1, expected_revision=99)

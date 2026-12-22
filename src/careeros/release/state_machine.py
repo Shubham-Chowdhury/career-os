@@ -16,11 +16,13 @@ from careeros.release.models import (
     TERMINAL_STATES,
     CandidateApprovalBinding,
     DeploymentRecord,
+    DeploymentVerificationEvidence,
     LiveVerificationEvidence,
     ReleaseManifestV2,
     ReleaseState,
     canonical_release_json,
     compute_candidate_binding_digest,
+    compute_deployment_verification_digest,
     sha256_bytes,
     verify_manifest_integrity,
 )
@@ -30,10 +32,37 @@ from careeros.release.receipts import (
     HmacReceiptAuthority,
 )
 from careeros.release.verification import (
-    DeploymentVerificationEvidence,
     DeploymentVerifierProtocol,
+    RecoveryVerificationEvidence,
+    RecoveryVerifierProtocol,
+    compute_recovery_verification_digest,
     verify_deployment_evidence,
+    verify_recovery_evidence,
 )
+
+
+class ReleaseTransitionEvent(StrictBaseModel):
+    """Typed, revision-checked release state transition event."""
+
+    event_id: NonEmptyStr = Field(max_length=128)
+    release_id: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")]
+    expected_revision: StrictInt = Field(ge=0)
+    from_state: ReleaseState
+    to_state: ReleaseState
+    occurred_at: UtcDatetime
+    actor: NonEmptyStr = Field(max_length=128)
+    reason: NonEmptyStr = Field(max_length=300)
+    superseded_by: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")] | None = None
+    deployment_target: StrictStr | None = Field(default=None, max_length=128)
+    deployment_identifier: StrictStr | None = Field(default=None, max_length=128)
+    target_commit_sha: StrictStr | None = Field(default=None, max_length=128)
+    live_verification_evidence: LiveVerificationEvidence | None = None
+
+
+def compute_event_payload_digest(event: ReleaseTransitionEvent) -> Sha256Digest:
+    """Compute canonical SHA-256 digest of a transition event payload."""
+    payload = event.model_dump(mode="json", warnings="error")
+    return sha256_bytes(canonical_release_json(payload))
 
 
 class ReleaseAuditEntry(StrictBaseModel):
@@ -48,6 +77,7 @@ class ReleaseAuditEntry(StrictBaseModel):
     actor: NonEmptyStr = Field(max_length=128)
     reason: NonEmptyStr = Field(max_length=300)
     revision_after: StrictInt = Field(ge=1)
+    event: ReleaseTransitionEvent | None = None
 
 
 class AuthenticatedTransitionToken(StrictBaseModel):
@@ -59,6 +89,28 @@ class AuthenticatedTransitionToken(StrictBaseModel):
     expected_payload_digest: Sha256Digest | None = None
     authority_mode: Literal["simulation", "production"] = "simulation"
     receipt_envelope: AuthenticatedReceiptEnvelope
+
+
+class RecoveryPayloadContext(StrictBaseModel):
+    """Canonical payload signed inside `recovery_verification` receipts (`REL-P03`)."""
+
+    failing_release_id: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")]
+    prior_release_id: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")]
+    prior_binding_digest: Sha256Digest
+    prior_manifest_digest: Sha256Digest
+    recovery_evidence_digest: Sha256Digest
+    event_digest: Sha256Digest
+    expected_lifecycle_revision: StrictInt = Field(ge=0)
+    incident_reference: NonEmptyStr = Field(max_length=128)
+    deployment_target: NonEmptyStr = Field(max_length=128)
+    deployment_identifier: NonEmptyStr = Field(max_length=128)
+    target_commit_sha: NonEmptyStr = Field(max_length=128)
+
+
+def compute_recovery_payload_digest(context: RecoveryPayloadContext) -> Sha256Digest:
+    """Compute canonical SHA-256 digest of a RecoveryPayloadContext."""
+    payload = context.model_dump(mode="json", warnings="error")
+    return sha256_bytes(canonical_release_json(payload))
 
 
 class PriorContentAuthorizationProtocol(Protocol):
@@ -79,6 +131,7 @@ class RecoveryVerificationContext(StrictBaseModel):
     incident_reference: NonEmptyStr = Field(max_length=128)
     prior_release_id: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")]
     prior_manifest: ReleaseManifestV2
+    prior_binding: CandidateApprovalBinding | None = None
     prior_content_still_public_authorized: StrictBool
     live_verification_evidence: LiveVerificationEvidence
     evaluation_time: UtcDatetime
@@ -90,29 +143,8 @@ class RecoveryVerificationContext(StrictBaseModel):
     restored_artifact_digests: dict[StrictStr, Sha256Digest] | None = None
     evidence_classification: Literal["synthetic", "hosted_ci", "production"] = "synthetic"
     verifier_id: StrictStr | None = Field(default=None, max_length=128)
-
-
-class ReleaseTransitionEvent(StrictBaseModel):
-    """Typed, revision-checked release state transition event."""
-
-    event_id: NonEmptyStr = Field(max_length=128)
-    release_id: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")]
-    expected_revision: StrictInt = Field(ge=0)
-    from_state: ReleaseState
-    to_state: ReleaseState
-    occurred_at: UtcDatetime
-    actor: NonEmptyStr = Field(max_length=128)
-    reason: NonEmptyStr = Field(max_length=300)
-    superseded_by: Annotated[str, Field(pattern=r"^rel_[a-zA-Z0-9_-]{3,64}$")] | None = None
-    deployment_identifier: StrictStr | None = Field(default=None, max_length=128)
-    target_commit_sha: StrictStr | None = Field(default=None, max_length=128)
-    live_verification_evidence: LiveVerificationEvidence | None = None
-
-
-def compute_event_payload_digest(event: ReleaseTransitionEvent) -> Sha256Digest:
-    """Compute canonical SHA-256 digest of a transition event payload."""
-    payload = event.model_dump(mode="json", warnings="error")
-    return sha256_bytes(canonical_release_json(payload))
+    recovery_verification_evidence: RecoveryVerificationEvidence | None = None
+    recovery_receipt_envelope: AuthenticatedReceiptEnvelope | None = None
 
 
 class ReleaseLifecycleRecord(StrictBaseModel):
@@ -173,7 +205,19 @@ def _revalidate_record(record: ReleaseLifecycleRecord) -> ReleaseLifecycleRecord
     return validated
 
 
-def _validate_recovery_context(ctx: RecoveryVerificationContext | None) -> LiveVerificationEvidence:
+def _validate_recovery_context(
+    ctx: RecoveryVerificationContext | None,
+    *,
+    failing_record: ReleaseLifecycleRecord,
+    event_digest: Sha256Digest,
+    recovery_verifier: RecoveryVerifierProtocol | None,
+    prior_content_auth: PriorContentAuthorizationProtocol | None,
+    receipt_authority: HmacReceiptAuthority | None,
+    expected_issuer_id: str | None,
+    trusted_evaluation_time: datetime | None,
+    allow_synthetic: bool,
+    max_clock_skew_seconds: int,
+) -> LiveVerificationEvidence:
     if ctx is None:
         raise ReleaseError(
             "Transition to RESTORED requires explicit RecoveryVerificationContext.",
@@ -195,9 +239,9 @@ def _validate_recovery_context(ctx: RecoveryVerificationContext | None) -> LiveV
             "Prior release ID does not match prior manifest release_id.",
             code="PRIOR_RELEASE_ID_MISMATCH",
         )
-    if ctx.prior_manifest.cv_pdf_digest is None:
+    if ctx.prior_manifest.cv_pdf_digest is None or ctx.prior_manifest.manifest_digest is None:
         raise ReleaseError(
-            "Prior working release manifest lacks cv_pdf_digest.",
+            "Prior working release manifest lacks cv_pdf_digest or manifest_digest.",
             code="PRIOR_CV_DIGEST_MISSING",
         )
     live = ctx.live_verification_evidence
@@ -211,7 +255,16 @@ def _validate_recovery_context(ctx: RecoveryVerificationContext | None) -> LiveV
             "Live restored CV digest does not match prior working release manifest.",
             code="PRIOR_CV_DIGEST_MISMATCH",
         )
-    elapsed = (ctx.evaluation_time - live.verified_at).total_seconds()
+    if (
+        trusted_evaluation_time is None
+        or trusted_evaluation_time.tzinfo is None
+        or trusted_evaluation_time.utcoffset() is None
+    ):
+        raise ReleaseError(
+            "Recovery requires timezone-aware trusted_evaluation_time.",
+            code="TRUSTED_EVALUATION_TIME_REQUIRED",
+        )
+    elapsed = (trusted_evaluation_time - live.verified_at).total_seconds()
     if elapsed < 0 or elapsed > ctx.max_verification_age_hours * 3600:
         raise ReleaseError(
             "Recovery live verification evidence is stale or future-dated.",
@@ -232,6 +285,105 @@ def _validate_recovery_context(ctx: RecoveryVerificationContext | None) -> LiveV
             "Restored artifact inventory does not match prior working release.",
             code="PRIOR_ARTIFACT_INVENTORY_MISMATCH",
         )
+
+    # REL-P03: Mandatory independent authorization & authenticated recovery evidence.
+    if ctx.prior_binding is None:
+        raise ReleaseError(
+            "Recovery requires prior candidate approval binding.",
+            code="PRIOR_BINDING_REQUIRED",
+        )
+    if prior_content_auth is None:
+        raise ReleaseError(
+            "Independent prior content authorization verifier is required.",
+            code="PRIOR_CONTENT_AUTH_VERIFIER_REQUIRED",
+        )
+    try:
+        still_auth = prior_content_auth.is_prior_content_authorized(
+            prior_release_id=ctx.prior_release_id,
+            prior_binding=ctx.prior_binding,
+        )
+    except Exception as exc:
+        raise ReleaseError(
+            "Prior content authorization check failed.",
+            code="PRIOR_CONTENT_AUTH_ERROR",
+        ) from exc
+    if not still_auth:
+        raise ReleaseError(
+            "Prior release content is revoked or no longer public-approved.",
+            code="PRIOR_CONTENT_REVOKED",
+        )
+
+    rec_ev = ctx.recovery_verification_evidence
+    eval_clock = trusted_evaluation_time
+    ok_rec, rec_errs = verify_recovery_evidence(
+        rec_ev,
+        expected_failing_release_id=failing_record.release_id,
+        expected_prior_binding=ctx.prior_binding,
+        expected_prior_manifest_digest=ctx.prior_manifest.manifest_digest,
+        expected_deployment_target=ctx.deployment_target,
+        expected_deployment_identifier=ctx.deployment_identifier,
+        expected_target_commit_sha=ctx.target_commit_sha,
+        verifier=recovery_verifier,
+        evaluation_time=eval_clock,
+        allow_synthetic=allow_synthetic,
+        max_verification_age_hours=ctx.max_verification_age_hours,
+        max_clock_skew_seconds=max_clock_skew_seconds,
+    )
+    if not ok_rec or rec_ev is None:
+        raise ReleaseError(
+            f"Recovery verification evidence rejected: {', '.join(rec_errs)}.",
+            code="RECOVERY_EVIDENCE_INVALID",
+        )
+    if (
+        rec_ev.site_http_status != live.site_http_status
+        or rec_ev.cv_http_status != live.cv_http_status
+        or rec_ev.observed_cv_sha256 != live.cv_live_sha256
+        or rec_ev.verified_at != live.verified_at
+    ):
+        raise ReleaseError(
+            "Recovery live verification projection contradicts full recovery evidence.",
+            code="RECOVERY_EVIDENCE_CONTRADICTION",
+        )
+    if receipt_authority is None or not expected_issuer_id:
+        raise ReleaseError(
+            "Trusted receipt_authority and expected_issuer_id are required for recovery.",
+            code="RECOVERY_RECEIPT_VERIFIER_REQUIRED",
+        )
+    if ctx.recovery_receipt_envelope is None:
+        raise ReleaseError(
+            "Recovery requires authenticated recovery_verification receipt envelope.",
+            code="RECOVERY_RECEIPT_REQUIRED",
+        )
+    expected_payload = compute_recovery_payload_digest(
+        RecoveryPayloadContext(
+            failing_release_id=failing_record.release_id,
+            prior_release_id=ctx.prior_release_id,
+            prior_binding_digest=compute_candidate_binding_digest(ctx.prior_binding),
+            prior_manifest_digest=ctx.prior_manifest.manifest_digest,
+            recovery_evidence_digest=compute_recovery_verification_digest(rec_ev),
+            event_digest=event_digest,
+            expected_lifecycle_revision=failing_record.revision,
+            incident_reference=ctx.incident_reference,
+            deployment_target=rec_ev.deployment_target,
+            deployment_identifier=rec_ev.deployment_identifier,
+            target_commit_sha=rec_ev.target_commit_sha,
+        )
+    )
+    ok_env, env_errs = receipt_authority.verify_envelope(
+        ctx.recovery_receipt_envelope,
+        expected_purpose="recovery_verification",
+        expected_issuer_id=expected_issuer_id,
+        expected_release_id=failing_record.release_id,
+        expected_payload_digest=expected_payload,
+        evaluation_time=eval_clock,
+        allow_synthetic=allow_synthetic,
+        max_clock_skew_seconds=max_clock_skew_seconds,
+    )
+    if not ok_env:
+        raise ReleaseError(
+            f"Recovery receipt verification failed: {', '.join(env_errs)}.",
+            code="RECOVERY_RECEIPT_INVALID",
+        )
     return live
 
 
@@ -247,8 +399,11 @@ def transition_release_state(
     trusted_evaluation_time: datetime | None = None,
     max_clock_skew_seconds: int = 60,
     recovery_context: RecoveryVerificationContext | None = None,
+    recovery_verifier: RecoveryVerifierProtocol | None = None,
+    prior_content_auth: PriorContentAuthorizationProtocol | None = None,
     deployment_verification_evidence: DeploymentVerificationEvidence | None = None,
     deployment_verifier: DeploymentVerifierProtocol | None = None,
+    verification_receipt_envelope: AuthenticatedReceiptEnvelope | None = None,
     expected_deployment_target: str | None = None,
     allow_synthetic_deployment_evidence: bool = False,
 ) -> ReleaseLifecycleRecord:
@@ -439,10 +594,52 @@ def transition_release_state(
                 code="DEPLOYMENT_RECEIPT_INVALID",
             )
 
-    # FIX-005: Both ROLLING_BACK -> RESTORED and RECOVERY_REQUIRED -> RESTORED verify prior release.
+    # REL-P01: Protect established deployment metadata from silent overwrite on later transitions.
+    existing_dep = validated.deployment_record
+    if (
+        existing_dep.deployment_target is not None
+        and event.deployment_target is not None
+        and event.deployment_target != existing_dep.deployment_target
+    ):
+        raise ReleaseError(
+            "Cannot overwrite established deployment_target.",
+            code="DEPLOYMENT_METADATA_IMMUTABLE",
+        )
+    if (
+        existing_dep.deployment_identifier is not None
+        and event.deployment_identifier is not None
+        and event.deployment_identifier != existing_dep.deployment_identifier
+    ):
+        raise ReleaseError(
+            "Cannot overwrite established deployment_identifier.",
+            code="DEPLOYMENT_METADATA_IMMUTABLE",
+        )
+    if (
+        existing_dep.target_commit_sha is not None
+        and event.target_commit_sha is not None
+        and event.target_commit_sha != existing_dep.target_commit_sha
+    ):
+        raise ReleaseError(
+            "Cannot overwrite established target_commit_sha.",
+            code="DEPLOYMENT_METADATA_IMMUTABLE",
+        )
+
+    # REL-P03: Both ROLLING_BACK -> RESTORED and RECOVERY_REQUIRED -> RESTORED require
+    # independently authenticated recovery evidence and receipt.
     verified_recovery_live: LiveVerificationEvidence | None = None
     if event.to_state == ReleaseState.RESTORED:
-        verified_recovery_live = _validate_recovery_context(recovery_context)
+        verified_recovery_live = _validate_recovery_context(
+            recovery_context,
+            failing_record=validated,
+            event_digest=event_digest,
+            recovery_verifier=recovery_verifier,
+            prior_content_auth=prior_content_auth,
+            receipt_authority=receipt_authority,
+            expected_issuer_id=expected_issuer_id,
+            trusted_evaluation_time=trusted_evaluation_time,
+            allow_synthetic=allow_synthetic_deployment_evidence,
+            max_clock_skew_seconds=max_clock_skew_seconds,
+        )
 
     if event.to_state == ReleaseState.SUPERSEDED and not event.superseded_by:
         raise ReleaseError(
@@ -456,6 +653,9 @@ def transition_release_state(
             code="DEPLOYMENT_ID_REQUIRED",
         )
 
+    persisted_dep_ev: DeploymentVerificationEvidence | None = None
+    persisted_dep_ev_digest: Sha256Digest | None = None
+    persisted_receipt_id: str | None = None
     if event.to_state == ReleaseState.PUBLISHED:
         live = event.live_verification_evidence
         if live is None:
@@ -473,42 +673,109 @@ def transition_release_state(
                 "Live CV digest does not match immutable candidate binding.",
                 code="LIVE_CV_DIGEST_MISMATCH",
             )
-        if deployment_verification_evidence is not None or deployment_verifier is not None:
-            ok_dep, dep_errs = verify_deployment_evidence(
-                deployment_verification_evidence,
-                expected_binding=validated.candidate_binding,
-                expected_deployment_identifier=validated.deployment_record.deployment_identifier,
-                expected_target_commit_sha=validated.deployment_record.target_commit_sha,
-                expected_deployment_target=expected_deployment_target,
-                verifier=deployment_verifier,
-                evaluation_time=trusted_evaluation_time,
-                allow_synthetic=allow_synthetic_deployment_evidence,
-                max_clock_skew_seconds=max_clock_skew_seconds,
-            )
-            if not ok_dep:
-                raise ReleaseError(
-                    f"Deployment verification evidence rejected: {', '.join(dep_errs)}.",
-                    code="DEPLOYMENT_VERIFICATION_INVALID",
-                )
-        else:
+        if deployment_verification_evidence is None:
             raise ReleaseError(
                 "PUBLISHED transition requires authoritative deployment verification evidence.",
                 code="DEPLOYMENT_VERIFICATION_REQUIRED",
             )
+        eff_target = expected_deployment_target or existing_dep.deployment_target
+        ok_dep, dep_errs = verify_deployment_evidence(
+            deployment_verification_evidence,
+            expected_binding=validated.candidate_binding,
+            expected_deployment_identifier=existing_dep.deployment_identifier,
+            expected_target_commit_sha=existing_dep.target_commit_sha,
+            expected_deployment_target=eff_target,
+            verifier=deployment_verifier,
+            evaluation_time=trusted_evaluation_time,
+            allow_synthetic=allow_synthetic_deployment_evidence,
+            max_clock_skew_seconds=max_clock_skew_seconds,
+        )
+        if not ok_dep:
+            raise ReleaseError(
+                f"Deployment verification evidence rejected: {', '.join(dep_errs)}.",
+                code="DEPLOYMENT_VERIFICATION_INVALID",
+            )
+        if (
+            deployment_verification_evidence.site_http_status != live.site_http_status
+            or deployment_verification_evidence.cv_http_status != live.cv_http_status
+            or deployment_verification_evidence.observed_cv_sha256 != live.cv_live_sha256
+            or deployment_verification_evidence.verified_at != live.verified_at
+        ):
+            raise ReleaseError(
+                "Basic live verification projection contradicts full deployment evidence.",
+                code="LIVE_VERIFICATION_CONTRADICTION",
+            )
+        if receipt_authority is None or not expected_issuer_id:
+            raise ReleaseError(
+                "Trusted receipt_authority and expected_issuer_id are required for publication.",
+                code="VERIFICATION_RECEIPT_VERIFIER_REQUIRED",
+            )
+        if verification_receipt_envelope is None:
+            raise ReleaseError(
+                "PUBLISHED transition requires authenticated deployment_verification receipt.",
+                code="VERIFICATION_RECEIPT_REQUIRED",
+            )
+        assert trusted_evaluation_time is not None
+        dep_ev_digest = compute_deployment_verification_digest(deployment_verification_evidence)
+        ok_vr, vr_errs = receipt_authority.verify_envelope(
+            verification_receipt_envelope,
+            expected_purpose="deployment_verification",
+            expected_issuer_id=expected_issuer_id,
+            expected_release_id=validated.release_id,
+            expected_payload_digest=dep_ev_digest,
+            evaluation_time=trusted_evaluation_time,
+            allow_synthetic=allow_synthetic_deployment_evidence,
+            max_clock_skew_seconds=max_clock_skew_seconds,
+        )
+        if not ok_vr:
+            raise ReleaseError(
+                f"Deployment verification receipt invalid: {', '.join(vr_errs)}.",
+                code="VERIFICATION_RECEIPT_INVALID",
+            )
+        persisted_dep_ev = deployment_verification_evidence
+        persisted_dep_ev_digest = dep_ev_digest
+        persisted_receipt_id = verification_receipt_envelope.receipt_id
 
     next_rev = validated.revision + 1
-    new_deployment = validated.deployment_record.model_copy(
+    new_deployment = existing_dep.model_copy(
         update={
+            "deployment_target": (
+                existing_dep.deployment_target
+                or event.deployment_target
+                or (persisted_dep_ev.deployment_target if persisted_dep_ev is not None else None)
+            ),
             "deployment_identifier": (
-                event.deployment_identifier or validated.deployment_record.deployment_identifier
+                existing_dep.deployment_identifier or event.deployment_identifier
             ),
-            "target_commit_sha": (
-                event.target_commit_sha or validated.deployment_record.target_commit_sha
-            ),
+            "target_commit_sha": (existing_dep.target_commit_sha or event.target_commit_sha),
             "live_verification_evidence": (
                 verified_recovery_live
                 or event.live_verification_evidence
-                or validated.deployment_record.live_verification_evidence
+                or existing_dep.live_verification_evidence
+            ),
+            "deployment_verification_evidence": (
+                persisted_dep_ev or existing_dep.deployment_verification_evidence
+            ),
+            "verification_evidence_digest": (
+                persisted_dep_ev_digest or existing_dep.verification_evidence_digest
+            ),
+            "verifier_id": (
+                persisted_dep_ev.verifier_id
+                if persisted_dep_ev is not None
+                else existing_dep.verifier_id
+            ),
+            "verification_evidence_classification": (
+                persisted_dep_ev.evidence_classification
+                if persisted_dep_ev is not None
+                else existing_dep.verification_evidence_classification
+            ),
+            "verification_receipt_id": (
+                persisted_receipt_id or existing_dep.verification_receipt_id
+            ),
+            "verified_at": (
+                persisted_dep_ev.verified_at
+                if persisted_dep_ev is not None
+                else existing_dep.verified_at
             ),
             "updated_at": event.occurred_at,
         }
@@ -523,6 +790,7 @@ def transition_release_state(
         actor=event.actor,
         reason=event.reason,
         revision_after=next_rev,
+        event=event,
     )
     new_digests = dict(validated.processed_event_digests)
     new_digests[event.event_id] = event_digest
