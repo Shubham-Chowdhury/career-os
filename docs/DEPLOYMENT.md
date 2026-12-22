@@ -79,9 +79,10 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 
 ---
 
-## 4. Implementation Status (`T-702` — `Prompt 015-B3b1`)
+## 4. Implementation Status (`T-702` — `Prompt 015-B3b2`)
 
-- **Verified Baseline (`CI #94` at `9e651e4`, `runs/51087622074`, Job `157748909228`):** `SUCCESS` — `418 passed in 52.45s`, Ruff lint/format passed (`168` files), strict mypy zero issues (`168` source files), `31` locked packages verified, `96%` overall, `95.54%` aggregate protected (`approval.py` `93.56%`, `models.py` `95.11%`, `orchestrator.py` `93.84%`, `receipts.py` `100.00%`, `state_machine.py` `93.24%`, `store.py` `93.06%`, `verification.py` `100.00%`).
+- **Verified Baseline (`CI #94` at `9e651e4`, `runs/51087622074`, Job `157748909228`):** `SUCCESS` — `418 passed in 52.45s`, Ruff lint/format passed (`168` files), strict mypy zero issues (`168` source files), `31` locked packages verified, `96%` overall, `95.54%` aggregate protected.
+- **Latest Hosted Check (`CI #96` Attempt 2 at `8a8b2e8`, `runs/51123641822`, Job `157885488681`):** Ruff lint/format & strict mypy passed, `orchestrator.py` `100%`, `95.49%` aggregate protected; failed on `2` pytest cases and `state_machine.py` `89.50%`. **`Prompt 015-B3b2`** is **`IMPLEMENTED — AWAITING HOSTED CI #97`**.
 - **Hardening Status (`Prompt 015-B3b1`, `IMPLEMENTED — AWAITING HOSTED CI #96`; `CI #95` `runs/51119661991` failed on test typing, recovery matrix, & `orchestrator.py`/`state_machine.py` coverage):**
   - **`REL-P01` (`IMPLEMENTED — AWAITING HOSTED CI #96`):** `DeploymentRecord` persists `deployment_target`, full `DeploymentVerificationEvidence`, `verification_evidence_digest`, `verifier_id`, `verification_evidence_classification`, `verification_receipt_id`, and `verified_at`; established deployment metadata is immutable; `deployment_verification` receipt purpose added; incomplete legacy publication records remain unverified.
   - **`REL-P02` (`IMPLEMENTED — AWAITING HOSTED CI #96`):** Shared `validate_snapshot_transition()` enforced by both `InMemoryReleaseStorage` and `FileReleaseStorage`: append-only audit history, canonical `ReleaseTransitionEvent` payload embedded on `ReleaseAuditEntry` for digest recomputation, immutable bindings/receipts/approvals/manifests, monotonic timestamps, no deletion, and no arbitrary insertion of `PUBLISHED`/`RESTORED` lifecycles.

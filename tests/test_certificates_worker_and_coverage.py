@@ -522,3 +522,129 @@ def test_fix009_dedup_fields_and_materialization_edge_cases(tmp_path: Path) -> N
         ).needs_review
         is True
     )
+
+
+def test_fix003_ambiguous_create_cleanup_and_reconciliation() -> None:
+    """Deterministic tests for ambiguous `docker create` timeout reconciliation (`FIX-003`)."""
+    # 1. Two consecutive absences confirm cleanup after ambiguous create
+    with (
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            side_effect=[
+                MagicMock(returncode=0, stderr=""),
+                MagicMock(returncode=1, stdout="", stderr="No such container: c1"),
+                MagicMock(returncode=0, stderr=""),
+                MagicMock(returncode=1, stdout="", stderr="No such container: c1"),
+            ],
+        ) as mock_run,
+        patch("careeros.certificates.sandbox.time.monotonic", side_effect=[0.0, 0.1]),
+        patch("careeros.certificates.sandbox.time.sleep") as mock_sleep,
+    ):
+        _cleanup_container("/usr/bin/docker", "careeros-cert-amb1", ambiguous_create=True)
+    assert mock_run.call_count == 4
+    assert mock_sleep.call_count == 1
+
+    # 2. Initial absence followed by delayed appearance resets counter until 2 consecutive absences
+    with (
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            side_effect=[
+                MagicMock(returncode=0, stderr=""),
+                MagicMock(returncode=1, stdout="", stderr="No such container: c2"),
+                MagicMock(returncode=0, stderr=""),
+                MagicMock(returncode=0, stdout="created|false\n", stderr=""),
+                MagicMock(returncode=0, stderr=""),
+                MagicMock(returncode=1, stdout="", stderr="No such container: c2"),
+                MagicMock(returncode=0, stderr=""),
+                MagicMock(returncode=1, stdout="", stderr="No such container: c2"),
+            ],
+        ) as mock_delayed,
+        patch(
+            "careeros.certificates.sandbox.time.monotonic",
+            side_effect=[0.0, 0.2, 0.4, 0.6],
+        ),
+        patch("careeros.certificates.sandbox.time.sleep"),
+    ):
+        _cleanup_container("/usr/bin/docker", "careeros-cert-amb2", ambiguous_create=True)
+    assert mock_delayed.call_count == 8
+
+    # 3. Reconciliation budget exhaustion when container persists -> fails closed
+    with (
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            side_effect=[
+                MagicMock(returncode=0, stderr=""),
+                MagicMock(returncode=0, stdout="running|true\n", stderr=""),
+                MagicMock(returncode=0, stderr=""),
+                MagicMock(returncode=0, stdout="running|true\n", stderr=""),
+            ],
+        ),
+        patch("careeros.certificates.sandbox.time.monotonic", side_effect=[0.0, 0.5, 5.0]),
+        patch("careeros.certificates.sandbox.time.sleep"),
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_exh:
+            _cleanup_container("/usr/bin/docker", "careeros-cert-amb3", ambiguous_create=True)
+        assert exc_exh.value.code == "CONTAINER_CLEANUP_FAILED"
+
+    # 4. Inspect OSError / TimeoutExpired -> fails closed without leaking error details
+    with patch(
+        "careeros.certificates.sandbox.subprocess.run",
+        side_effect=[
+            MagicMock(returncode=0, stderr=""),
+            OSError("sensitive-host-socket"),
+        ],
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_err:
+            _cleanup_container("/usr/bin/docker", "careeros-cert-amb4", ambiguous_create=True)
+        assert exc_err.value.code == "CONTAINER_CLEANUP_FAILED"
+        assert "sensitive-host-socket" not in exc_err.value.message
+
+    # 5. Ambiguous docker create timeout in process_document sets ambiguous_create=True
+    from careeros.certificates.sandbox import DockerContainerSandboxWorker
+
+    worker = DockerContainerSandboxWorker(docker_executable="/usr/bin/docker")
+    policy = CertificateProcessingPolicy()
+    with (
+        patch.object(worker, "_verify_isolation_available", return_value="/usr/bin/docker"),
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["docker", "create"], timeout=0.2),
+        ),
+        patch("careeros.certificates.sandbox._cleanup_container") as mock_clean,
+        patch("careeros.certificates.sandbox.subprocess.Popen") as mock_popen,
+        patch("careeros.certificates.sandbox.time.monotonic", side_effect=[1.0, 1.0]),
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_to:
+            worker.process_document(
+                _png_bytes(),
+                detected_format=CertificateDocumentFormat.PNG,
+                policy=policy,
+                deadline_monotonic=1.2,
+            )
+        assert exc_to.value.code == "DOCUMENT_OCR_TIMEOUT"
+    mock_popen.assert_not_called()
+    assert mock_clean.call_count == 1
+    assert mock_clean.call_args.kwargs["ambiguous_create"] is True
+
+    # 6. Deadline expiring after successful create never starts Popen and uses ordinary cleanup
+    with (
+        patch.object(worker, "_verify_isolation_available", return_value="/usr/bin/docker"),
+        patch(
+            "careeros.certificates.sandbox.subprocess.run",
+            return_value=MagicMock(returncode=0, stdout="cid123\n", stderr=""),
+        ),
+        patch("careeros.certificates.sandbox._cleanup_container") as mock_clean2,
+        patch("careeros.certificates.sandbox.subprocess.Popen") as mock_popen2,
+        patch("careeros.certificates.sandbox.time.monotonic", side_effect=[1.0, 1.0, 1.5]),
+    ):
+        with pytest.raises(CertificateProcessingError) as exc_exp:
+            worker.process_document(
+                _png_bytes(),
+                detected_format=CertificateDocumentFormat.PNG,
+                policy=policy,
+                deadline_monotonic=1.2,
+            )
+        assert exc_exp.value.code == "DOCUMENT_OCR_TIMEOUT"
+    mock_popen2.assert_not_called()
+    assert mock_clean2.call_count == 1
+    assert mock_clean2.call_args.kwargs["ambiguous_create"] is False

@@ -42,6 +42,9 @@ _MAX_CONTAINER_STDERR_BYTES = 16_384
 _CLEANUP_TIMEOUT_SECONDS = 10.0
 _CLEANUP_MAX_ATTEMPTS = 3
 _CLEANUP_RETRY_BACKOFF_SECONDS = 0.2
+_AMBIGUOUS_CREATE_RECONCILE_SECONDS = 3.0
+_AMBIGUOUS_CREATE_POLL_INTERVAL_SECONDS = 0.25
+_AMBIGUOUS_CREATE_CONFIRM_ABSENT_COUNT = 2
 
 _QUARANTINE_CODES = frozenset(
     {
@@ -146,58 +149,94 @@ def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
     proc.kill()
 
 
-def _cleanup_container(docker_bin: str, container_name: str) -> None:
-    """Idempotently remove a specific worker container and confirm actual absence."""
+def _remove_and_inspect_container(docker_bin: str, container_name: str) -> bool:
+    """Issue `rm -f` on owned container and return True iff `inspect` confirms absence."""
+    try:
+        subprocess.run(
+            [docker_bin, "rm", "-f", container_name],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=_CLEANUP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise CertificateProcessingError(
+            "Worker container cleanup failed.",
+            code="CONTAINER_CLEANUP_FAILED",
+        ) from None
+
+    try:
+        inspect = subprocess.run(
+            [
+                docker_bin,
+                "inspect",
+                "-f",
+                "{{.State.Status}}|{{.State.Running}}",
+                container_name,
+            ],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_CLEANUP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise CertificateProcessingError(
+            "Worker container cleanup verification failed.",
+            code="CONTAINER_CLEANUP_FAILED",
+        ) from None
+
+    if inspect.returncode != 0:
+        stderr_low = inspect.stderr.lower()
+        if "no such container" in stderr_low or "no such object" in stderr_low:
+            return True
+        raise CertificateProcessingError(
+            "Worker container absence could not be verified.",
+            code="CONTAINER_CLEANUP_FAILED",
+        )
+    return False
+
+
+def _cleanup_container(
+    docker_bin: str,
+    container_name: str,
+    *,
+    ambiguous_create: bool = False,
+) -> None:
+    """Idempotently remove an owned worker container and confirm actual absence.
+
+    When `ambiguous_create` is True (i.e. `docker create` timed out before returning),
+    a single initial absence check is insufficient because the daemon may finish creating
+    the container asynchronously. Reconcile inside a bounded control-plane window and
+    require consecutive absence confirmations before returning.
+    """
+    if ambiguous_create:
+        deadline = time.monotonic() + _AMBIGUOUS_CREATE_RECONCILE_SECONDS
+        consecutive_absent = 0
+        while True:
+            if _remove_and_inspect_container(docker_bin, container_name):
+                consecutive_absent += 1
+                if consecutive_absent >= _AMBIGUOUS_CREATE_CONFIRM_ABSENT_COUNT:
+                    return
+            else:
+                consecutive_absent = 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CertificateProcessingError(
+                    "Ambiguous container creation could not be confirmed cleaned up.",
+                    code="CONTAINER_CLEANUP_FAILED",
+                )
+            time.sleep(min(_AMBIGUOUS_CREATE_POLL_INTERVAL_SECONDS, remaining))
+
     for attempt in range(_CLEANUP_MAX_ATTEMPTS):
-        try:
-            subprocess.run(
-                [docker_bin, "rm", "-f", container_name],
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                errors="replace",
-                timeout=_CLEANUP_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            raise CertificateProcessingError(
-                "Worker container cleanup failed.",
-                code="CONTAINER_CLEANUP_FAILED",
-            ) from None
-
-        try:
-            inspect = subprocess.run(
-                [
-                    docker_bin,
-                    "inspect",
-                    "-f",
-                    "{{.State.Status}}|{{.State.Running}}",
-                    container_name,
-                ],
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=_CLEANUP_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            raise CertificateProcessingError(
-                "Worker container cleanup verification failed.",
-                code="CONTAINER_CLEANUP_FAILED",
-            ) from None
-
-        if inspect.returncode != 0:
-            stderr_low = inspect.stderr.lower()
-            if "no such container" in stderr_low or "no such object" in stderr_low:
-                return
-            raise CertificateProcessingError(
-                "Worker container absence could not be verified.",
-                code="CONTAINER_CLEANUP_FAILED",
-            )
+        if _remove_and_inspect_container(docker_bin, container_name):
+            return
 
         # Container still exists (exited or running); bounded retry before failing closed
         if attempt + 1 < _CLEANUP_MAX_ATTEMPTS:
@@ -486,6 +525,7 @@ class DockerContainerSandboxWorker:
             ]
 
             docker_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            create_ambiguous = False
             # Always clean up the owned container (even if create times out ambiguously)
             try:
                 create_budget = max(0.1, deadline_monotonic - time.monotonic())
@@ -502,6 +542,7 @@ class DockerContainerSandboxWorker:
                         check=False,
                     )
                 except subprocess.TimeoutExpired:
+                    create_ambiguous = True
                     raise CertificateProcessingError(
                         "Isolated document container creation exceeded deadline.",
                         code="DOCUMENT_OCR_TIMEOUT",
@@ -604,7 +645,11 @@ class DockerContainerSandboxWorker:
                     t_out.join(timeout=1.0)
                     t_err.join(timeout=1.0)
             finally:
-                _cleanup_container(docker_bin, container_name)
+                _cleanup_container(
+                    docker_bin,
+                    container_name,
+                    ambiguous_create=create_ambiguous,
+                )
 
             raw_result = parse_bounded_worker_stdout(b"".join(out_chunks))
             return validate_worker_result_payload(

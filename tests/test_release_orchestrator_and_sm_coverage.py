@@ -835,38 +835,19 @@ def test_orchestrator_group_b_c_publish_and_recovery_guards() -> None:
     assert exc_meta.value.code == "PRIOR_DEPLOYMENT_METADATA_MISSING"
 
 
-def test_state_machine_negative_controls_for_coverage() -> None:
+def test_state_machine_invalid_record_and_metadata_controls() -> None:
     auth = _auth()
-    verifying, man, _ = _walk_to_verifying("rel_cov_sm", auth)
+    verifying, _, _ = _walk_to_verifying("rel_cov_sm", auth)
     bnd = verifying.candidate_binding
-    dep_ev = _dep_evidence(bnd)
-    vr_env = auth.issue_receipt(
-        receipt_id="rcpt_vr_sm_cov",
-        purpose="deployment_verification",
-        issuer_id=_ISSUER,
-        key_id="k1",
-        release_id=bnd.release_id,
-        payload_digest=compute_deployment_verification_digest(dep_ev),
-        evidence_classification="synthetic",
-        issued_at=_T0,
-        expires_at=_T0 + timedelta(hours=1),
-    )
-    dep_verifier = SyntheticDeploymentVerifier(verifier_id=_DEP_VERIFIER)
-    live_ok = LiveVerificationEvidence(
-        verified_at=_T0,
-        site_http_status=200,
-        cv_http_status=200,
-        cv_live_sha256=_CV_SHA,
-    )
 
-    # Invalid lifecycle schema & release_id mismatch
+    # Invalid lifecycle schema (valid event expected_revision reaches _revalidate_record)
     with pytest.raises(ReleaseError) as exc_sc:
         transition_release_state(
             verifying.model_copy(update={"revision": -1}),
             ReleaseTransitionEvent(
                 event_id="sm_sc",
                 release_id=bnd.release_id,
-                expected_revision=-1,
+                expected_revision=verifying.revision,
                 from_state=ReleaseState.VERIFYING,
                 to_state=ReleaseState.ROLLING_BACK,
                 occurred_at=_T0,
@@ -915,7 +896,30 @@ def test_state_machine_negative_controls_for_coverage() -> None:
             )
         assert exc_imm.value.code == "DEPLOYMENT_METADATA_IMMUTABLE"
 
-    # PUBLISHED negative controls
+
+def test_state_machine_publication_verification_controls() -> None:
+    auth = _auth()
+    verifying, _, _ = _walk_to_verifying("rel_cov_smpub", auth)
+    bnd = verifying.candidate_binding
+    dep_ev = _dep_evidence(bnd)
+    vr_env = auth.issue_receipt(
+        receipt_id="rcpt_vr_sm_cov",
+        purpose="deployment_verification",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=bnd.release_id,
+        payload_digest=compute_deployment_verification_digest(dep_ev),
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    dep_verifier = SyntheticDeploymentVerifier(verifier_id=_DEP_VERIFIER)
+    live_ok = LiveVerificationEvidence(
+        verified_at=_T0,
+        site_http_status=200,
+        cv_http_status=200,
+        cv_live_sha256=_CV_SHA,
+    )
     pub_ev = ReleaseTransitionEvent(
         event_id="sm_pub",
         release_id=bnd.release_id,
@@ -1006,7 +1010,17 @@ def test_state_machine_negative_controls_for_coverage() -> None:
         )
     assert exc_bad_rcpt.value.code == "VERIFICATION_RECEIPT_INVALID"
 
-    # RESTORED negative controls
+
+def test_state_machine_recovery_verification_controls() -> None:
+    auth = _auth()
+    verifying, man, _ = _walk_to_verifying("rel_cov_smrec", auth)
+    bnd = verifying.candidate_binding
+    live_ok = LiveVerificationEvidence(
+        verified_at=_T0,
+        site_http_status=200,
+        cv_http_status=200,
+        cv_live_sha256=_CV_SHA,
+    )
     rb = transition_release_state(
         verifying,
         ReleaseTransitionEvent(
@@ -1074,7 +1088,6 @@ def test_state_machine_negative_controls_for_coverage() -> None:
     )
     rec_verifier = SyntheticRecoveryVerifier(verifier_id=_REC_VERIFIER)
 
-    # Prior manifest release_id mismatch / missing cv digest / non-200 / naive clock
     with pytest.raises(ReleaseError) as exc_pid:
         transition_release_state(
             rb,
