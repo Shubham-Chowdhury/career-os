@@ -463,6 +463,43 @@ def validate_snapshot_transition(
                 and new_dep.deployment_authorization_receipt_id
                 != old_dep.deployment_authorization_receipt_id
             )
+            or (
+                old_dep.rollback_repository is not None
+                and new_dep.rollback_repository != old_dep.rollback_repository
+            )
+            or (
+                old_dep.rollback_branch is not None
+                and new_dep.rollback_branch != old_dep.rollback_branch
+            )
+            or (
+                old_dep.rollback_base_commit_sha is not None
+                and new_dep.rollback_base_commit_sha != old_dep.rollback_base_commit_sha
+            )
+            or (
+                old_dep.rollback_commit_sha is not None
+                and new_dep.rollback_commit_sha != old_dep.rollback_commit_sha
+            )
+            or (
+                old_dep.rollback_tree_sha is not None
+                and new_dep.rollback_tree_sha != old_dep.rollback_tree_sha
+            )
+            or (
+                old_dep.rollback_prior_release_id is not None
+                and new_dep.rollback_prior_release_id != old_dep.rollback_prior_release_id
+            )
+            or (
+                old_dep.rollback_incident_reference is not None
+                and new_dep.rollback_incident_reference != old_dep.rollback_incident_reference
+            )
+            or (
+                old_dep.rollback_authorization_receipt_id is not None
+                and new_dep.rollback_authorization_receipt_id
+                != old_dep.rollback_authorization_receipt_id
+            )
+            or (
+                bool(old_dep.rollback_deleted_managed_paths)
+                and new_dep.rollback_deleted_managed_paths != old_dep.rollback_deleted_managed_paths
+            )
         ):
             raise ReleaseError(
                 f"Established deployment metadata modified for lifecycle '{rel_id}'.",

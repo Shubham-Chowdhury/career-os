@@ -213,6 +213,15 @@ class DeploymentRecord(StrictBaseModel):
     prepared_tree_sha: StrictStr | None = Field(default=None, max_length=128)
     deployment_plan_digest: Sha256Digest | None = None
     deployment_authorization_receipt_id: StrictStr | None = Field(default=None, max_length=128)
+    rollback_repository: StrictStr | None = Field(default=None, max_length=200)
+    rollback_branch: StrictStr | None = Field(default=None, max_length=128)
+    rollback_base_commit_sha: StrictStr | None = Field(default=None, max_length=128)
+    rollback_commit_sha: StrictStr | None = Field(default=None, max_length=128)
+    rollback_tree_sha: StrictStr | None = Field(default=None, max_length=128)
+    rollback_prior_release_id: StrictStr | None = Field(default=None, max_length=128)
+    rollback_incident_reference: StrictStr | None = Field(default=None, max_length=128)
+    rollback_authorization_receipt_id: StrictStr | None = Field(default=None, max_length=128)
+    rollback_deleted_managed_paths: tuple[StrictStr, ...] = ()
     live_verification_evidence: LiveVerificationEvidence | None = None
     deployment_verification_evidence: DeploymentVerificationEvidence | None = None
     verification_evidence_digest: Sha256Digest | None = None

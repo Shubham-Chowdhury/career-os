@@ -105,11 +105,21 @@ class RecoveryPayloadContext(StrictBaseModel):
     deployment_target: NonEmptyStr = Field(max_length=128)
     deployment_identifier: NonEmptyStr = Field(max_length=128)
     target_commit_sha: NonEmptyStr = Field(max_length=128)
+    forward_rollback_commit_sha: StrictStr | None = Field(default=None, max_length=128)
+    forward_rollback_tree_sha: StrictStr | None = Field(default=None, max_length=128)
 
 
 def compute_recovery_payload_digest(context: RecoveryPayloadContext) -> Sha256Digest:
-    """Compute canonical SHA-256 digest of a RecoveryPayloadContext."""
-    payload = context.model_dump(mode="json", warnings="error")
+    """Compute canonical SHA-256 digest of a RecoveryPayloadContext.
+
+    Excludes forward rollback fields when None for legacy receipt compatibility.
+    """
+    exclude: set[str] = set()
+    if context.forward_rollback_commit_sha is None:
+        exclude.add("forward_rollback_commit_sha")
+    if context.forward_rollback_tree_sha is None:
+        exclude.add("forward_rollback_tree_sha")
+    payload = context.model_dump(mode="json", warnings="error", exclude=exclude)
     return sha256_bytes(canonical_release_json(payload))
 
 
@@ -354,6 +364,20 @@ def _validate_recovery_context(
             "Recovery requires authenticated recovery_verification receipt envelope.",
             code="RECOVERY_RECEIPT_REQUIRED",
         )
+    fail_dep = failing_record.deployment_record
+    fwd_rb_sha: str | None = None
+    fwd_rb_tree: str | None = None
+    if fail_dep.rollback_commit_sha is not None:
+        fwd_rb_sha = fail_dep.rollback_commit_sha
+        fwd_rb_tree = fail_dep.rollback_tree_sha
+        if (
+            rec_ev.forward_rollback_commit_sha != fwd_rb_sha
+            or rec_ev.forward_rollback_tree_sha != fwd_rb_tree
+        ):
+            raise ReleaseError(
+                "Recovery evidence must match persisted forward rollback commit and tree.",
+                code="RECOVERY_EVIDENCE_INVALID",
+            )
     expected_payload = compute_recovery_payload_digest(
         RecoveryPayloadContext(
             failing_release_id=failing_record.release_id,
@@ -367,6 +391,8 @@ def _validate_recovery_context(
             deployment_target=rec_ev.deployment_target,
             deployment_identifier=rec_ev.deployment_identifier,
             target_commit_sha=rec_ev.target_commit_sha,
+            forward_rollback_commit_sha=fwd_rb_sha,
+            forward_rollback_tree_sha=fwd_rb_tree,
         )
     )
     ok_env, env_errs = receipt_authority.verify_envelope(

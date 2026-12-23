@@ -49,7 +49,10 @@ from careeros.release.models import (
     compute_deployment_verification_digest,
     compute_manifest_digest,
 )
-from careeros.release.persistence import AuthenticatedReleasePersistence
+from careeros.release.persistence import (
+    AuthenticatedReleasePersistence,
+    PersistenceAuthorizationContext,
+)
 from careeros.release.provider import (
     MockGitHubNativeTransport,
 )
@@ -458,6 +461,12 @@ def _deploy_and_optionally_publish(
             expected_store_revision=snap.revision,
             evaluation_time=_T0,
             for_production=False,
+            authorization_context=PersistenceAuthorizationContext(
+                approval_id=appr.approval_id,
+                qa_report_digest=bnd.qa_report_digest,
+                qa_receipt_execution_id=_QA_EXEC_ID,
+                policy_version=_POLICY_VER,
+            ),
         )
 
     cfg = DeploymentTargetConfig(
@@ -1039,7 +1048,7 @@ def test_forward_rollback_and_recovery_finalization() -> None:
     assert rr_snap.recovery_required is True
     assert rr_snap.last_verified_release_id == "rel_c4_v1"
 
-    # Genuine authenticated recovery transitions RECOVERY_REQUIRED -> RESTORED
+    # Genuine authenticated recovery binds ACTUAL forward rollback commit & tree
     rec_ev = RecoveryVerificationEvidence(
         failing_release_id="rel_c4_v2",
         prior_release_id="rel_c4_v1",
@@ -1059,11 +1068,61 @@ def test_forward_rollback_and_recovery_finalization() -> None:
         verified_at=_T0,
         evidence_classification="synthetic",
         verifier_id=_VERIFIER_ID,
+        forward_rollback_commit_sha=rb_res.rollback_commit_sha,
+        forward_rollback_tree_sha=rb_res.rollback_tree_sha,
     )
+    # Contradictory supplied rollback identity fails closed before mutation
+    with pytest.raises(ReleaseError) as exc_mm:
+        finalize_rollback_recovery(
+            persistence=p,
+            failing_release_id="rel_c4_v2",
+            event_id="rel_c4_v2_restored_bad",
+            operator="job_11",
+            incident_reference="INC-C4-001",
+            reason="Wrong SHA",
+            recovery_verification_evidence=rec_ev,
+            recovery_verifier=SyntheticRecoveryVerifier(verifier_id=_VERIFIER_ID),
+            recovery_receipt_envelope=None,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            prior_content_auth=_PriorAuth(allowed=True),
+            rollback_commit_sha=v1_commit,
+            rollback_tree_sha=rb_res.rollback_tree_sha,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_mm.value.code == "ROLLBACK_INTENT_MISMATCH"
+
+    # Historical-only evidence (missing forward_rollback_commit_sha) cannot authorize RESTORED
+    hist_only_ev = rec_ev.model_copy(
+        update={"forward_rollback_commit_sha": None, "forward_rollback_tree_sha": None}
+    )
+    rr_lc2, _ = finalize_rollback_recovery(
+        persistence=p,
+        failing_release_id="rel_c4_v2",
+        event_id="rel_c4_v2_hist_only",
+        operator="job_11",
+        incident_reference="INC-C4-001",
+        reason="Historical only evidence rejected",
+        recovery_verification_evidence=hist_only_ev,
+        recovery_verifier=SyntheticRecoveryVerifier(verifier_id=_VERIFIER_ID),
+        recovery_receipt_envelope=None,
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        evaluation_time=_T0,
+        prior_content_auth=_PriorAuth(allowed=True),
+        rollback_commit_sha=rb_res.rollback_commit_sha,
+        rollback_tree_sha=rb_res.rollback_tree_sha,
+        allow_synthetic=True,
+        for_production=False,
+    )
+    assert rr_lc2.state == ReleaseState.RECOVERY_REQUIRED
+
     rec_event = ReleaseTransitionEvent(
         event_id="rel_c4_v2_restored",
         release_id="rel_c4_v2",
-        expected_revision=rr_lc.revision,
+        expected_revision=rr_lc2.revision,
         from_state=ReleaseState.RECOVERY_REQUIRED,
         to_state=ReleaseState.RESTORED,
         occurred_at=_T0,
@@ -1078,11 +1137,13 @@ def test_forward_rollback_and_recovery_finalization() -> None:
             prior_manifest_digest=v1_man.manifest_digest,
             recovery_evidence_digest=compute_recovery_verification_digest(rec_ev),
             event_digest=compute_event_payload_digest(rec_event),
-            expected_lifecycle_revision=rr_lc.revision,
+            expected_lifecycle_revision=rr_lc2.revision,
             incident_reference="INC-C4-001",
             deployment_target=_TARGET,
             deployment_identifier="dep_v1",
             target_commit_sha=v1_commit,
+            forward_rollback_commit_sha=rb_res.rollback_commit_sha,
+            forward_rollback_tree_sha=rb_res.rollback_tree_sha,
         )
     )
     rec_env = auth.issue_receipt(
@@ -1159,7 +1220,7 @@ def test_http_publication_and_rollback_edge_branches() -> None:
     assert exc_vid.value.code == "VERIFIER_ID_REQUIRED"
 
     # Non-200 site/content/cv/artifact, unmapped artifact, unsafe final_url, OSError/ReleaseError
-    edge_routes = {
+    edge_routes: dict[str, list[HttpResponse | Exception]] = {
         f"{_ORIGIN}/": [HttpResponse(status_code=503, body=b"", final_url=f"{_ORIGIN}/")],
         f"{_ORIGIN}/data/content.json": [
             HttpResponse(status_code=404, body=b"", final_url=f"{_ORIGIN}/data/content.json")
@@ -1190,11 +1251,11 @@ def test_http_publication_and_rollback_edge_branches() -> None:
 
     # Unmapped artifact & content digest mismatch & OSError/ReleaseError
     unmapped_t = _http_target(max_attempts=1).model_copy(update={"artifact_url_paths": {}})
-    diff_cnt = (
-        PortfolioContent(headline="Different headline for digest mismatch test")
-        .canonical_json()
-        .encode("utf-8")
+    diff_content_model = PortfolioContent(
+        custom_sections={"summary": "Different content for digest mismatch test"}
     )
+    assert diff_content_model.compute_digest() != _CNT_CANON_SHA
+    diff_cnt = diff_content_model.canonical_json().encode("utf-8")
     r2 = _valid_routes(dep_id="d1", commit_sha=_BASE_SHA, cnt_bytes=diff_cnt)
     r2[f"{_ORIGIN}/"] = [OSError("conn reset")]
     r2[f"{_ORIGIN}/cv/resume.pdf"] = [ReleaseError("blocked", code="HTTP_BLOCKED")]

@@ -215,13 +215,23 @@ class RecoveryVerificationEvidence(StrictBaseModel):
     verified_at: UtcDatetime
     evidence_classification: Literal["synthetic", "hosted_ci", "production"] = "synthetic"
     verifier_id: NonEmptyStr = Field(max_length=128)
+    forward_rollback_commit_sha: StrictStr | None = Field(default=None, max_length=128)
+    forward_rollback_tree_sha: StrictStr | None = Field(default=None, max_length=128)
 
 
 def compute_recovery_verification_digest(
     evidence: RecoveryVerificationEvidence,
 ) -> Sha256Digest:
-    """Compute canonical SHA-256 digest of RecoveryVerificationEvidence."""
-    payload = evidence.model_dump(mode="json", warnings="error")
+    """Compute canonical SHA-256 digest of RecoveryVerificationEvidence.
+
+    Excludes forward rollback fields when None for legacy receipt compatibility.
+    """
+    exclude: set[str] = set()
+    if evidence.forward_rollback_commit_sha is None:
+        exclude.add("forward_rollback_commit_sha")
+    if evidence.forward_rollback_tree_sha is None:
+        exclude.add("forward_rollback_tree_sha")
+    payload = evidence.model_dump(mode="json", warnings="error", exclude=exclude)
     return sha256_bytes(canonical_release_json(payload))
 
 

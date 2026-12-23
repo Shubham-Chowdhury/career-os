@@ -291,7 +291,7 @@ def execute_forward_rollback(
             code="DEPLOYMENT_READBACK_MISMATCH",
         )
 
-    # Persist ROLLING_BACK durably BEFORE any external branch ref mutation.
+    # Persist ROLLING_BACK and exact authorized rollback intent BEFORE branch ref mutation.
     rolling_back = transition_release_state(
         failing,
         ReleaseTransitionEvent(
@@ -304,6 +304,23 @@ def execute_forward_rollback(
             actor=actor,
             reason=f"Forward rollback to {prior_id} ({incident_reference})",
         ),
+    )
+    rolling_back = rolling_back.model_copy(
+        update={
+            "deployment_record": rolling_back.deployment_record.model_copy(
+                update={
+                    "rollback_repository": prepared_rollback.repository,
+                    "rollback_branch": prepared_rollback.branch,
+                    "rollback_base_commit_sha": prepared_rollback.base_commit_sha,
+                    "rollback_commit_sha": prepared_rollback.prepared_commit_sha,
+                    "rollback_tree_sha": prepared_rollback.prepared_tree_sha,
+                    "rollback_prior_release_id": prior_id,
+                    "rollback_incident_reference": incident_reference,
+                    "rollback_authorization_receipt_id": rollback_authorization_envelope.receipt_id,
+                    "rollback_deleted_managed_paths": deleted_managed,
+                }
+            )
+        }
     )
     persistence.commit_authorized_snapshot(
         build_release_store_snapshot(
@@ -443,10 +460,34 @@ def finalize_rollback_recovery(
     assert prior_dep.deployment_identifier is not None
     assert prior_dep.target_commit_sha is not None
 
+    # FIX-004: Derive expected forward rollback identity from authoritative persisted state.
+    fail_dep = failing.deployment_record
+    if (
+        fail_dep.rollback_commit_sha is None
+        or fail_dep.rollback_tree_sha is None
+        or fail_dep.rollback_incident_reference is None
+    ):
+        raise ReleaseError(
+            "Authoritative forward rollback intent metadata is missing.",
+            code="ROLLBACK_INTENT_MISSING",
+        )
+    if (
+        rollback_commit_sha != fail_dep.rollback_commit_sha
+        or rollback_tree_sha != fail_dep.rollback_tree_sha
+        or incident_reference != fail_dep.rollback_incident_reference
+    ):
+        raise ReleaseError(
+            "Supplied rollback identity contradicts authoritative persisted intent.",
+            code="ROLLBACK_INTENT_MISMATCH",
+        )
+
     if (
         recovery_verification_evidence is not None
         and recovery_verification_evidence.site_http_status == 200
         and recovery_verification_evidence.cv_http_status == 200
+        and recovery_verification_evidence.forward_rollback_commit_sha
+        == fail_dep.rollback_commit_sha
+        and recovery_verification_evidence.forward_rollback_tree_sha == fail_dep.rollback_tree_sha
         and recovery_receipt_envelope is not None
         and recovery_verifier is not None
     ):
@@ -531,7 +572,8 @@ def finalize_rollback_recovery(
         except (ReleaseError, StaleRevisionError, StorageError):
             pass
 
-    del rollback_commit_sha, rollback_tree_sha
+    if failing.state == ReleaseState.RECOVERY_REQUIRED:
+        return failing, snap
     rec_req = transition_release_state(
         failing,
         ReleaseTransitionEvent(

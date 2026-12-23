@@ -18,8 +18,10 @@ from careeros.release.approval import (
 )
 from careeros.release.models import (
     ReleaseState,
+    canonical_release_json,
     compute_candidate_binding_digest,
     compute_deployment_verification_digest,
+    sha256_bytes,
 )
 from careeros.release.provider import is_valid_git_oid
 from careeros.release.receipts import (
@@ -454,6 +456,107 @@ class AuthenticatedReleasePersistence:
                         evaluation_time=evaluation_time,
                         error_code="VERIFICATION_RECEIPT_INVALID",
                     )
+                elif entry.to_state == ReleaseState.ROLLING_BACK:
+                    rb_dep = new_lc.deployment_record
+                    rb_fields = (
+                        rb_dep.rollback_repository,
+                        rb_dep.rollback_branch,
+                        rb_dep.rollback_base_commit_sha,
+                        rb_dep.rollback_commit_sha,
+                        rb_dep.rollback_tree_sha,
+                        rb_dep.rollback_prior_release_id,
+                        rb_dep.rollback_incident_reference,
+                        rb_dep.rollback_authorization_receipt_id,
+                    )
+                    if any(f is not None for f in rb_fields):
+                        if not all(f is not None for f in rb_fields):
+                            raise ReleaseError(
+                                "Forward rollback intent metadata must be complete.",
+                                code="DEPLOYMENT_METADATA_INCOMPLETE",
+                            )
+                        assert rb_dep.rollback_repository is not None
+                        assert rb_dep.rollback_branch is not None
+                        assert rb_dep.rollback_base_commit_sha is not None
+                        assert rb_dep.rollback_commit_sha is not None
+                        assert rb_dep.rollback_tree_sha is not None
+                        assert rb_dep.rollback_prior_release_id is not None
+                        assert rb_dep.rollback_incident_reference is not None
+                        assert rb_dep.rollback_authorization_receipt_id is not None
+                        if (
+                            not is_valid_git_oid(rb_dep.rollback_base_commit_sha)
+                            or not is_valid_git_oid(rb_dep.rollback_commit_sha)
+                            or not is_valid_git_oid(rb_dep.rollback_tree_sha)
+                        ):
+                            raise ReleaseError(
+                                "Forward rollback intent contains invalid Git OID.",
+                                code="INVALID_GIT_OID",
+                            )
+                        if rb_dep.rollback_commit_sha == rb_dep.rollback_base_commit_sha:
+                            raise ReleaseError(
+                                "Forward rollback commit must differ from base HEAD.",
+                                code="REF_UPDATE_NOOP_REJECTED",
+                            )
+                        prior_id = current.last_verified_release_id
+                        if not prior_id or rb_dep.rollback_prior_release_id != prior_id:
+                            raise ReleaseError(
+                                "Forward rollback must target authoritative prior release.",
+                                code="PRIOR_RELEASE_MISSING",
+                            )
+                        prior_lc = current.lifecycles.get(prior_id)
+                        prior_man = current.manifests.get(prior_id)
+                        if (
+                            prior_lc is None
+                            or prior_man is None
+                            or prior_man.manifest_digest is None
+                            or prior_lc.state != ReleaseState.PUBLISHED
+                            or not prior_lc.deployment_record.target_commit_sha
+                        ):
+                            raise ReleaseError(
+                                "Authoritative prior release is missing or invalid.",
+                                code="PRIOR_RELEASE_MISSING",
+                            )
+                        rb_payload_digest = sha256_bytes(
+                            canonical_release_json(
+                                {
+                                    "failing_release_id": rel_id,
+                                    "prior_release_id": prior_id,
+                                    "prior_binding_digest": prior_lc.binding_digest,
+                                    "prior_manifest_digest": prior_man.manifest_digest,
+                                    "original_prior_commit_sha": (
+                                        prior_lc.deployment_record.target_commit_sha
+                                    ),
+                                    "incident_reference": rb_dep.rollback_incident_reference,
+                                    "repository": rb_dep.rollback_repository,
+                                    "branch": rb_dep.rollback_branch,
+                                    "qualified_ref": f"refs/heads/{rb_dep.rollback_branch}",
+                                    "expected_base_head_sha": rb_dep.rollback_base_commit_sha,
+                                    "prepared_rollback_commit_sha": rb_dep.rollback_commit_sha,
+                                    "prepared_rollback_tree_sha": rb_dep.rollback_tree_sha,
+                                    "restored_artifact_digests": dict(
+                                        sorted(
+                                            prior_lc.candidate_binding.public_asset_digests.items()
+                                        )
+                                    ),
+                                    "deleted_managed_paths": sorted(
+                                        set(bnd.public_asset_digests)
+                                        - set(prior_lc.candidate_binding.public_asset_digests)
+                                    ),
+                                    "failing_lifecycle_revision": (
+                                        old_lc.revision if old_lc is not None else 0
+                                    ),
+                                    "store_revision": current.revision,
+                                }
+                            )
+                        )
+                        rb_env = validated.receipts.get(rb_dep.rollback_authorization_receipt_id)
+                        self._verify_envelope_or_raise(
+                            rb_env,
+                            expected_purpose="recovery_verification",
+                            expected_release_id=rel_id,
+                            expected_payload_digest=rb_payload_digest,
+                            evaluation_time=evaluation_time,
+                            error_code="RECOVERY_RECEIPT_INVALID",
+                        )
                 elif entry.to_state == ReleaseState.RESTORED:
                     prior_id = current.last_verified_release_id
                     if not prior_id:
@@ -508,6 +611,21 @@ class AuthenticatedReleasePersistence:
                             code="RECOVERY_EVIDENCE_INVALID",
                         )
                     assert entry.event is not None
+                    fwd_rb_sha: str | None = None
+                    fwd_rb_tree: str | None = None
+                    if old_lc is not None and old_lc.deployment_record.rollback_commit_sha:
+                        old_rb = old_lc.deployment_record
+                        fwd_rb_sha = old_rb.rollback_commit_sha
+                        fwd_rb_tree = old_rb.rollback_tree_sha
+                        if (
+                            rec_ev.forward_rollback_commit_sha != fwd_rb_sha
+                            or rec_ev.forward_rollback_tree_sha != fwd_rb_tree
+                            or rec_ev.incident_reference != old_rb.rollback_incident_reference
+                        ):
+                            raise ReleaseError(
+                                "Recovery evidence must match persisted forward rollback commit.",
+                                code="RECOVERY_EVIDENCE_INVALID",
+                            )
                     reconstructed_rec = compute_recovery_payload_digest(
                         RecoveryPayloadContext(
                             failing_release_id=rel_id,
@@ -521,6 +639,8 @@ class AuthenticatedReleasePersistence:
                             deployment_target=prior_dep.deployment_target,
                             deployment_identifier=prior_dep.deployment_identifier,
                             target_commit_sha=prior_dep.target_commit_sha,
+                            forward_rollback_commit_sha=fwd_rb_sha,
+                            forward_rollback_tree_sha=fwd_rb_tree,
                         )
                     )
                     _check_optional_caller_digest(
@@ -571,6 +691,41 @@ class AuthenticatedReleasePersistence:
                         raise ReleaseError(
                             "Native deployment metadata cannot be introduced or altered "
                             "outside APPROVED -> DEPLOYING.",
+                            code="DEPLOYMENT_METADATA_IMMUTABLE",
+                        )
+                if entry.to_state != ReleaseState.ROLLING_BACK:
+                    old_rb_dep = old_lc.deployment_record if old_lc is not None else None
+                    new_rb_dep = new_lc.deployment_record
+                    old_rb_tuple = (
+                        (
+                            old_rb_dep.rollback_repository,
+                            old_rb_dep.rollback_branch,
+                            old_rb_dep.rollback_base_commit_sha,
+                            old_rb_dep.rollback_commit_sha,
+                            old_rb_dep.rollback_tree_sha,
+                            old_rb_dep.rollback_prior_release_id,
+                            old_rb_dep.rollback_incident_reference,
+                            old_rb_dep.rollback_authorization_receipt_id,
+                            old_rb_dep.rollback_deleted_managed_paths,
+                        )
+                        if old_rb_dep is not None
+                        else (None, None, None, None, None, None, None, None, ())
+                    )
+                    new_rb_tuple = (
+                        new_rb_dep.rollback_repository,
+                        new_rb_dep.rollback_branch,
+                        new_rb_dep.rollback_base_commit_sha,
+                        new_rb_dep.rollback_commit_sha,
+                        new_rb_dep.rollback_tree_sha,
+                        new_rb_dep.rollback_prior_release_id,
+                        new_rb_dep.rollback_incident_reference,
+                        new_rb_dep.rollback_authorization_receipt_id,
+                        new_rb_dep.rollback_deleted_managed_paths,
+                    )
+                    if new_rb_tuple != old_rb_tuple:
+                        raise ReleaseError(
+                            "Forward rollback intent metadata cannot be introduced or altered "
+                            "outside transition to ROLLING_BACK.",
                             code="DEPLOYMENT_METADATA_IMMUTABLE",
                         )
 
