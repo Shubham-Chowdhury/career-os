@@ -55,6 +55,7 @@ from careeros.release.persistence import (
 )
 from careeros.release.provider import (
     MockGitHubNativeTransport,
+    PreparedNativeCommit,
     ProviderNativeAmbiguousError,
 )
 from careeros.release.publication import publish_verified_release
@@ -1922,3 +1923,621 @@ def test_rollback_divergence_retry_exhaustion_and_ambiguous_recovery() -> None:
     assert saved.deployment_record.rollback_commit_sha == prep.prepared_commit_sha
     assert saved.deployment_record.rollback_tree_sha == prep.prepared_tree_sha
     assert saved.deployment_record.rollback_incident_reference == "INC-C4A"
+
+
+def _fresh_rollback_scenario(
+    prefix: str,
+    *,
+    max_retries: int = 1,
+) -> tuple[
+    HmacReceiptAuthority,
+    AuthenticatedReleasePersistence,
+    MockGitHubNativeTransport,
+    DeploymentTargetConfig,
+    PreparedNativeCommit,
+    AuthenticatedReceiptEnvelope,
+    dict[str, bytes],
+    str,
+    str,
+]:
+    auth = _auth()
+    v1_art = {_CV_PATH: _CV_BYTES, _CONTENT_PATH: _CONTENT_BYTES, _EXTRA_PATH: _EXTRA_BYTES}
+    t_rb = MockGitHubNativeTransport(
+        repository=_REPO,
+        branch=_BRANCH,
+        initial_commit_sha=_BASE_SHA,
+        initial_files={"index.html": b"<html>site</html>"},
+    )
+    v1_id = f"rel_{prefix}_v1"
+    v2_id = f"rel_{prefix}_v2"
+    p, v1_m, v1_c, _, _ = _deploy_and_optionally_publish(
+        auth=auth,
+        transport=t_rb,
+        persistence=None,
+        release_id=v1_id,
+        dep_id=f"dep_{prefix}_v1",
+        base_sha=_BASE_SHA,
+        artifacts=v1_art,
+        cv_bytes=_CV_BYTES,
+        publish=True,
+    )
+    p, _, v2_c, _, _ = _deploy_and_optionally_publish(
+        auth=auth,
+        transport=t_rb,
+        persistence=p,
+        release_id=v2_id,
+        dep_id=f"dep_{prefix}_v2",
+        base_sha=v1_c,
+        artifacts={_CV_PATH: _CV_BYTES_V2, _CONTENT_PATH: _CONTENT_BYTES},
+        cv_bytes=_CV_BYTES_V2,
+        publish=False,
+        include_extra=False,
+    )
+    prep = t_rb.prepare_native_commit(
+        repository=_REPO,
+        branch=_BRANCH,
+        base_commit_sha=v2_c,
+        files=v1_art,
+        commit_message=f"rb {prefix}",
+        plan_digest=f"sha256:{'8' * 64}",
+    )
+    snap = p.load_snapshot()
+    v1_lc = snap.lifecycles[v1_id]
+    v2_lc = snap.lifecycles[v2_id]
+    assert v1_m.manifest_digest is not None
+    rbb = RollbackAuthorizationBinding(
+        failing_release_id=v2_id,
+        prior_release_id=v1_id,
+        prior_binding_digest=compute_candidate_binding_digest(v1_lc.candidate_binding),
+        prior_manifest_digest=v1_m.manifest_digest,
+        original_prior_commit_sha=v1_c,
+        incident_reference=f"INC-{prefix}",
+        repository=_REPO,
+        branch=_BRANCH,
+        qualified_ref=f"refs/heads/{_BRANCH}",
+        expected_base_head_sha=v2_c,
+        prepared_rollback_commit_sha=prep.prepared_commit_sha,
+        prepared_rollback_tree_sha=prep.prepared_tree_sha,
+        restored_artifact_digests=dict(
+            sorted(v1_lc.candidate_binding.public_asset_digests.items())
+        ),
+        deleted_managed_paths=(),
+        failing_lifecycle_revision=v2_lc.revision,
+        store_revision=snap.revision,
+    )
+    rb_env = auth.issue_receipt(
+        receipt_id=f"rcpt_rb_{prefix}",
+        purpose="recovery_verification",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id=v2_id,
+        payload_digest=compute_rollback_authorization_digest(rbb),
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    cfg = DeploymentTargetConfig(
+        repository=_REPO,
+        branch=_BRANCH,
+        deployment_target=_TARGET,
+        allowed_content_paths=frozenset({_CV_PATH, _CONTENT_PATH, _EXTRA_PATH}),
+        max_retries=max_retries,
+    )
+    return auth, p, t_rb, cfg, prep, rb_env, v1_art, v1_c, v2_c
+
+
+def test_rollback_group_a_pre_mutation_guards() -> None:
+    auth, p, t_rb, cfg, prep, rb_env, v1_art, _, v2_c = _fresh_rollback_scenario("ga")
+    snap_before = p.load_snapshot()
+
+    # Line 134: unknown failing lifecycle
+    with pytest.raises(ReleaseError) as exc_nf:
+        execute_forward_rollback(
+            persistence=p,
+            transport=t_rb,
+            target_config=cfg,
+            failing_release_id="rel_unknown_ga",
+            incident_reference="INC-ga",
+            rollback_event_id="e_ga1",
+            actor="job_11",
+            prior_artifact_bytes=v1_art,
+            prior_content_auth=_PriorAuth(),
+            prepared_rollback=prep,
+            rollback_authorization_envelope=rb_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_nf.value.code == "RELEASE_LIFECYCLE_NOT_FOUND"
+
+    # Line 139: invalid lifecycle state (PUBLISHED cannot rollback)
+    with pytest.raises(ReleaseError) as exc_st:
+        execute_forward_rollback(
+            persistence=p,
+            transport=t_rb,
+            target_config=cfg,
+            failing_release_id="rel_ga_v1",
+            incident_reference="INC-ga",
+            rollback_event_id="e_ga2",
+            actor="job_11",
+            prior_artifact_bytes=v1_art,
+            prior_content_auth=_PriorAuth(),
+            prepared_rollback=prep,
+            rollback_authorization_envelope=rb_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_st.value.code == "ILLEGAL_RELEASE_TRANSITION"
+
+    # Lines 207-208: provider HEAD read failure before rollback
+    t_rb.set_read_head_error(True)
+    with pytest.raises(ReleaseError) as exc_hr:
+        execute_forward_rollback(
+            persistence=p,
+            transport=t_rb,
+            target_config=cfg,
+            failing_release_id="rel_ga_v2",
+            incident_reference="INC-ga",
+            rollback_event_id="e_ga3",
+            actor="job_11",
+            prior_artifact_bytes=v1_art,
+            prior_content_auth=_PriorAuth(),
+            prepared_rollback=prep,
+            rollback_authorization_envelope=rb_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_hr.value.code == "RECONCILIATION_READ_FAILED"
+    t_rb.set_read_head_error(False)
+
+    # Line 289: pre-mutation readback digest mismatch
+    t_bad_rb = MockGitHubNativeTransport(
+        repository=_REPO,
+        branch=_BRANCH,
+        initial_commit_sha=_BASE_SHA,
+        initial_files={"index.html": b"<html>site</html>"},
+        corrupt_readback_digest=True,
+    )
+    t_bad_rb._commits = dict(t_rb._commits)
+    t_bad_rb._blobs = dict(t_rb._blobs)
+    t_bad_rb._head_sha = v2_c
+    with pytest.raises(ReleaseError) as exc_pre:
+        execute_forward_rollback(
+            persistence=p,
+            transport=t_bad_rb,
+            target_config=cfg,
+            failing_release_id="rel_ga_v2",
+            incident_reference="INC-ga",
+            rollback_event_id="e_ga4",
+            actor="job_11",
+            prior_artifact_bytes=v1_art,
+            prior_content_auth=_PriorAuth(),
+            prepared_rollback=prep,
+            rollback_authorization_envelope=rb_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_pre.value.code == "DEPLOYMENT_READBACK_MISMATCH"
+    assert t_rb.read_head_commit(_REPO, _BRANCH) == v2_c
+    assert p.load_snapshot() == snap_before
+
+    # Line 146 & 452: absent last_verified_release_id
+    t_np = MockGitHubNativeTransport(
+        repository=_REPO,
+        branch=_BRANCH,
+        initial_commit_sha=_BASE_SHA,
+        initial_files={"index.html": b"<html>site</html>"},
+    )
+    p_np, _, _, _, _ = _deploy_and_optionally_publish(
+        auth=auth,
+        transport=t_np,
+        persistence=None,
+        release_id="rel_ganp_v1",
+        dep_id="dep_ganp_v1",
+        base_sha=_BASE_SHA,
+        artifacts=v1_art,
+        cv_bytes=_CV_BYTES,
+        publish=False,
+    )
+    with pytest.raises(ReleaseError) as exc_np1:
+        execute_forward_rollback(
+            persistence=p_np,
+            transport=t_np,
+            target_config=cfg,
+            failing_release_id="rel_ganp_v1",
+            incident_reference="INC-ga",
+            rollback_event_id="e_ganp1",
+            actor="job_11",
+            prior_artifact_bytes=v1_art,
+            prior_content_auth=_PriorAuth(),
+            prepared_rollback=prep,
+            rollback_authorization_envelope=rb_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_np1.value.code == "PRIOR_RELEASE_MISSING"
+    with pytest.raises(ReleaseError) as exc_np2:
+        finalize_rollback_recovery(
+            persistence=p_np,
+            failing_release_id="rel_ganp_v1",
+            event_id="e_ganp2",
+            operator="job_11",
+            incident_reference="INC-ga",
+            reason="no prior",
+            recovery_verification_evidence=None,
+            recovery_verifier=None,
+            recovery_receipt_envelope=None,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            prior_content_auth=_PriorAuth(),
+            rollback_commit_sha=prep.prepared_commit_sha,
+            rollback_tree_sha=prep.prepared_tree_sha,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_np2.value.code == "PRIOR_RELEASE_MISSING"
+
+
+def test_rollback_group_b1_transient_retry_succeeds() -> None:
+    auth, p, t_rb, cfg, prep, rb_env, v1_art, _, _ = _fresh_rollback_scenario("b1", max_retries=1)
+    t_rb._fail_transient_remaining = 1
+    res = execute_forward_rollback(
+        persistence=p,
+        transport=t_rb,
+        target_config=cfg,
+        failing_release_id="rel_b1_v2",
+        incident_reference="INC-b1",
+        rollback_event_id="e_b1",
+        actor="job_11",
+        prior_artifact_bytes=v1_art,
+        prior_content_auth=_PriorAuth(),
+        prepared_rollback=prep,
+        rollback_authorization_envelope=rb_env,
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        evaluation_time=_T0,
+        allow_synthetic=True,
+        for_production=False,
+    )
+    assert res.status == "applied"
+    assert res.attempts_used == 2
+    assert t_rb.read_head_commit(_REPO, _BRANCH) == prep.prepared_commit_sha
+
+
+def test_rollback_group_b2_transient_retry_exhausted() -> None:
+    auth, p, t_rb, cfg, prep, rb_env, v1_art, _, v2_c = _fresh_rollback_scenario(
+        "b2", max_retries=1
+    )
+    t_rb._fail_transient_remaining = 5
+    with pytest.raises(ReleaseError) as exc:
+        execute_forward_rollback(
+            persistence=p,
+            transport=t_rb,
+            target_config=cfg,
+            failing_release_id="rel_b2_v2",
+            incident_reference="INC-b2",
+            rollback_event_id="e_b2",
+            actor="job_11",
+            prior_artifact_bytes=v1_art,
+            prior_content_auth=_PriorAuth(),
+            prepared_rollback=prep,
+            rollback_authorization_envelope=rb_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc.value.code == "DEPLOYMENT_TRANSPORT_FAILED"
+    assert t_rb.read_head_commit(_REPO, _BRANCH) == v2_c
+    assert p.load_snapshot().lifecycles["rel_b2_v2"].state == ReleaseState.ROLLING_BACK
+
+
+def test_rollback_group_b3_ambiguous_after_land_reconciles() -> None:
+    auth, p, t_rb, cfg, prep, rb_env, v1_art, _, _ = _fresh_rollback_scenario("b3")
+    t_rb._ambiguous_after_write = True
+    res = execute_forward_rollback(
+        persistence=p,
+        transport=t_rb,
+        target_config=cfg,
+        failing_release_id="rel_b3_v2",
+        incident_reference="INC-b3",
+        rollback_event_id="e_b3",
+        actor="job_11",
+        prior_artifact_bytes=v1_art,
+        prior_content_auth=_PriorAuth(),
+        prepared_rollback=prep,
+        rollback_authorization_envelope=rb_env,
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        evaluation_time=_T0,
+        allow_synthetic=True,
+        for_production=False,
+    )
+    assert res.status == "reconciled"
+    assert t_rb.update_ref_calls == 1
+    assert t_rb.read_head_commit(_REPO, _BRANCH) == prep.prepared_commit_sha
+
+
+def test_rollback_group_b4_already_landed_skips_write() -> None:
+    auth, p, t_rb, cfg, prep, rb_env, v1_art, _, _ = _fresh_rollback_scenario("b4")
+    t_rb._head_sha = prep.prepared_commit_sha
+    res = execute_forward_rollback(
+        persistence=p,
+        transport=t_rb,
+        target_config=cfg,
+        failing_release_id="rel_b4_v2",
+        incident_reference="INC-b4",
+        rollback_event_id="e_b4",
+        actor="job_11",
+        prior_artifact_bytes=v1_art,
+        prior_content_auth=_PriorAuth(),
+        prepared_rollback=prep,
+        rollback_authorization_envelope=rb_env,
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        evaluation_time=_T0,
+        allow_synthetic=True,
+        for_production=False,
+    )
+    assert res.status == "reconciled"
+    assert res.attempts_used == 0
+    assert t_rb.update_ref_calls == 0
+
+
+def test_rollback_group_b5_external_head_divergence() -> None:
+    auth, p, t_rb, cfg, prep, rb_env, v1_art, _, _ = _fresh_rollback_scenario("b5")
+    t_rb.advance_external_head(_OTHER_SHA, files={"README.md": b"external"})
+    with pytest.raises(ReleaseError) as exc:
+        execute_forward_rollback(
+            persistence=p,
+            transport=t_rb,
+            target_config=cfg,
+            failing_release_id="rel_b5_v2",
+            incident_reference="INC-b5",
+            rollback_event_id="e_b5",
+            actor="job_11",
+            prior_artifact_bytes=v1_art,
+            prior_content_auth=_PriorAuth(),
+            prepared_rollback=prep,
+            rollback_authorization_envelope=rb_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc.value.code == "RECONCILIATION_CONFLICT_HEAD_ADVANCED"
+    assert t_rb.read_head_commit(_REPO, _BRANCH) == _OTHER_SHA
+
+
+def test_rollback_group_b6_unexpected_return_sha() -> None:
+    auth, p, t_rb, cfg, prep, rb_env, v1_art, _, v2_c = _fresh_rollback_scenario("b6")
+
+    class _WrongReturnTransport(MockGitHubNativeTransport):
+        def update_ref_exact_cas(
+            self,
+            *,
+            repository: str,
+            branch: str,
+            qualified_ref: str,
+            before_oid: str,
+            after_oid: str,
+            force: bool = False,
+        ) -> str:
+            super().update_ref_exact_cas(
+                repository=repository,
+                branch=branch,
+                qualified_ref=qualified_ref,
+                before_oid=before_oid,
+                after_oid=after_oid,
+                force=force,
+            )
+            return _OTHER_SHA
+
+    t_wr = _WrongReturnTransport(
+        repository=_REPO,
+        branch=_BRANCH,
+        initial_commit_sha=_BASE_SHA,
+        initial_files={"index.html": b"<html>site</html>"},
+    )
+    t_wr._commits = dict(t_rb._commits)
+    t_wr._blobs = dict(t_rb._blobs)
+    t_wr._head_sha = v2_c
+    with pytest.raises(ReleaseError) as exc:
+        execute_forward_rollback(
+            persistence=p,
+            transport=t_wr,
+            target_config=cfg,
+            failing_release_id="rel_b6_v2",
+            incident_reference="INC-b6",
+            rollback_event_id="e_b6",
+            actor="job_11",
+            prior_artifact_bytes=v1_art,
+            prior_content_auth=_PriorAuth(),
+            prepared_rollback=prep,
+            rollback_authorization_envelope=rb_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc.value.code == "DEPLOYMENT_COMMIT_MISMATCH"
+
+
+def test_rollback_group_b7_post_mutation_head_mismatch() -> None:
+    auth, p, t_rb, cfg, prep, rb_env, v1_art, _, v2_c = _fresh_rollback_scenario("b7")
+
+    class _PostHeadMismatchTransport(MockGitHubNativeTransport):
+        def update_ref_exact_cas(
+            self,
+            *,
+            repository: str,
+            branch: str,
+            qualified_ref: str,
+            before_oid: str,
+            after_oid: str,
+            force: bool = False,
+        ) -> str:
+            res = super().update_ref_exact_cas(
+                repository=repository,
+                branch=branch,
+                qualified_ref=qualified_ref,
+                before_oid=before_oid,
+                after_oid=after_oid,
+                force=force,
+            )
+            self._head_sha = _OTHER_SHA
+            return res
+
+    t_pm = _PostHeadMismatchTransport(
+        repository=_REPO,
+        branch=_BRANCH,
+        initial_commit_sha=_BASE_SHA,
+        initial_files={"index.html": b"<html>site</html>"},
+    )
+    t_pm._commits = dict(t_rb._commits)
+    t_pm._blobs = dict(t_rb._blobs)
+    t_pm._head_sha = v2_c
+    with pytest.raises(ReleaseError) as exc:
+        execute_forward_rollback(
+            persistence=p,
+            transport=t_pm,
+            target_config=cfg,
+            failing_release_id="rel_b7_v2",
+            incident_reference="INC-b7",
+            rollback_event_id="e_b7",
+            actor="job_11",
+            prior_artifact_bytes=v1_art,
+            prior_content_auth=_PriorAuth(),
+            prepared_rollback=prep,
+            rollback_authorization_envelope=rb_env,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc.value.code == "DEPLOYMENT_COMMIT_MISMATCH"
+
+
+def test_rollback_group_c_missing_intent_and_recovery_exception_fallback() -> None:
+    auth, p, t_rb, cfg, prep, rb_env, v1_art, v1_c, _ = _fresh_rollback_scenario("gc")
+
+    # Line 470: finalize_rollback_recovery without persisted rollback intent
+    with pytest.raises(ReleaseError) as exc_mi:
+        finalize_rollback_recovery(
+            persistence=p,
+            failing_release_id="rel_gc_v2",
+            event_id="e_gc_mi",
+            operator="job_11",
+            incident_reference="INC-gc",
+            reason="missing intent",
+            recovery_verification_evidence=None,
+            recovery_verifier=None,
+            recovery_receipt_envelope=None,
+            receipt_authority=auth,
+            expected_issuer_id=_ISSUER,
+            evaluation_time=_T0,
+            prior_content_auth=_PriorAuth(),
+            rollback_commit_sha=prep.prepared_commit_sha,
+            rollback_tree_sha=prep.prepared_tree_sha,
+            allow_synthetic=True,
+            for_production=False,
+        )
+    assert exc_mi.value.code == "ROLLBACK_INTENT_MISSING"
+
+    # Lines 572-573: valid-shaped recovery evidence with bad receipt triggers exception fallback
+    rb_res = execute_forward_rollback(
+        persistence=p,
+        transport=t_rb,
+        target_config=cfg,
+        failing_release_id="rel_gc_v2",
+        incident_reference="INC-gc",
+        rollback_event_id="e_gc_rb",
+        actor="job_11",
+        prior_artifact_bytes=v1_art,
+        prior_content_auth=_PriorAuth(),
+        prepared_rollback=prep,
+        rollback_authorization_envelope=rb_env,
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        evaluation_time=_T0,
+        allow_synthetic=True,
+        for_production=False,
+    )
+    snap = p.load_snapshot()
+    v1_lc = snap.lifecycles["rel_gc_v1"]
+    v1_man = snap.manifests["rel_gc_v1"]
+    assert v1_man.manifest_digest is not None
+    rec_ev = RecoveryVerificationEvidence(
+        failing_release_id="rel_gc_v2",
+        prior_release_id="rel_gc_v1",
+        prior_binding_digest=compute_candidate_binding_digest(v1_lc.candidate_binding),
+        prior_manifest_digest=v1_man.manifest_digest,
+        incident_reference="INC-gc",
+        deployment_target=_TARGET,
+        target_commit_sha=v1_c,
+        deployment_identifier="dep_gc_v1",
+        observed_content_digest=_CNT_CANON_SHA,
+        observed_cv_sha256=_CV_SHA,
+        observed_artifact_digests=dict(
+            sorted(v1_lc.candidate_binding.public_asset_digests.items())
+        ),
+        site_http_status=200,
+        cv_http_status=200,
+        verified_at=_T0,
+        evidence_classification="synthetic",
+        verifier_id=_VERIFIER_ID,
+        forward_rollback_commit_sha=rb_res.rollback_commit_sha,
+        forward_rollback_tree_sha=rb_res.rollback_tree_sha,
+    )
+    bad_rec_env = auth.issue_receipt(
+        receipt_id="rcpt_bad_rec_gc",
+        purpose="recovery_verification",
+        issuer_id=_ISSUER,
+        key_id="k1",
+        release_id="rel_gc_v2",
+        payload_digest=f"sha256:{'0' * 64}",
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=1),
+    )
+    rr_lc, rr_snap = finalize_rollback_recovery(
+        persistence=p,
+        failing_release_id="rel_gc_v2",
+        event_id="e_gc_fail",
+        operator="job_11",
+        incident_reference="INC-gc",
+        reason="bad receipt fallback",
+        recovery_verification_evidence=rec_ev,
+        recovery_verifier=SyntheticRecoveryVerifier(verifier_id=_VERIFIER_ID),
+        recovery_receipt_envelope=bad_rec_env,
+        receipt_authority=auth,
+        expected_issuer_id=_ISSUER,
+        evaluation_time=_T0,
+        prior_content_auth=_PriorAuth(),
+        rollback_commit_sha=rb_res.rollback_commit_sha,
+        rollback_tree_sha=rb_res.rollback_tree_sha,
+        allow_synthetic=True,
+        for_production=False,
+    )
+    assert rr_lc.state == ReleaseState.RECOVERY_REQUIRED
+    assert rr_snap.recovery_required is True
+    assert rr_snap.last_verified_release_id == "rel_gc_v1"

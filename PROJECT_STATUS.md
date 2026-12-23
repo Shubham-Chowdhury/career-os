@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-23
-**Last Reviewed Prompt:** `PROMPT 015-C4b — TEST MODULE IMPORT REGRESSION`
-**Current Phase:** `Phase 7 — T-702 Part 2B Test Import Regression` (**`T-602`, `T-701`, `T-702 Part 1` & `Part 2A` (`CI #97`), `015-C1a`–`015-C3b` (`CI #103` at `8cc4fc3`) `HOSTED SYNTHETIC CI VERIFIED (NOT PRODUCTION-QUALIFIED)`; `CI #105` (`887ae3e`) failed collection on `from tests.test_release_http_publication_and_rollback import ...`; `Prompt 015-C4b` `IMPLEMENTED — AWAITING HOSTED CI #106`; `T-703` & `Phase 8` `NOT STARTED`; `CP-6` `PENDING`; `CP-7` `PENDING`; `OQ-05` `PENDING`; `OQ-07` `UNRESOLVED (MANUAL APPROVAL DEFAULT)`; `PRODUCTION PUBLISHING: DISABLED`**)
+**Last Reviewed Prompt:** `PROMPT 015-C4c — ROLLBACK BRANCH COVERAGE CLOSURE`
+**Current Phase:** `Phase 7 — T-702 Part 2B Rollback Coverage Closure` (**`T-602`, `T-701`, `T-702 Part 1` & `Part 2A` (`CI #97`), `015-C1a`–`015-C3b` (`CI #103` at `8cc4fc3`) `HOSTED SYNTHETIC CI VERIFIED (NOT PRODUCTION-QUALIFIED)`; `CI #106` (`f70a70e`) passed `458` tests / mypy / Ruff / `http_verify.py` `98.22%` / `publication.py` `91.43%` / `persistence.py` `90.54%` and failed solely on `rollback.py` `82.53%`; `Prompt 015-C4c` `IMPLEMENTED — AWAITING HOSTED CI #107`; `T-703` & `Phase 8` `NOT STARTED`; `CP-6` `PENDING`; `CP-7` `PENDING`; `OQ-05` `PENDING`; `OQ-07` `UNRESOLVED (MANUAL APPROVAL DEFAULT)`; `PRODUCTION PUBLISHING: DISABLED`**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -204,6 +204,9 @@
 - **Hosted Foundation CI #105 (`887ae3e34e64868f63f8295cc1b4bffac924d191`, FAILURE — cross-test import collision):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/51377688024` (Job `158738931003`) — **Passed:** Ruff lint/format (`182` files), lock parity (`31` packages), Docker worker, CLI smoke. **Failed:** mypy duplicate module name (`test_release_http_publication_and_rollback` vs `tests.test_release_http_publication_and_rollback`) and pytest collection (`ModuleNotFoundError: No module named 'tests'` at `tests/test_release_rollback_identity_and_edges.py:8`; no coverage file produced).
 - **Prompt 015-C4b (`AWAITING HOSTED CI #106`):** Moved both tests verbatim into `tests/test_release_http_publication_and_rollback.py` and deleted `tests/test_release_rollback_identity_and_edges.py`. No production source changes; production publishing **DISABLED**.
 
+- **Hosted Foundation CI #106 (`f70a70efe7b8528843b05d96a6d6227e53b9e8c8`, FAILURE — sole `rollback.py` coverage gate):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/51378941036` (Job `158743304180`) — **Passed:** `458` pytest tests (`50.85s`), strict mypy (`181` files), Ruff lint/format, `31` locked packages, Docker worker, CLI smoke, `95%` overall, `95.51%` aggregate protected (`http_verify.py` `98.22%`, `models.py` `96.85%`, `persistence.py` `90.54%`, `publication.py` `91.43%`, `state_machine.py` `98.58%`, `store.py` `91.24%`, `verification.py` `100.00%`). **Sole failure:** `rollback.py` `82.53%` (`< 90.00%`).
+- **Prompt 015-C4c (test-only, `AWAITING HOSTED CI #107`):** Added isolated Group A, Group B (B1–B7), and Group C rollback branch tests to `tests/test_release_http_publication_and_rollback.py`. Zero production source changes; production publishing **DISABLED**.
+
 ## 4. Next Permitted Task
 
-**Next: Hosted dispatch of `CareerOS Foundation CI` #106 on `main` to verify `Prompt 015-C4b`. `T-702 Part 2B` remains `AWAITING HOSTED CI #106` (not verified); `T-703`, `CP-6`, `CP-7`, and `Phase 8` pending; `OQ-05` & `OQ-07` open; production publishing DISABLED.**
+**Next: Hosted dispatch of `CareerOS Foundation CI` #107 on `main` to verify `Prompt 015-C4c`. `T-702 Part 2B` remains `AWAITING HOSTED CI #107`; `T-703`, `CP-6`, `CP-7`, and `Phase 8` pending; `OQ-05` & `OQ-07` open; production publishing DISABLED.**
