@@ -2250,6 +2250,7 @@ def test_rollback_group_b2_transient_retry_exhausted() -> None:
 
 def test_rollback_group_b3_ambiguous_after_land_reconciles() -> None:
     auth, p, t_rb, cfg, prep, rb_env, v1_art, _, _ = _fresh_rollback_scenario("b3")
+    calls_before = t_rb.update_ref_calls
     t_rb._ambiguous_after_write = True
     res = execute_forward_rollback(
         persistence=p,
@@ -2270,12 +2271,13 @@ def test_rollback_group_b3_ambiguous_after_land_reconciles() -> None:
         for_production=False,
     )
     assert res.status == "reconciled"
-    assert t_rb.update_ref_calls == 1
+    assert t_rb.update_ref_calls - calls_before == 1
     assert t_rb.read_head_commit(_REPO, _BRANCH) == prep.prepared_commit_sha
 
 
 def test_rollback_group_b4_already_landed_skips_write() -> None:
     auth, p, t_rb, cfg, prep, rb_env, v1_art, _, _ = _fresh_rollback_scenario("b4")
+    calls_before = t_rb.update_ref_calls
     t_rb._head_sha = prep.prepared_commit_sha
     res = execute_forward_rollback(
         persistence=p,
@@ -2297,7 +2299,7 @@ def test_rollback_group_b4_already_landed_skips_write() -> None:
     )
     assert res.status == "reconciled"
     assert res.attempts_used == 0
-    assert t_rb.update_ref_calls == 0
+    assert t_rb.update_ref_calls - calls_before == 0
 
 
 def test_rollback_group_b5_external_head_divergence() -> None:
