@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-23
-**Last Reviewed Prompt:** `PROMPT 015-C4a — PUBLICATION REGRESSIONS & FORWARD ROLLBACK IDENTITY`
-**Current Phase:** `Phase 7 — T-702 Part 2B Publication Regressions & Forward Rollback Identity` (**`T-602`, `T-701`, `T-702 Part 1` & `Part 2A` (`CI #97`), `015-C1a`–`015-C3b` (`CI #103` at `8cc4fc3`) `HOSTED SYNTHETIC CI VERIFIED (NOT PRODUCTION-QUALIFIED)`; `CI #104` (`b2334c6`) failed `2` tests / `2` mypy errors / `publication.py` `77.14%` / `rollback.py` `21.30%` (`http_verify.py` `93.24%` PASS); `Prompt 015-C4a` `IMPLEMENTED — AWAITING HOSTED CI #105`; `T-703` & `Phase 8` `NOT STARTED`; `CP-6` `PENDING`; `CP-7` `PENDING`; `OQ-05` `PENDING`; `OQ-07` `UNRESOLVED (MANUAL APPROVAL DEFAULT)`; `PRODUCTION PUBLISHING: DISABLED`**)
+**Last Reviewed Prompt:** `PROMPT 015-C4b — TEST MODULE IMPORT REGRESSION`
+**Current Phase:** `Phase 7 — T-702 Part 2B Test Import Regression` (**`T-602`, `T-701`, `T-702 Part 1` & `Part 2A` (`CI #97`), `015-C1a`–`015-C3b` (`CI #103` at `8cc4fc3`) `HOSTED SYNTHETIC CI VERIFIED (NOT PRODUCTION-QUALIFIED)`; `CI #105` (`887ae3e`) failed collection on `from tests.test_release_http_publication_and_rollback import ...`; `Prompt 015-C4b` `IMPLEMENTED — AWAITING HOSTED CI #106`; `T-703` & `Phase 8` `NOT STARTED`; `CP-6` `PENDING`; `CP-7` `PENDING`; `OQ-05` `PENDING`; `OQ-07` `UNRESOLVED (MANUAL APPROVAL DEFAULT)`; `PRODUCTION PUBLISHING: DISABLED`**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -201,6 +201,9 @@
 - **Hosted Foundation CI #104 (`b2334c6bbdabcc032e633d8af98b365cd02a90e2`, FAILURE — fixture & mypy regressions + coverage):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/51150929449` (Job `157980190635`) — **Passed:** Ruff lint/format, `31` locked packages, `http_verify.py` `93.24%`, all other protected modules. **Failed:** `454 passed, 2 failed` (`50.36s`), strict mypy (`2` errors in `tests/test_release_http_publication_and_rollback.py`), `95%` overall, `94.78%` aggregate protected, `publication.py` `77.14%`, `rollback.py` `21.30%`.
 - **Prompt 015-C4a (`IMPLEMENTED — AWAITING HOSTED CI #105`):** Fixed missing `authorization_context` (`FIX-001`), invariant `edge_routes` mypy annotation (`FIX-002`), invalid `PortfolioContent(headline=...)` fixture (`FIX-003`), persisted/authenticated forward-rollback intent binding `rollback_*` fields + `forward_rollback_commit_sha`/`forward_rollback_tree_sha` on `RecoveryVerificationEvidence`/`RecoveryPayloadContext` (`FIX-004`, preserving legacy compatibility), and added independent tests in `tests/test_release_rollback_identity_and_edges.py` (`FIX-005`). Production publishing **DISABLED**.
 
+- **Hosted Foundation CI #105 (`887ae3e34e64868f63f8295cc1b4bffac924d191`, FAILURE — cross-test import collision):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/51377688024` (Job `158738931003`) — **Passed:** Ruff lint/format (`182` files), lock parity (`31` packages), Docker worker, CLI smoke. **Failed:** mypy duplicate module name (`test_release_http_publication_and_rollback` vs `tests.test_release_http_publication_and_rollback`) and pytest collection (`ModuleNotFoundError: No module named 'tests'` at `tests/test_release_rollback_identity_and_edges.py:8`; no coverage file produced).
+- **Prompt 015-C4b (`AWAITING HOSTED CI #106`):** Moved both tests verbatim into `tests/test_release_http_publication_and_rollback.py` and deleted `tests/test_release_rollback_identity_and_edges.py`. No production source changes; production publishing **DISABLED**.
+
 ## 4. Next Permitted Task
 
-**Next: Hosted dispatch of `CareerOS Foundation CI` #105 on `main` to verify `Prompt 015-C4a`. `T-702 Part 2B` remains NOT production-qualified; `T-703`, `CP-6`, `CP-7`, and `Phase 8` pending; `OQ-05` & `OQ-07` open; production publishing DISABLED.**
+**Next: Hosted dispatch of `CareerOS Foundation CI` #106 on `main` to verify `Prompt 015-C4b`. `T-702 Part 2B` remains `AWAITING HOSTED CI #106` (not verified); `T-703`, `CP-6`, `CP-7`, and `Phase 8` pending; `OQ-05` & `OQ-07` open; production publishing DISABLED.**
