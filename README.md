@@ -1,36 +1,118 @@
+<div align="center">
+
 # CareerOS
 
-A personal, production-grade, cloud-native, AI-assisted career intelligence and professional profile management platform.
+### Cloud-Native, Privacy-by-Default AI Career Intelligence & Profile Management Platform
 
-> **Current Status:** Phase 2–5, **`T-601` Parts 1 & 2** (`CI #59`), **`T-602`** (`CI #66`), **`T-701` Parts 1 & 2** (`CI #85`), **`T-702 Part 1`** (`CI #87`), **`T-702 Part 2A`** (`CI #97`), and **`015-C1a`–`015-C3b` (`CI #103` at `8cc4fc3`: `451 passed`, `96%` overall, `95.70%` aggregate, all release modules `>= 91.24%`)** are **Hosted Synthetic CI-Verified (not production-qualified)**. **`Prompt 015-C4`** (`T-702 Part 2B`: independent HTTP verification, authenticated publication finalization & forward-only rollback) is **implemented and awaiting hosted CI #104**. `T-703`, `CP-6`, `CP-7`, and `Phase 8` are **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production publishing is DISABLED (`release_ready=False`).** Zero modifications have been made to `Portfolio-v2`.
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![Pydantic v2](https://img.shields.io/badge/Pydantic-v2-E92063?style=for-the-badge&logo=pydantic&logoColor=white)](https://docs.pydantic.dev/)
+[![scikit-learn](https://img.shields.io/badge/scikit--learn-CPU_ML-F7931E?style=for-the-badge&logo=scikit-learn&logoColor=white)](https://scikit-learn.org/)
+[![Playwright](https://img.shields.io/badge/Playwright-Visual_QA-2EAD33?style=for-the-badge&logo=playwright&logoColor=white)](https://playwright.dev/)
+[![Ruff & Mypy](https://img.shields.io/badge/Ruff_+_Mypy-Strict-000000?style=for-the-badge&logo=ruff&logoColor=white)](pyproject.toml)
+[![CI Tests](https://img.shields.io/badge/Pytest-451%20Passed%20·%2096%25%20Cov-22C55E?style=for-the-badge)](tests)
+
+*Automates GitHub project discovery, certificate OCR ingestion, 9-dimensional project ranking, ATS-friendly PDF/DOCX CV generation, and design-preserving portfolio updates at **$0 recurring operating cost**.*
+
+[Architecture](#architecture) · [Core Engines](#core-engines) · [Quick Start](#quick-start) · [Verification](#verification) · [Documentation](#documentation-index)
+
+</div>
 
 ---
 
-## Objectives
-
-CareerOS automates the end-to-end lifecycle of keeping a developer's professional profile accurate, evidence-backed, and synchronised at **$0 additional recurring operating cost**:
-
-- **Discover & Analyse:** Monitor authorised public and private GitHub repositories, commits, dependencies, and READMEs.
-- **Ingest Credentials:** Process certificates from a private `career-vault` repository via OCR and PDF parsing.
-- **Evaluate & Rank:** Score projects using configurable weighted criteria (`100%` total) with a `5`-percentage-point replacement threshold, deterministic fallbacks, and eligible Gemini free-tier AI assistance.
-- **Generate & Preserve:** Produce ATS-friendly PDF and DOCX CVs and update an existing portfolio website's structured content without altering its visual design.
-- **Verify & Release:** Enforce strict QA gates (schema, privacy, hallucination, PDF/DOCX, Playwright) and support atomic releases, previews, and rollback every **240 elapsed hours** (10 days) or via manual dispatch.
+> **Current Status:** Phase 2–5, `T-601` Parts 1 & 2 (`CI #59`), `T-602` (`CI #66`), `T-701` Parts 1 & 2 (`CI #85`), `T-702 Part 1` (`CI #87`), `T-702 Part 2A` (`CI #97`), and `015-C1a`–`015-C3b` (`CI #103` at `8cc4fc3`: `451 passed`, `96%` overall, `95.70%` aggregate, all release modules `>= 91.24%`) are **Hosted Synthetic CI-Verified (not production-qualified)**. `Prompt 015-C4` (`T-702 Part 2B`: independent HTTP verification, authenticated publication finalization & forward-only rollback) is **implemented and awaiting hosted CI #104**. `T-703`, `CP-6`, `CP-7`, and `Phase 8` are **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production publishing is DISABLED (`release_ready=False`).** Zero modifications have been made to `Portfolio`.
 
 ---
 
-## Architecture Summary
+## About
 
-CareerOS is designed as a **Python 3.12 modular monolith** executed on ephemeral **GitHub Actions Linux runners**, backed by three logical repositories:
+**CareerOS** automates the end-to-end lifecycle of keeping a developer's professional profile accurate, evidence-backed, and synchronized—without sacrificing privacy, deterministic reliability, or existing site design:
 
-1. **`career-os`** (Private): Application source code, schemas, tests, templates, and workflows.
-2. **`career-vault`** (Private): Canonical JSON career knowledge base, certificates, preferences, and release history.
-3. **Existing Portfolio** (Owner's repo): Existing website implementation + content adapter + downloadable public CV.
+- **Discover & Analyse:** Monitors authorized public and private GitHub repositories, commits, dependencies, and READMEs with incremental hashing.
+- **Ingest Credentials:** Processes certificates from a private `career-vault` repository via isolated OCR and PDF parsing (`Dockerfile.cert-worker`).
+- **Evaluate & Rank:** Scores projects across nine weighted dimensions (`100%` total) with a `5`-percentage-point replacement threshold, CPU preference learning (`LogisticRegression`), deterministic fallbacks, and eligible Gemini free-tier AI assistance.
+- **Generate & Preserve:** Renders ATS-friendly PDF (Typst) and DOCX (`python-docx`) CVs and updates an existing portfolio's structured content without altering its visual layout.
+- **Verify & Release:** Enforces strict QA gates (schema, privacy/PII, grounding/hallucination, PDF/DOCX, Playwright) and supports atomic releases, previews, and forward-only rollback every **240 elapsed hours** (10 days) or via manual dispatch.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system topology and module boundaries.
+---
+
+## Architecture
+
+CareerOS runs as a **Python 3.12 modular monolith** on ephemeral **GitHub Actions Linux runners**, backed by three logical repositories:
+
+```mermaid
+flowchart LR
+    GH["GitHub Collectors &<br/>Career Vault (OCR)"] --> INT["Intelligence &<br/>9-D Ranking + CPU ML"]
+    INT --> GEN["Typst PDF / DOCX CV &<br/>Portfolio Content Adapter"]
+    GEN --> QA["MOD-07 QA Gates<br/>(Privacy · Grounding · Playwright)"]
+    QA --> REL["Release State Machine<br/>(Preview · Approve · Rollback)"]
+```
+
+1. **`career-os`** *(Private)*: Application source code (`src/careeros/`), Pydantic v2 schemas, Typst templates, QA suites, and workflows.
+2. **`career-vault`** *(Private)*: Canonical JSON career knowledge base, certificates, preferences, and release history.
+3. **Existing Portfolio** *(Owner's repo)*: Existing website implementation + content-only adapter + downloadable public CV.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full module boundaries and deployment topology.
+
+---
+
+## Core Engines
+
+| Module | Responsibility | Key Stack |
+| :--- | :--- | :--- |
+| **Collectors & Vault** | GitHub API discovery, incremental hashing, PII-safe state storage | Python 3.12, Pydantic v2, SQLite |
+| **Certificate Engine** | Isolated OCR worker, field extraction, confidence & expiry tracking | Docker, `pypdf`, Pillow |
+| **Intelligence & Ranking** | Grounded Gemini free-tier contracts, deterministic fallbacks, 9-D scoring | Gemini API, `scikit-learn` |
+| **Preference Learning** | Leakage-safe historical feedback dataset, CPU `LogisticRegression` | `scikit-learn`, JSON artifacts |
+| **CV Engine** | Tailored project/skill selection, Typst PDF & `python-docx` rendering, ATS check | Typst, `python-docx`, `pypdf` |
+| **Portfolio Integration** | Content-only discovery & patching with zero visual design drift | Content adapter contracts |
+| **QA Engine (`MOD-07`)** | Privacy/PII scan, hallucination grounding, artifact & Playwright checks | Pytest, Playwright (`browser_qa/`) |
+| **Release Orchestrator** | Atomic state machine, preview verification, authenticated publish & rollback | GitHub Actions, HTTP verifier |
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **Python 3.12+**
+- **Node.js 20+** *(optional, for `browser_qa/` Playwright visual verification)*
+
+```powershell
+# 1. Clone & create virtual environment
+git clone https://github.com/Shubham-Chowdhury/career-os.git
+cd career-os
+
+py -3.12 -m venv .venv
+.venv\Scripts\activate
+python -m pip install --upgrade pip
+pip install -r requirements-ci.lock
+pip install -e ".[dev,ml]"
+```
+
+### Run CLI
+
+```powershell
+careeros --help
+```
+
+---
+
+## Verification
+
+```powershell
+# Run full test suite with branch coverage
+.\.venv\Scripts\pytest -q
+
+# Lint & strict static type checking
+.\.venv\Scripts\ruff check src tests
+.\.venv\Scripts\mypy src
+```
 
 ---
 
 ## Documentation Index
+
+<details>
+<summary><strong>Full Specification, Architecture & Engineering Docs (25 Files)</strong></summary>
 
 | Document | Purpose |
 | :--- | :--- |
@@ -59,3 +141,5 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system topology an
 | [docs/OPEN_QUESTIONS.md](docs/OPEN_QUESTIONS.md) | Unresolved owner-specific inputs required before integration phases |
 | [docs/REQUIREMENTS_TRACEABILITY.md](docs/REQUIREMENTS_TRACEABILITY.md) | End-to-end mapping of `REQ-*` IDs, modules, tasks, and `TEST-*` IDs |
 | [docs/AGENT_TOOLING.md](docs/AGENT_TOOLING.md) | Verified vs. configured Antigravity tools, MCP servers, skills, and subagents |
+
+</details>
