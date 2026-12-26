@@ -1,10 +1,12 @@
 """Production vault bootstrap & private execution boundary (`Phase 8`, `T-801 Part 1`).
 
 Provides canonical empty vault bundle construction, fail-closed local directory
-bootstrap with symlink/unexpected-file guards, and a fail-closed remote GitHub
-vault preflight/bootstrap guard that enforces private visibility, repository
-identity, non-truncated tree inspection, post-write readback, and production
-mutation lockout until Phase 8 qualification completes.
+bootstrap with symlink/unexpected-file guards (note: `FileVaultStorage` performs
+individual atomic file replacements in an isolated directory, not a distributed
+all-files atomic transaction), and a fail-closed remote GitHub vault
+preflight/bootstrap guard enforcing private visibility, repository identity,
+non-truncated recursive tree validation, exact unrelated-entry preservation,
+post-write readback, and production mutation lockout until Phase 8 qualification.
 """
 
 from __future__ import annotations
@@ -26,9 +28,9 @@ from careeros.errors import (
     StaleRevisionError,
     StorageError,
 )
+from careeros.git_oid import is_valid_git_oid
 from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel
-from careeros.release.provider import is_valid_git_oid
 from careeros.vault.github_store import GitHubVaultStorage
 from careeros.vault.models import (
     ALLOWED_VAULT_WRITE_PATHS,
@@ -43,6 +45,9 @@ from careeros.vault.store import (
 )
 
 _RUN_ID_RE: Final[re.Pattern[str]] = re.compile(r"^run_[a-zA-Z0-9_-]{3,64}$")
+_ALLOWED_TREE_TYPES: Final[frozenset[str]] = frozenset({"blob", "tree"})
+_ALLOWED_REGULAR_FILE_MODES: Final[frozenset[str]] = frozenset({"100644", "100755"})
+_ALLOWED_TREE_MODES: Final[frozenset[str]] = frozenset({"100644", "100755", "040000", "120000"})
 
 
 class VaultBootstrapReport(StrictBaseModel):
@@ -68,7 +73,17 @@ class RemoteVaultTargetPolicy(StrictBaseModel):
     expected_repo_node_id: StrictStr | None = Field(default=None, max_length=128)
     require_private: StrictBool = True
     require_exact_cas: StrictBool = True
+    allow_simulated_rest_mutation: StrictBool = False
     for_production: StrictBool = True
+
+
+class RemoteTreeEntry(StrictBaseModel):
+    """Validated GitHub recursive tree entry used for exact preservation checks."""
+
+    path: NonEmptyStr = Field(max_length=512)
+    entry_type: Literal["blob", "tree"]
+    mode: NonEmptyStr = Field(max_length=16)
+    sha: NonEmptyStr = Field(max_length=64)
 
 
 class RemoteVaultPreflightResult(StrictBaseModel):
@@ -82,6 +97,7 @@ class RemoteVaultPreflightResult(StrictBaseModel):
     head_commit_sha: NonEmptyStr = Field(max_length=128)
     base_tree_sha: NonEmptyStr = Field(max_length=128)
     vault_state: Literal["uninitialized", "initialized"]
+    unrelated_entries: dict[StrictStr, RemoteTreeEntry]
     unrelated_files_count: StrictInt = Field(ge=0)
 
 
@@ -221,13 +237,56 @@ def _api_url(api_host: str, path: str, query: dict[str, str] | None = None) -> s
     return base
 
 
+def _is_safe_tree_path(path: str) -> bool:
+    if not path or path != path.strip():
+        return False
+    if "\x00" in path or "\\" in path or path.startswith("/") or "//" in path:
+        return False
+    return all(part not in {"", ".", ".."} for part in path.split("/"))
+
+
+def _parse_remote_tree_entries(raw_tree: list[object]) -> dict[str, RemoteTreeEntry]:
+    entries: dict[str, RemoteTreeEntry] = {}
+    for item in raw_tree:
+        if not isinstance(item, dict):
+            raise GitHubResponseError("Remote tree entry must be a JSON object.")
+        path = item.get("path")
+        entry_type = item.get("type")
+        mode = item.get("mode")
+        sha = item.get("sha")
+        if (
+            not isinstance(path, str)
+            or not _is_safe_tree_path(path)
+            or not isinstance(entry_type, str)
+            or entry_type not in _ALLOWED_TREE_TYPES
+            or not isinstance(mode, str)
+            or mode not in _ALLOWED_TREE_MODES
+            or not isinstance(sha, str)
+            or not is_valid_git_oid(sha)
+        ):
+            raise GitHubResponseError("Remote tree entry failed path/type/mode/OID validation.")
+        if path in entries:
+            raise StorageError(f"Duplicate path rejected in remote tree: '{path}'.")
+        validated_type: Literal["blob", "tree"] = "blob" if entry_type == "blob" else "tree"
+        entries[path] = RemoteTreeEntry(
+            path=path,
+            entry_type=validated_type,
+            mode=mode,
+            sha=sha,
+        )
+    return entries
+
+
 def verify_remote_vault_repository(
     client: RateLimitedGitHubClient,
     *,
     policy: RemoteVaultTargetPolicy,
     api_host: str = DEFAULT_GITHUB_API_HOST,
 ) -> RemoteVaultPreflightResult:
-    """Verify remote repository identity, private visibility, branch OID, and tree state."""
+    """Verify remote repository identity, private visibility, branch OID, and exact tree."""
+    if not policy.require_private:
+        raise StorageError("Refusing vault operation: require_private cannot be disabled.")
+
     owner_q = urllib.parse.quote(policy.expected_owner, safe="")
     repo_q = urllib.parse.quote(policy.expected_repo, safe="")
     prefix = f"/repos/{owner_q}/{repo_q}"
@@ -257,7 +316,7 @@ def verify_remote_vault_repository(
         raise GitHubResponseError("Remote vault repository payload missing immutable node_id.")
     if policy.expected_repo_node_id is not None and node_id != policy.expected_repo_node_id:
         raise StorageError("Remote vault repository immutable node_id mismatch.")
-    if policy.require_private and (is_private is not True or visibility != "private"):
+    if is_private is not True or visibility != "private":
         raise StorageError("Refusing vault operation: target repository is not private.")
 
     branch_q = urllib.parse.quote(policy.expected_branch, safe="/")
@@ -290,31 +349,34 @@ def verify_remote_vault_repository(
     if tree_obj.get("truncated") is True:
         raise StorageError("Remote vault tree response was truncated; refusing unsafe write.")
 
-    tree_paths: set[str] = set()
-    for item in tree_obj["tree"]:
-        if isinstance(item, dict) and isinstance(item.get("path"), str):
-            tree_paths.add(item["path"])
+    entries = _parse_remote_tree_entries(tree_obj["tree"])
+    managed_files: set[str] = set()
+    unrelated: dict[str, RemoteTreeEntry] = {}
 
-    unexpected_managed = [
-        p
-        for p in sorted(tree_paths)
-        if p.startswith("state/") and p not in ALLOWED_VAULT_WRITE_PATHS
-    ]
-    if unexpected_managed:
-        raise StorageError(
-            f"Unexpected managed file in remote vault state directory: '{unexpected_managed[0]}'."
-        )
+    for path, entry in sorted(entries.items()):
+        if path == "state":
+            if entry.entry_type != "tree" or entry.mode != "040000":
+                raise StorageError("Remote 'state' entry must be a directory tree.")
+            continue
+        if path.startswith("state/"):
+            if path not in ALLOWED_VAULT_WRITE_PATHS:
+                raise StorageError(
+                    f"Unexpected managed file in remote vault state directory: '{path}'."
+                )
+            if entry.entry_type != "blob" or entry.mode not in _ALLOWED_REGULAR_FILE_MODES:
+                raise StorageError(f"Managed vault path '{path}' must be a regular blob file.")
+            managed_files.add(path)
+        else:
+            unrelated[path] = entry
 
-    present = ALLOWED_VAULT_WRITE_PATHS & tree_paths
-    if not present:
+    if not managed_files:
         vault_state: Literal["uninitialized", "initialized"] = "uninitialized"
-    elif present == ALLOWED_VAULT_WRITE_PATHS:
+    elif frozenset(managed_files) == ALLOWED_VAULT_WRITE_PATHS:
         vault_state = "initialized"
     else:
-        missing = sorted(ALLOWED_VAULT_WRITE_PATHS - present)
+        missing = sorted(ALLOWED_VAULT_WRITE_PATHS - frozenset(managed_files))
         raise StorageError(f"Partially initialized remote vault; missing '{missing[0]}'.")
 
-    unrelated_count = len(tree_paths - present)
     return RemoteVaultPreflightResult(
         owner=owner_login,
         repo=repo_name,
@@ -324,7 +386,8 @@ def verify_remote_vault_repository(
         head_commit_sha=head_sha,
         base_tree_sha=base_tree_sha,
         vault_state=vault_state,
-        unrelated_files_count=unrelated_count,
+        unrelated_entries=unrelated,
+        unrelated_files_count=len(unrelated),
     )
 
 
@@ -338,7 +401,7 @@ def bootstrap_remote_vault_guarded(
     allow_existing: bool = True,
     api_host: str = DEFAULT_GITHUB_API_HOST,
 ) -> VaultBootstrapReport:
-    """Fail-closed remote vault bootstrap enforcing private target, CAS, and readback."""
+    """Fail-closed remote vault bootstrap enforcing private target, CAS, and exact tree."""
     if policy.for_production:
         raise ReleaseError(
             "Production remote vault bootstrap is disabled until Phase 8 qualification.",
@@ -348,6 +411,11 @@ def bootstrap_remote_vault_guarded(
         raise StorageError(
             "GitHubVaultStorage REST ref PATCH lacks exact beforeOid CAS; "
             "require_exact_cas=True blocks live mutation until GraphQL updateRefs is integrated."
+        )
+    if not policy.allow_simulated_rest_mutation:
+        raise StorageError(
+            "Remote REST vault mutation is simulation-only and requires "
+            "allow_simulated_rest_mutation=True."
         )
 
     canonical = build_canonical_initial_bundle(now=now, run_id=run_id)
@@ -396,13 +464,16 @@ def bootstrap_remote_vault_guarded(
     ):
         raise StorageError("Post-write remote vault readback verification failed.")
 
-    # Confirm unrelated files in the repository were preserved after initialization.
+    # Verify exact preservation (path, type, mode, OID) of every unrelated repository entry.
     post_preflight = verify_remote_vault_repository(client, policy=policy, api_host=api_host)
     if (
         post_preflight.head_commit_sha != handle.revision_id
-        or post_preflight.unrelated_files_count != preflight.unrelated_files_count
+        or post_preflight.vault_state != "initialized"
+        or post_preflight.unrelated_entries != preflight.unrelated_entries
     ):
-        raise StorageError("Post-write remote vault tree verification failed.")
+        raise StorageError(
+            "Post-write remote vault tree verification failed: unrelated entries altered."
+        )
 
     return VaultBootstrapReport(
         status="initialized",

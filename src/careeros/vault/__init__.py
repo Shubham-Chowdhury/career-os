@@ -1,6 +1,7 @@
 """Career Vault storage contracts, GitHub adapter, SQLite index, and orchestrator."""
 
 from careeros.vault.bootstrap import (
+    RemoteTreeEntry,
     RemoteVaultPreflightResult,
     RemoteVaultTargetPolicy,
     VaultBootstrapReport,
@@ -43,6 +44,7 @@ __all__ = [
     "FileVaultStorage",
     "GitHubVaultStorage",
     "InMemoryVaultStorage",
+    "RemoteTreeEntry",
     "RemoteVaultPreflightResult",
     "RemoteVaultTargetPolicy",
     "VaultBootstrapReport",

@@ -9,23 +9,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import re
 from typing import Final, Literal, Protocol
 
 from pydantic import Field, StrictBool, StrictStr
 
 from careeros.errors import ReleaseError, StaleRevisionError
+from careeros.git_oid import is_valid_git_oid
 from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel
 from careeros.release.models import sha256_bytes
 
-_GIT_OID_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}$")
 _DEFAULT_FILE_MODE: Final[str] = "100644"
-
-
-def is_valid_git_oid(sha: str) -> bool:
-    """Return True if `sha` is a lowercase 40-character hexadecimal Git object ID."""
-    return bool(_GIT_OID_RE.fullmatch(sha))
 
 
 def _git_blob_oid(content: bytes) -> str:

@@ -1,10 +1,14 @@
-"""Regression tests Groups A-E for private vault bootstrap & execution boundary (`017-A`)."""
+"""Regression tests Groups A-E + fresh-process imports for vault bootstrap (`017-A1`)."""
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import re
+import subprocess
+import sys
+import textwrap
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +25,8 @@ from careeros.errors import (
     StaleRevisionError,
     StorageError,
 )
+from careeros.git_oid import is_valid_git_oid
+from careeros.release.provider import is_valid_git_oid as provider_is_valid_git_oid
 from careeros.vault.bootstrap import (
     RemoteVaultTargetPolicy,
     bootstrap_local_vault,
@@ -35,7 +41,28 @@ _BASE_SHA = "1" * 40
 _TREE_SHA = "2" * 40
 _NEW_TREE_SHA = "3" * 40
 _NEW_COMMIT_SHA = "4" * 40
+_UNREL_SHA_1 = "a" * 40
+_UNREL_SHA_2 = "b" * 40
+_UNREL_SHA_3 = "c" * 40
+_UNREL_SHA_4 = "d" * 40
+_STATE_DIR_SHA = "e" * 40
+_BLOB_SHA = "f" * 40
 _SECRET_CANARY = "ghp_secret_vault_canary_do_not_leak_999"
+
+
+def _realistic_initial_tree() -> list[dict[str, str]]:
+    return [
+        {"path": "README.md", "type": "blob", "mode": "100644", "sha": _UNREL_SHA_1},
+        {"path": "OWNER_INPUTS.md", "type": "blob", "mode": "100644", "sha": _UNREL_SHA_2},
+        {"path": "certificates", "type": "tree", "mode": "040000", "sha": _UNREL_SHA_3},
+        {"path": "certificates/raw", "type": "tree", "mode": "040000", "sha": _UNREL_SHA_4},
+        {
+            "path": "certificates/raw/cert.pdf",
+            "type": "blob",
+            "mode": "100644",
+            "sha": _UNREL_SHA_1,
+        },
+    ]
 
 
 class _MockRemoteVaultTransport:
@@ -44,10 +71,11 @@ class _MockRemoteVaultTransport:
         *,
         owner: str = "example-synth",
         repo: str = "synth-vault",
-        node_id: str = "R_vault_001",
+        node_id: str | None = "R_vault_001",
         private: bool = True,
         visibility: str = "private",
         head_sha: str = _BASE_SHA,
+        commit_tree_sha: str = _TREE_SHA,
         tree_entries: list[dict[str, str]] | None = None,
         truncated: bool = False,
         repo_status: int = 200,
@@ -55,7 +83,8 @@ class _MockRemoteVaultTransport:
         patch_status: int = 200,
         patch_error: Exception | None = None,
         commit_resp_sha: str = _NEW_COMMIT_SHA,
-        drop_unrelated_on_write: bool = False,
+        post_write_mode: str = "preserve",
+        corrupt_readback: bool = False,
     ) -> None:
         self._owner = owner
         self._repo = repo
@@ -63,10 +92,9 @@ class _MockRemoteVaultTransport:
         self._private = private
         self._visibility = visibility
         self._head_sha = head_sha
+        self._commit_tree_sha = commit_tree_sha
         self._tree_entries = (
-            list(tree_entries)
-            if tree_entries is not None
-            else [{"path": "README.md"}, {"path": "OWNER_INPUTS.md"}]
+            list(tree_entries) if tree_entries is not None else _realistic_initial_tree()
         )
         self._truncated = truncated
         self._repo_status = repo_status
@@ -74,7 +102,8 @@ class _MockRemoteVaultTransport:
         self._patch_status = patch_status
         self._patch_error = patch_error
         self._commit_resp_sha = commit_resp_sha
-        self._drop_unrelated = drop_unrelated_on_write
+        self._post_write_mode = post_write_mode
+        self._corrupt_readback = corrupt_readback
         self._written_files: dict[str, str] = {}
 
     def request(
@@ -91,17 +120,17 @@ class _MockRemoteVaultTransport:
         if method == "GET" and url.endswith(f"/repos/{self._owner}/{self._repo}"):
             if self._repo_status != 200:
                 return CollectorHttpResponse(status_code=self._repo_status, body=b"{}")
+            repo_payload: dict[str, object] = {
+                "name": self._repo,
+                "owner": {"login": self._owner},
+                "private": self._private,
+                "visibility": self._visibility,
+            }
+            if self._node_id is not None:
+                repo_payload["node_id"] = self._node_id
             return CollectorHttpResponse(
                 status_code=200,
-                body=json.dumps(
-                    {
-                        "name": self._repo,
-                        "owner": {"login": self._owner},
-                        "node_id": self._node_id,
-                        "private": self._private,
-                        "visibility": self._visibility,
-                    }
-                ).encode("utf-8"),
+                body=json.dumps(repo_payload).encode("utf-8"),
             )
         if method == "GET" and "/git/ref/heads/" in url:
             if self._ref_status != 200:
@@ -113,7 +142,7 @@ class _MockRemoteVaultTransport:
         if method == "GET" and "/git/commits/" in url:
             return CollectorHttpResponse(
                 status_code=200,
-                body=json.dumps({"tree": {"sha": _TREE_SHA}}).encode("utf-8"),
+                body=json.dumps({"tree": {"sha": self._commit_tree_sha}}).encode("utf-8"),
             )
         if method == "GET" and "/git/trees/" in url:
             return CollectorHttpResponse(
@@ -127,6 +156,8 @@ class _MockRemoteVaultTransport:
             content = self._written_files.get(path)
             if content is None:
                 return CollectorHttpResponse(status_code=404, body=b"{}")
+            if self._corrupt_readback and path == "state/execution_state.json":
+                content = content.replace("initialized", "tampered")
             return CollectorHttpResponse(
                 status_code=200,
                 body=json.dumps(
@@ -154,13 +185,31 @@ class _MockRemoteVaultTransport:
                 raise self._patch_error
             if self._patch_status == 200:
                 self._head_sha = self._commit_resp_sha
-                if self._drop_unrelated:
-                    self._tree_entries = [{"path": p} for p in sorted(self._written_files)]
-                else:
-                    self._tree_entries = [
-                        *self._tree_entries,
-                        *[{"path": p} for p in sorted(self._written_files)],
-                    ]
+                state_entries = [
+                    {"path": "state", "type": "tree", "mode": "040000", "sha": _STATE_DIR_SHA},
+                    *[
+                        {
+                            "path": p,
+                            "type": "blob",
+                            "mode": "100644",
+                            "sha": _BLOB_SHA,
+                        }
+                        for p in sorted(self._written_files)
+                    ],
+                ]
+                base_entries = list(self._tree_entries)
+                if self._post_write_mode == "equal_count_replace":
+                    base_entries[0] = {
+                        "path": "UNEXPECTED.md",
+                        "type": "blob",
+                        "mode": "100644",
+                        "sha": _UNREL_SHA_1,
+                    }
+                elif self._post_write_mode == "equal_count_modify_sha":
+                    base_entries[0] = {**base_entries[0], "sha": _UNREL_SHA_2}
+                elif self._post_write_mode == "modify_mode":
+                    base_entries[0] = {**base_entries[0], "mode": "100755"}
+                self._tree_entries = [*base_entries, *state_entries]
             return CollectorHttpResponse(
                 status_code=self._patch_status,
                 body=json.dumps({"object": {"sha": self._head_sha}}).encode("utf-8"),
@@ -175,6 +224,51 @@ def _make_client(transport: _MockRemoteVaultTransport) -> RateLimitedGitHubClien
         policy=DiscoveryPolicy(owner="example-synth", include_public=False),
         sleeper=lambda _: None,
     )
+
+
+def test_fix001_fix002_git_oid_and_fresh_subprocess_imports() -> None:
+    """FIX-001/002: shared leaf git_oid validator + fresh Python subprocess import orders."""
+    assert is_valid_git_oid("a" * 40)
+    assert is_valid_git_oid("0123456789abcdef" * 2 + "01234567")
+    assert not is_valid_git_oid("A" * 40)
+    assert not is_valid_git_oid("a" * 39)
+    assert not is_valid_git_oid("g" * 40)
+    assert provider_is_valid_git_oid is is_valid_git_oid
+
+    import_orders = [
+        (
+            "careeros.automation.candidate",
+            "careeros.cv.eligibility",
+            "careeros.certificates.integration",
+            "careeros.vault.bootstrap",
+            "careeros.release.provider",
+            "careeros.cli",
+        ),
+        (
+            "careeros.vault.bootstrap",
+            "careeros.release.provider",
+            "careeros.cv.eligibility",
+            "careeros.certificates.integration",
+            "careeros.automation.candidate",
+            "careeros.cli",
+        ),
+        (
+            "careeros.cli",
+            "careeros.release.provider",
+            "careeros.vault.bootstrap",
+            "careeros.automation.candidate",
+        ),
+    ]
+    for order in import_orders:
+        code = "; ".join(f"import {mod}" for mod in order)
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert res.returncode == 0, f"Fresh import order {order} failed."
 
 
 def test_group_a_canonical_initial_bundle_and_local_bootstrap(tmp_path: Path) -> None:
@@ -205,7 +299,6 @@ def test_group_a_canonical_initial_bundle_and_local_bootstrap(tmp_path: Path) ->
     assert (vault_dir / "OWNER_INPUTS.md").read_text(encoding="utf-8") == "# Private planning\n"
     assert (vault_dir / "certificates" / "raw" / "cert.pdf").is_file()
 
-    # Safe repeat invocation returns already_initialized without mutating existing state.
     rep2 = bootstrap_local_vault(vault_dir, now=_T0, run_id="run_boot_002", allow_existing=True)
     assert rep2.status == "already_initialized"
     assert rep2.mutated is False
@@ -219,27 +312,23 @@ def test_group_b_invalid_destinations_and_symlinks_rejected(tmp_path: Path) -> N
     with pytest.raises(KnowledgeValidationError):
         build_canonical_initial_bundle(now=_T0, run_id="bad_run")
 
-    # Existing vault rejected when allow_existing=False.
     v1 = tmp_path / "existing"
     bootstrap_local_vault(v1, now=_T0, run_id="run_boot_010")
     with pytest.raises(StorageError):
         bootstrap_local_vault(v1, now=_T0, run_id="run_boot_011", allow_existing=False)
 
-    # Partial initialization rejected.
     v2 = tmp_path / "partial"
     (v2 / "state").mkdir(parents=True)
     (v2 / "state" / "vault_manifest.json").write_text("{}", encoding="utf-8")
     with pytest.raises(StorageError):
         bootstrap_local_vault(v2, now=_T0, run_id="run_boot_012")
 
-    # Unexpected managed file rejected.
     v3 = tmp_path / "unexpected"
     (v3 / "state").mkdir(parents=True)
     (v3 / "state" / "rogue.json").write_text("{}", encoding="utf-8")
     with pytest.raises(StorageError):
         bootstrap_local_vault(v3, now=_T0, run_id="run_boot_013")
 
-    # Symlink inside state directory rejected.
     outside = tmp_path / "outside.json"
     outside.write_text("{}", encoding="utf-8")
     v4 = tmp_path / "symlink_file"
@@ -248,7 +337,6 @@ def test_group_b_invalid_destinations_and_symlinks_rejected(tmp_path: Path) -> N
     with pytest.raises(StorageError):
         bootstrap_local_vault(v4, now=_T0, run_id="run_boot_014")
 
-    # Symlink root_dir rejected.
     real_dir = tmp_path / "real_dir"
     real_dir.mkdir()
     sym_root = tmp_path / "sym_root"
@@ -256,9 +344,21 @@ def test_group_b_invalid_destinations_and_symlinks_rejected(tmp_path: Path) -> N
     with pytest.raises(StorageError):
         bootstrap_local_vault(sym_root, now=_T0, run_id="run_boot_015")
 
+    sym_state = tmp_path / "sym_state_vault"
+    sym_state.mkdir()
+    (sym_state / "state").symlink_to(real_dir, target_is_directory=True)
+    with pytest.raises(StorageError):
+        bootstrap_local_vault(sym_state, now=_T0, run_id="run_boot_016")
 
-def test_group_c_remote_storage_trust_boundary(tmp_path: Path) -> None:
-    """Group C: identity, public target, stale rev, truncated tree, ambiguity, preservation."""
+    file_state = tmp_path / "file_state_vault"
+    file_state.mkdir()
+    (file_state / "state").write_text("not-a-dir", encoding="utf-8")
+    with pytest.raises(StorageError):
+        bootstrap_local_vault(file_state, now=_T0, run_id="run_boot_017")
+
+
+def test_group_c_remote_storage_trust_boundary_and_exact_tree(tmp_path: Path) -> None:
+    """Group C: identity, public target, exact tree preservation, adversarial tree checks."""
     del tmp_path
     policy = RemoteVaultTargetPolicy(
         expected_owner="example-synth",
@@ -266,59 +366,67 @@ def test_group_c_remote_storage_trust_boundary(tmp_path: Path) -> None:
         expected_repo_node_id="R_vault_001",
         require_private=True,
         require_exact_cas=False,
+        allow_simulated_rest_mutation=True,
         for_production=False,
     )
 
-    # Public target rejected fail-closed.
-    with pytest.raises(StorageError):
-        verify_remote_vault_repository(
-            _make_client(_MockRemoteVaultTransport(private=False, visibility="public")),
-            policy=policy,
-        )
+    for bad_transport in (
+        _MockRemoteVaultTransport(private=False, visibility="public"),
+        _MockRemoteVaultTransport(node_id="R_wrong_999"),
+        _MockRemoteVaultTransport(truncated=True),
+        _MockRemoteVaultTransport(repo_status=404),
+        _MockRemoteVaultTransport(ref_status=404),
+        _MockRemoteVaultTransport(
+            tree_entries=[
+                {
+                    "path": "state/vault_manifest.json",
+                    "type": "blob",
+                    "mode": "100644",
+                    "sha": _BLOB_SHA,
+                }
+            ]
+        ),
+        _MockRemoteVaultTransport(
+            tree_entries=[
+                {"path": "state/extra.json", "type": "blob", "mode": "100644", "sha": _BLOB_SHA}
+            ]
+        ),
+        _MockRemoteVaultTransport(
+            tree_entries=[
+                {
+                    "path": "state/vault_manifest.json",
+                    "type": "blob",
+                    "mode": "120000",
+                    "sha": _BLOB_SHA,
+                }
+            ]
+        ),
+        _MockRemoteVaultTransport(
+            tree_entries=[
+                {"path": "state", "type": "blob", "mode": "100644", "sha": _STATE_DIR_SHA}
+            ]
+        ),
+        _MockRemoteVaultTransport(
+            tree_entries=[
+                {"path": "README.md", "type": "blob", "mode": "100644", "sha": _UNREL_SHA_1},
+                {"path": "README.md", "type": "blob", "mode": "100644", "sha": _UNREL_SHA_1},
+            ]
+        ),
+    ):
+        with pytest.raises(StorageError):
+            verify_remote_vault_repository(_make_client(bad_transport), policy=policy)
 
-    # Wrong immutable node_id rejected.
-    with pytest.raises(StorageError):
-        verify_remote_vault_repository(
-            _make_client(_MockRemoteVaultTransport(node_id="R_wrong_999")),
-            policy=policy,
-        )
+    for bad_resp_transport in (
+        _MockRemoteVaultTransport(node_id=None),
+        _MockRemoteVaultTransport(head_sha="not-a-git-oid"),
+        _MockRemoteVaultTransport(commit_tree_sha="bad-tree-oid"),
+        _MockRemoteVaultTransport(
+            tree_entries=[{"path": "../escape", "type": "blob", "mode": "100644", "sha": _BLOB_SHA}]
+        ),
+    ):
+        with pytest.raises(GitHubResponseError):
+            verify_remote_vault_repository(_make_client(bad_resp_transport), policy=policy)
 
-    # Truncated tree response rejected.
-    with pytest.raises(StorageError):
-        verify_remote_vault_repository(
-            _make_client(_MockRemoteVaultTransport(truncated=True)),
-            policy=policy,
-        )
-
-    # Missing repo / branch rejected.
-    with pytest.raises(StorageError):
-        verify_remote_vault_repository(
-            _make_client(_MockRemoteVaultTransport(repo_status=404)),
-            policy=policy,
-        )
-    with pytest.raises(StorageError):
-        verify_remote_vault_repository(
-            _make_client(_MockRemoteVaultTransport(ref_status=404)),
-            policy=policy,
-        )
-
-    # Partial remote state rejected.
-    with pytest.raises(StorageError):
-        verify_remote_vault_repository(
-            _make_client(
-                _MockRemoteVaultTransport(tree_entries=[{"path": "state/vault_manifest.json"}])
-            ),
-            policy=policy,
-        )
-
-    # Unexpected file in remote state/ rejected.
-    with pytest.raises(StorageError):
-        verify_remote_vault_repository(
-            _make_client(_MockRemoteVaultTransport(tree_entries=[{"path": "state/extra.json"}])),
-            policy=policy,
-        )
-
-    # Stale expected_base_commit_sha rejected.
     with pytest.raises(StaleRevisionError):
         bootstrap_remote_vault_guarded(
             client=_make_client(_MockRemoteVaultTransport()),
@@ -328,7 +436,6 @@ def test_group_c_remote_storage_trust_boundary(tmp_path: Path) -> None:
             expected_base_commit_sha="9" * 40,
         )
 
-    # Non-advancing commit SHA rejected.
     with pytest.raises(StorageError):
         bootstrap_remote_vault_guarded(
             client=_make_client(_MockRemoteVaultTransport(commit_resp_sha=_BASE_SHA)),
@@ -338,17 +445,25 @@ def test_group_c_remote_storage_trust_boundary(tmp_path: Path) -> None:
             expected_base_commit_sha=_BASE_SHA,
         )
 
-    # Dropped unrelated files detected by post-write tree verification.
+    for tamper_mode in ("equal_count_replace", "equal_count_modify_sha", "modify_mode"):
+        with pytest.raises(StorageError):
+            bootstrap_remote_vault_guarded(
+                client=_make_client(_MockRemoteVaultTransport(post_write_mode=tamper_mode)),
+                policy=policy,
+                now=_T0,
+                run_id="run_rem_tamper",
+                expected_base_commit_sha=_BASE_SHA,
+            )
+
     with pytest.raises(StorageError):
         bootstrap_remote_vault_guarded(
-            client=_make_client(_MockRemoteVaultTransport(drop_unrelated_on_write=True)),
+            client=_make_client(_MockRemoteVaultTransport(corrupt_readback=True)),
             policy=policy,
             now=_T0,
-            run_id="run_rem_003",
+            run_id="run_rem_corrupt",
             expected_base_commit_sha=_BASE_SHA,
         )
 
-    # Ambiguous PATCH error fails closed when HEAD did not advance.
     with pytest.raises(StaleRevisionError):
         bootstrap_remote_vault_guarded(
             client=_make_client(
@@ -360,7 +475,7 @@ def test_group_c_remote_storage_trust_boundary(tmp_path: Path) -> None:
             expected_base_commit_sha=_BASE_SHA,
         )
 
-    # Valid guarded remote bootstrap + safe repeat invocation.
+    # Valid realistic remote bootstrap + safe repeat invocation.
     ok_transport = _MockRemoteVaultTransport()
     rep = bootstrap_remote_vault_guarded(
         client=_make_client(ok_transport),
@@ -386,8 +501,17 @@ def test_group_c_remote_storage_trust_boundary(tmp_path: Path) -> None:
 
 
 def test_group_d_execution_safeguards_and_sanitization() -> None:
-    """Group D: production lockout, exact-CAS lockout, and zero secret leaks."""
-    # Production bootstrap disabled by default.
+    """Group D: production lockout, private lockout, CAS/REST lockout, zero secret leaks."""
+    with pytest.raises(StorageError):
+        verify_remote_vault_repository(
+            _make_client(_MockRemoteVaultTransport()),
+            policy=RemoteVaultTargetPolicy(
+                expected_owner="example-synth",
+                expected_repo="synth-vault",
+                require_private=False,
+            ),
+        )
+
     with pytest.raises(ReleaseError) as exc_prod:
         bootstrap_remote_vault_guarded(
             client=_make_client(_MockRemoteVaultTransport()),
@@ -403,7 +527,6 @@ def test_group_d_execution_safeguards_and_sanitization() -> None:
     assert exc_prod.value.code == "PRODUCTION_VAULT_BOOTSTRAP_DISABLED"
     assert _SECRET_CANARY not in str(exc_prod.value)
 
-    # require_exact_cas=True blocks REST ref PATCH until GraphQL updateRefs is integrated.
     with pytest.raises(StorageError) as exc_cas:
         bootstrap_remote_vault_guarded(
             client=_make_client(_MockRemoteVaultTransport()),
@@ -419,13 +542,30 @@ def test_group_d_execution_safeguards_and_sanitization() -> None:
         )
     assert _SECRET_CANARY not in str(exc_cas.value)
 
+    with pytest.raises(StorageError) as exc_rest:
+        bootstrap_remote_vault_guarded(
+            client=_make_client(_MockRemoteVaultTransport()),
+            policy=RemoteVaultTargetPolicy(
+                expected_owner="example-synth",
+                expected_repo="synth-vault",
+                for_production=False,
+                require_exact_cas=False,
+                allow_simulated_rest_mutation=False,
+            ),
+            now=_T0,
+            run_id="run_safe_003",
+            expected_base_commit_sha=_BASE_SHA,
+        )
+    assert _SECRET_CANARY not in str(exc_rest.value)
 
-def test_group_e_private_workflow_template_privacy_and_isolation() -> None:
-    """Group E: template is not an active public workflow, dispatch-only, pinned, minimal."""
+
+def test_group_e_private_workflow_template_privacy_and_ast() -> None:
+    """Group E: template isolation, unresolved placeholder, heredoc AST, and safety checks."""
     repo_root = Path(__file__).resolve().parents[1]
     public_workflows = {p.name for p in (repo_root / ".github" / "workflows").glob("*.yml")}
     assert "career-vault-bootstrap.yml" not in public_workflows
     assert "vault-bootstrap.yml" not in public_workflows
+    assert "vault-bootstrap-qualify.yml" not in public_workflows
 
     tpl = (repo_root / "docs" / "templates" / "career-vault-bootstrap.yml").read_text(
         encoding="utf-8"
@@ -434,7 +574,9 @@ def test_group_e_private_workflow_template_privacy_and_isolation() -> None:
     assert "\n  schedule:" not in tpl
     assert "\n  push:" not in tpl
     assert "\n  pull_request:" not in tpl
-    assert re.search(r'CAREEROS_APP_SHA:\s*"[0-9a-f]{40}"', tpl) is not None
+    assert "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA" in tpl
+    assert "EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}" in tpl
+    assert "EXPECTED_VAULT_NODE_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_NODE_ID }}" in tpl
     assert "contents: read" in tpl
     assert "contents: write" not in tpl
     assert "persist-credentials: false" in tpl
@@ -443,3 +585,10 @@ def test_group_e_private_workflow_template_privacy_and_isolation() -> None:
     assert "actions/cache" not in tpl
     assert "ACTIONS_STEP_DEBUG" not in tpl
     assert 'PRODUCTION_PUBLISHING_ENABLED: "false"' in tpl
+    assert "${{ inputs." not in tpl.split("steps:", 1)[1]
+
+    # Parse every embedded Python heredoc block via ast.parse().
+    heredocs = re.findall(r"python3?\s+-\s+<<\s+'PYEOF'\r?\n(.*?)\r?\n\s*PYEOF", tpl, flags=re.S)
+    assert len(heredocs) == 2
+    for block in heredocs:
+        ast.parse(textwrap.dedent(block))
