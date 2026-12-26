@@ -166,6 +166,7 @@ class VaultInitializationPlan(StrictBaseModel):
     expected_branch: NonEmptyStr = Field(default="main", max_length=128)
     expected_qualified_ref: NonEmptyStr = Field(max_length=200)
     expected_head_sha: NonEmptyStr = Field(max_length=64)
+    base_tree_sha: NonEmptyStr = Field(max_length=64)
     careeros_app_sha: NonEmptyStr = Field(max_length=64)
     expected_vault_state: Literal["uninitialized"] = "uninitialized"
     initialization_now: UtcDatetime
@@ -176,6 +177,7 @@ class VaultInitializationPlan(StrictBaseModel):
     canonical_manifest_digest: Sha256Digest
     canonical_bundle_digest: Sha256Digest
     canonical_file_digests: dict[StrictStr, Sha256Digest]
+    unrelated_entries_digest: Sha256Digest
     plan_digest: Sha256Digest
     unrelated_files_count: StrictInt = Field(ge=0)
     read_only_prepared: Literal[True] = True
@@ -236,6 +238,20 @@ def _canonical_file_digests(bundle: VaultStateBundle) -> dict[str, str]:
     }
 
 
+def _unrelated_entries_digest(unrelated_entries: Mapping[str, RemoteTreeEntry]) -> str:
+    payload = [
+        {
+            "path": path,
+            "entry_type": entry.entry_type,
+            "mode": entry.mode,
+            "sha": entry.sha,
+        }
+        for path, entry in sorted(unrelated_entries.items())
+    ]
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
 def compute_vault_initialization_plan_digest(
     *,
     expected_owner: str,
@@ -244,6 +260,7 @@ def compute_vault_initialization_plan_digest(
     expected_branch: str,
     expected_qualified_ref: str,
     expected_head_sha: str,
+    base_tree_sha: str,
     careeros_app_sha: str,
     initialization_now: datetime,
     initialization_run_id: str,
@@ -251,6 +268,7 @@ def compute_vault_initialization_plan_digest(
     canonical_manifest_digest: str,
     canonical_bundle_digest: str,
     canonical_file_digests: Mapping[str, str],
+    unrelated_entries_digest: str,
     unrelated_files_count: int,
 ) -> str:
     """Compute deterministic sha256:-prefixed digest over all canonical plan bindings."""
@@ -262,6 +280,7 @@ def compute_vault_initialization_plan_digest(
         "expected_branch": expected_branch,
         "expected_qualified_ref": expected_qualified_ref,
         "expected_head_sha": expected_head_sha,
+        "base_tree_sha": base_tree_sha,
         "careeros_app_sha": careeros_app_sha,
         "expected_vault_state": "uninitialized",
         "initialization_now": initialization_now.astimezone(UTC).isoformat(),
@@ -272,6 +291,7 @@ def compute_vault_initialization_plan_digest(
         "canonical_manifest_digest": canonical_manifest_digest,
         "canonical_bundle_digest": canonical_bundle_digest,
         "canonical_file_digests": dict(sorted(canonical_file_digests.items())),
+        "unrelated_entries_digest": unrelated_entries_digest,
         "unrelated_files_count": unrelated_files_count,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -761,6 +781,7 @@ def prepare_vault_initialization_readonly(
     manifest_dig = _manifest_digest(canonical.manifest)
     bundle_dig = _canonical_bundle_digest(canonical)
     file_digs = _canonical_file_digests(canonical)
+    unrel_dig = _unrelated_entries_digest(preflight.unrelated_entries)
     plan_dig = compute_vault_initialization_plan_digest(
         expected_owner=preflight.owner,
         expected_repo=preflight.repo,
@@ -768,6 +789,7 @@ def prepare_vault_initialization_readonly(
         expected_branch=preflight.branch,
         expected_qualified_ref=qualified_ref,
         expected_head_sha=preflight.head_commit_sha,
+        base_tree_sha=preflight.base_tree_sha,
         careeros_app_sha=careeros_app_sha,
         initialization_now=now_utc,
         initialization_run_id=run_id,
@@ -775,6 +797,7 @@ def prepare_vault_initialization_readonly(
         canonical_manifest_digest=manifest_dig,
         canonical_bundle_digest=bundle_dig,
         canonical_file_digests=file_digs,
+        unrelated_entries_digest=unrel_dig,
         unrelated_files_count=preflight.unrelated_files_count,
     )
 
@@ -785,6 +808,7 @@ def prepare_vault_initialization_readonly(
         expected_branch=preflight.branch,
         expected_qualified_ref=qualified_ref,
         expected_head_sha=preflight.head_commit_sha,
+        base_tree_sha=preflight.base_tree_sha,
         careeros_app_sha=careeros_app_sha,
         initialization_now=now_utc,
         initialization_run_id=run_id,
@@ -792,6 +816,7 @@ def prepare_vault_initialization_readonly(
         canonical_manifest_digest=manifest_dig,
         canonical_bundle_digest=bundle_dig,
         canonical_file_digests=file_digs,
+        unrelated_entries_digest=unrel_dig,
         plan_digest=plan_dig,
         unrelated_files_count=preflight.unrelated_files_count,
     )
@@ -833,6 +858,11 @@ def validate_vault_initialization_plan(
     if not is_valid_git_oid(validated.expected_head_sha):
         raise ReleaseError(
             "Vault initialization plan expected_head_sha must be a valid 40-char Git OID.",
+            code="INVALID_VAULT_INIT_PLAN_OID",
+        )
+    if not is_valid_git_oid(validated.base_tree_sha):
+        raise ReleaseError(
+            "Vault initialization plan base_tree_sha must be a valid 40-char Git OID.",
             code="INVALID_VAULT_INIT_PLAN_OID",
         )
     if not is_valid_git_oid(validated.careeros_app_sha):
@@ -894,6 +924,7 @@ def validate_vault_initialization_plan(
         expected_branch=validated.expected_branch,
         expected_qualified_ref=validated.expected_qualified_ref,
         expected_head_sha=validated.expected_head_sha,
+        base_tree_sha=validated.base_tree_sha,
         careeros_app_sha=validated.careeros_app_sha,
         initialization_now=validated.initialization_now,
         initialization_run_id=validated.initialization_run_id,
@@ -901,6 +932,7 @@ def validate_vault_initialization_plan(
         canonical_manifest_digest=validated.canonical_manifest_digest,
         canonical_bundle_digest=validated.canonical_bundle_digest,
         canonical_file_digests=validated.canonical_file_digests,
+        unrelated_entries_digest=validated.unrelated_entries_digest,
         unrelated_files_count=validated.unrelated_files_count,
     )
     if expected_plan_digest != validated.plan_digest:

@@ -1,0 +1,777 @@
+"""Regression tests (Groups A-G) for live private vault initialization boundary (`017-C5`)."""
+
+from __future__ import annotations
+
+import ast
+import base64
+import json
+import re
+import textwrap
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from careeros.collectors.models import GitHubTokenCredential, TokenScheme
+from careeros.collectors.transport import HttpResponse as CollectorHttpResponse
+from careeros.errors import (
+    GitHubCollectorError,
+    GitHubResponseError,
+    ReleaseError,
+    StaleRevisionError,
+    StorageError,
+)
+from careeros.vault.bootstrap import (
+    MAX_VAULT_INIT_CLOCK_SKEW_SECONDS,
+    MAX_VAULT_INIT_LIFETIME_SECONDS,
+    RemoteVaultTargetPolicy,
+    VaultInitializationPlan,
+    build_canonical_initial_bundle,
+    prepare_vault_initialization_readonly,
+)
+from careeros.vault.live_init import (
+    LIVE_VAULT_INIT_CONFIRMATION,
+    LiveVaultInitializationResult,
+    LiveVaultInitPolicy,
+    OwnerLiveInitApproval,
+    execute_live_vault_initialization,
+    fetch_platform_workflow_run_evidence,
+    verify_live_vault_init_authorization,
+)
+from careeros.vault.models import VAULT_PATH_MANIFEST, VaultRevisionHandle
+
+_T0 = datetime(2026, 12, 27, 2, 0, tzinfo=UTC)
+_APP_SHA = "a11b015898fbcb66fb5f0815168aedd4dacfa6e3"
+_WF_SHA = "7" * 40
+_BASE_SHA = "1" * 40
+_BASE_TREE_SHA = "2" * 40
+_NEW_TREE_SHA = "3" * 40
+_NEW_COMMIT_SHA = "4" * 40
+_CONCURRENT_SHA = "5" * 40
+_UNREL_SHA = "a" * 40
+_SECRET_CANARY = "ghs_canary_live_init_secret_do_not_leak_555"
+
+
+def _unrel_entries() -> list[dict[str, str]]:
+    return [
+        {"path": "README.md", "type": "blob", "mode": "100644", "sha": _UNREL_SHA},
+        {"path": "OWNER_INPUTS.md", "type": "blob", "mode": "100644", "sha": _UNREL_SHA},
+    ]
+
+
+class _MockLiveGitHubTransport:
+    """Deterministic GitHub REST + Actions + GraphQL mock transport for 017-C5 tests."""
+
+    def __init__(
+        self,
+        *,
+        owner: str = "example-owner",
+        owner_id: int = 4242,
+        repo: str = "synth-private-vault",
+        node_id: str = "R_live_vault_001",
+        head_sha: str = _BASE_SHA,
+        run_attempt: int = 1,
+        event: str = "workflow_dispatch",
+        workflow_path: str = ".github/workflows/vault-live-initialize.yml",
+        workflow_head_sha: str = _WF_SHA,
+        actor_login: str = "example-owner",
+        trig_login: str = "example-owner",
+        run_status: str = "in_progress",
+        graphql_mode: str = "ok",
+        readback_fail: bool = False,
+        contradictory_readback: bool = False,
+        bad_run_payload: bool = False,
+        non_dict_run_payload: bool = False,
+    ) -> None:
+        self._owner = owner
+        self._owner_id = owner_id
+        self._repo = repo
+        self._node_id = node_id
+        self.head_sha = head_sha
+        self._run_attempt = run_attempt
+        self._event = event
+        self._workflow_path = workflow_path
+        self._workflow_head_sha = workflow_head_sha
+        self._actor_login = actor_login
+        self._trig_login = trig_login
+        self._run_status = run_status
+        self._graphql_mode = graphql_mode
+        self._readback_fail = readback_fail
+        self._contradictory_readback = contradictory_readback
+        self._bad_run_payload = bad_run_payload
+        self._non_dict_run_payload = non_dict_run_payload
+        self._commits: dict[str, str] = {head_sha: _BASE_TREE_SHA}
+        self._trees: dict[str, list[dict[str, str]]] = {_BASE_TREE_SHA: _unrel_entries()}
+        self._blobs: dict[str, dict[str, str]] = {head_sha: {}}
+        self.write_methods: list[str] = []
+        self.graphql_calls = 0
+        self.rest_patch_calls = 0
+        self._ambiguous_fired = False
+
+    def seed_initialized(self) -> None:
+        bundle = build_canonical_initial_bundle(now=_T0, run_id="run_live_seed_001")
+        entries = list(_unrel_entries())
+        entries.append({"path": "state", "type": "tree", "mode": "040000", "sha": _UNREL_SHA})
+        for p in sorted(bundle.all_files()):
+            entries.append({"path": p, "type": "blob", "mode": "100644", "sha": _UNREL_SHA})
+        self._trees[_BASE_TREE_SHA] = entries
+        self._blobs[self.head_sha] = dict(bundle.all_files())
+
+    def seed_unexpected_managed(self) -> None:
+        entries = list(_unrel_entries())
+        entries.append({"path": "state", "type": "tree", "mode": "040000", "sha": _UNREL_SHA})
+        entries.append(
+            {"path": "state/manifest.json", "type": "blob", "mode": "100644", "sha": _UNREL_SHA}
+        )
+        self._trees[_BASE_TREE_SHA] = entries
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_seconds: float,
+        max_response_bytes: int,
+        body: bytes | None = None,
+    ) -> CollectorHttpResponse:
+        del headers, timeout_seconds, max_response_bytes
+        if method != "GET":
+            self.write_methods.append(method)
+        if method == "PATCH":
+            self.rest_patch_calls += 1
+
+        if method == "GET" and url.endswith(f"/repos/{self._owner}/{self._repo}"):
+            return CollectorHttpResponse(
+                status_code=200,
+                body=json.dumps(
+                    {
+                        "name": self._repo,
+                        "owner": {"login": self._owner, "id": self._owner_id},
+                        "node_id": self._node_id,
+                        "private": True,
+                        "visibility": "private",
+                    }
+                ).encode("utf-8"),
+            )
+        if method == "GET" and "/actions/runs/" in url:
+            if self._non_dict_run_payload:
+                return CollectorHttpResponse(status_code=200, body=b"[]")
+            if self._bad_run_payload:
+                return CollectorHttpResponse(status_code=200, body=b"{}")
+            return CollectorHttpResponse(
+                status_code=200,
+                body=json.dumps(
+                    {
+                        "run_attempt": self._run_attempt,
+                        "event": self._event,
+                        "path": self._workflow_path,
+                        "head_sha": self._workflow_head_sha,
+                        "head_branch": "main",
+                        "status": self._run_status,
+                        "actor": {"login": self._actor_login},
+                        "triggering_actor": {"login": self._trig_login},
+                    }
+                ).encode("utf-8"),
+            )
+        if method == "GET" and "/git/ref/heads/" in url:
+            if self._ambiguous_fired and self._readback_fail:
+                raise GitHubCollectorError("Readback failed.")
+            return CollectorHttpResponse(
+                status_code=200,
+                body=json.dumps({"object": {"sha": self.head_sha}}).encode("utf-8"),
+            )
+        if method == "GET" and "/git/commits/" in url:
+            sha = url.rsplit("/", 1)[-1]
+            tree_sha = self._commits.get(sha, _BASE_TREE_SHA)
+            return CollectorHttpResponse(
+                status_code=200,
+                body=json.dumps({"sha": sha, "tree": {"sha": tree_sha}}).encode("utf-8"),
+            )
+        if method == "GET" and "/git/trees/" in url:
+            tree_sha = url.split("/git/trees/", 1)[1].split("?", 1)[0]
+            return CollectorHttpResponse(
+                status_code=200,
+                body=json.dumps(
+                    {"sha": tree_sha, "truncated": False, "tree": self._trees.get(tree_sha, [])}
+                ).encode("utf-8"),
+            )
+        if method == "GET" and "/contents/" in url:
+            rel_path = url.split("/contents/", 1)[1].split("?", 1)[0]
+            ref_sha = url.split("ref=", 1)[1]
+            text = self._blobs.get(ref_sha, {}).get(rel_path)
+            if text is None:
+                return CollectorHttpResponse(status_code=404, body=b"{}")
+            b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            return CollectorHttpResponse(
+                status_code=200,
+                body=json.dumps({"encoding": "base64", "content": b64}).encode("utf-8"),
+            )
+        if method == "POST" and url.endswith("/git/trees"):
+            assert body is not None
+            payload = json.loads(body.decode("utf-8"))
+            entries = list(_unrel_entries())
+            entries.append({"path": "state", "type": "tree", "mode": "040000", "sha": _UNREL_SHA})
+            blobs: dict[str, str] = {}
+            for item in payload["tree"]:
+                entries.append(
+                    {
+                        "path": item["path"],
+                        "type": "blob",
+                        "mode": item["mode"],
+                        "sha": _UNREL_SHA,
+                    }
+                )
+                blobs[item["path"]] = item["content"]
+            if self._contradictory_readback:
+                blobs[VAULT_PATH_MANIFEST] = json.dumps({"schema_version": "1.0.0", "revision": 0})
+            self._trees[_NEW_TREE_SHA] = entries
+            self._blobs[_NEW_COMMIT_SHA] = blobs
+            return CollectorHttpResponse(
+                status_code=201,
+                body=json.dumps({"sha": _NEW_TREE_SHA}).encode("utf-8"),
+            )
+        if method == "POST" and url.endswith("/git/commits"):
+            self._commits[_NEW_COMMIT_SHA] = _NEW_TREE_SHA
+            return CollectorHttpResponse(
+                status_code=201,
+                body=json.dumps({"sha": _NEW_COMMIT_SHA}).encode("utf-8"),
+            )
+        if method == "POST" and url.endswith("/graphql"):
+            self.graphql_calls += 1
+            if self._graphql_mode == "ambiguous_unlanded":
+                self._ambiguous_fired = True
+                raise GitHubCollectorError("Timeout before updateRefs.")
+            if self._graphql_mode == "ambiguous_landed":
+                self._ambiguous_fired = True
+                self.head_sha = _NEW_COMMIT_SHA
+                raise GitHubCollectorError("Lost response after updateRefs.")
+            self.head_sha = _NEW_COMMIT_SHA
+            return CollectorHttpResponse(
+                status_code=200,
+                body=json.dumps({"data": {"updateRefs": {"clientMutationId": None}}}).encode(
+                    "utf-8"
+                ),
+            )
+        return CollectorHttpResponse(status_code=404, body=b"{}")
+
+
+def _cred() -> GitHubTokenCredential:
+    return GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
+
+
+def _live_policy(*, allow_live_execution: bool = False) -> LiveVaultInitPolicy:
+    return LiveVaultInitPolicy(
+        expected_owner="example-owner",
+        expected_owner_account_id=4242,
+        expected_repo="synth-private-vault",
+        expected_repo_node_id="R_live_vault_001",
+        expected_branch="main",
+        expected_workflow_path=".github/workflows/vault-live-initialize.yml",
+        expected_workflow_sha=_WF_SHA,
+        expected_careeros_app_sha=_APP_SHA,
+        allow_live_execution=allow_live_execution,
+    )
+
+
+def _prepare_plan(transport: _MockLiveGitHubTransport) -> VaultInitializationPlan:
+    return prepare_vault_initialization_readonly(
+        transport=transport,
+        credential=_cred(),
+        policy=RemoteVaultTargetPolicy(
+            expected_owner="example-owner",
+            expected_repo="synth-private-vault",
+            expected_branch="main",
+            expected_repo_node_id="R_live_vault_001",
+            require_private=True,
+            require_exact_cas=True,
+            allow_simulated_rest_mutation=False,
+            for_production=True,
+        ),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_live_plan_001",
+    )
+
+
+def _approval(
+    plan: VaultInitializationPlan,
+    *,
+    cost_recheck_verified: bool = True,
+) -> OwnerLiveInitApproval:
+    return OwnerLiveInitApproval(
+        approval_id="appr_live_001",
+        approved_plan_digest=plan.plan_digest,
+        approved_base_head_sha=plan.expected_head_sha,
+        approved_careeros_app_sha=plan.careeros_app_sha,
+        confirmation_token=LIVE_VAULT_INIT_CONFIRMATION,
+        cost_recheck_verified=cost_recheck_verified,
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(minutes=15),
+        evidence_classification="production",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Group A — Production trust boundary
+# ---------------------------------------------------------------------------
+
+
+def test_group_a_live_lockout_and_synthetic_auth_rejection() -> None:
+    """Group A: default allow_live_execution=False and synthetic evidence fail closed."""
+    transport = _MockLiveGitHubTransport()
+    plan = _prepare_plan(transport)
+    appr = _approval(plan)
+
+    with pytest.raises(ReleaseError) as exc_disabled:
+        execute_live_vault_initialization(
+            transport=transport,
+            credential=_cred(),
+            policy=_live_policy(allow_live_execution=False),
+            plan=plan,
+            approval=appr,
+            run_id=101,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+    assert exc_disabled.value.code == "PRODUCTION_LIVE_VAULT_INIT_DISABLED"
+    assert transport.write_methods == []
+
+    platform = fetch_platform_workflow_run_evidence(
+        transport=transport,
+        credential=_cred(),
+        owner="example-owner",
+        repo="synth-private-vault",
+        run_id=101,
+    )
+    with pytest.raises(ReleaseError) as exc_ver_disabled:
+        verify_live_vault_init_authorization(
+            policy=_live_policy(allow_live_execution=False),
+            plan=plan,
+            approval=appr,
+            platform_evidence=platform,
+            verified_now=_T0 + timedelta(minutes=1),
+        )
+    assert exc_ver_disabled.value.code == "PRODUCTION_LIVE_VAULT_INIT_DISABLED"
+
+    with pytest.raises(ReleaseError) as exc_synth:
+        verify_live_vault_init_authorization(
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr.model_copy(update={"evidence_classification": "synthetic"}),
+            platform_evidence=platform,
+            verified_now=_T0 + timedelta(minutes=1),
+        )
+    assert exc_synth.value.code == "SYNTHETIC_AUTH_FORBIDDEN_IN_LIVE_INIT"
+
+
+# ---------------------------------------------------------------------------
+# Group B — Owner and workflow identity
+# ---------------------------------------------------------------------------
+
+
+def test_group_b_platform_evidence_fetch_and_identity_rejections() -> None:
+    """Group B: malformed API payloads, re-runs, wrong actor/workflow/account/node fail."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    appr = _approval(plan)
+
+    with pytest.raises(ReleaseError) as exc_run:
+        fetch_platform_workflow_run_evidence(
+            transport=t_ok,
+            credential=_cred(),
+            owner="example-owner",
+            repo="synth-private-vault",
+            run_id=0,
+        )
+    assert exc_run.value.code == "INVALID_RUN_ID"
+
+    with pytest.raises(GitHubResponseError):
+        fetch_platform_workflow_run_evidence(
+            transport=_MockLiveGitHubTransport(non_dict_run_payload=True),
+            credential=_cred(),
+            owner="example-owner",
+            repo="synth-private-vault",
+            run_id=101,
+        )
+    with pytest.raises(GitHubResponseError):
+        fetch_platform_workflow_run_evidence(
+            transport=_MockLiveGitHubTransport(bad_run_payload=True),
+            credential=_cred(),
+            owner="example-owner",
+            repo="synth-private-vault",
+            run_id=101,
+        )
+
+    platform = fetch_platform_workflow_run_evidence(
+        transport=t_ok,
+        credential=_cred(),
+        owner="example-owner",
+        repo="synth-private-vault",
+        run_id=101,
+    )
+
+    with pytest.raises(ReleaseError) as exc_none_plat:
+        verify_live_vault_init_authorization(
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr,
+            platform_evidence=None,
+            verified_now=_T0 + timedelta(minutes=1),
+        )
+    assert exc_none_plat.value.code == "MISSING_PLATFORM_EVIDENCE"
+
+    for update, code in (
+        ({"run_attempt": 2}, "RERUN_NOT_ALLOWED"),
+        ({"event": "push"}, "UNEXPECTED_TRIGGER_TYPE"),
+        ({"status": "completed"}, "INACTIVE_WORKFLOW_RUN"),
+        ({"workflow_path": ".github/workflows/other.yml"}, "WORKFLOW_PATH_MISMATCH"),
+        ({"workflow_head_sha": "8" * 40}, "WORKFLOW_REVISION_MISMATCH"),
+        ({"actor_login": "stranger"}, "UNAUTHORIZED_ACTOR"),
+        ({"triggering_actor_login": "stranger"}, "UNAUTHORIZED_ACTOR"),
+        ({"owner_account_id": 9999}, "OWNER_ACCOUNT_ID_MISMATCH"),
+        ({"repo_node_id": "R_wrong"}, "REPO_NODE_ID_MISMATCH"),
+        ({"target_branch": "dev"}, "PLATFORM_HEAD_MISMATCH"),
+        ({"head_sha": _CONCURRENT_SHA}, "PLATFORM_HEAD_MISMATCH"),
+    ):
+        with pytest.raises(ReleaseError) as exc:
+            verify_live_vault_init_authorization(
+                policy=_live_policy(allow_live_execution=True),
+                plan=plan,
+                approval=appr,
+                platform_evidence=platform.model_copy(update=update),
+                verified_now=_T0 + timedelta(minutes=1),
+            )
+        assert exc.value.code == code
+
+
+# ---------------------------------------------------------------------------
+# Group C — Plan binding, freshness, and clock bounds
+# ---------------------------------------------------------------------------
+
+
+def test_group_c_plan_binding_freshness_and_clock_bounds() -> None:
+    """Group C: approval mismatch, expired/future/excessive, naive clock, bad policy fail."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    appr = _approval(plan)
+    platform = fetch_platform_workflow_run_evidence(
+        transport=t_ok,
+        credential=_cred(),
+        owner="example-owner",
+        repo="synth-private-vault",
+        run_id=101,
+    )
+
+    with pytest.raises(ReleaseError) as exc_clock:
+        verify_live_vault_init_authorization(
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr,
+            platform_evidence=platform,
+            verified_now=datetime(2026, 12, 27, 2, 1),
+        )
+    assert exc_clock.value.code == "INVALID_VERIFICATION_CLOCK"
+
+    for bad_life in (0, MAX_VAULT_INIT_LIFETIME_SECONDS + 1):
+        with pytest.raises(ValueError, match="max_lifetime_seconds"):
+            verify_live_vault_init_authorization(
+                policy=_live_policy(allow_live_execution=True),
+                plan=plan,
+                approval=appr,
+                platform_evidence=platform,
+                verified_now=_T0 + timedelta(minutes=1),
+                max_lifetime_seconds=bad_life,
+            )
+    for bad_skew in (-1, MAX_VAULT_INIT_CLOCK_SKEW_SECONDS + 1):
+        with pytest.raises(ValueError, match="max_clock_skew_seconds"):
+            verify_live_vault_init_authorization(
+                policy=_live_policy(allow_live_execution=True),
+                plan=plan,
+                approval=appr,
+                platform_evidence=platform,
+                verified_now=_T0 + timedelta(minutes=1),
+                max_clock_skew_seconds=bad_skew,
+            )
+
+    with pytest.raises(ReleaseError) as exc_wf_oid:
+        verify_live_vault_init_authorization(
+            policy=_live_policy(allow_live_execution=True).model_copy(
+                update={"expected_workflow_sha": "main"}
+            ),
+            plan=plan,
+            approval=appr,
+            platform_evidence=platform,
+            verified_now=_T0 + timedelta(minutes=1),
+        )
+    assert exc_wf_oid.value.code == "INVALID_WORKFLOW_REVISION"
+
+    with pytest.raises(ReleaseError) as exc_none_appr:
+        verify_live_vault_init_authorization(
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=None,
+            platform_evidence=platform,
+            verified_now=_T0 + timedelta(minutes=1),
+        )
+    assert exc_none_appr.value.code == "MISSING_LIVE_INIT_APPROVAL"
+
+    for update, code in (
+        ({"cost_recheck_verified": False}, "COST_READINESS_UNVERIFIED"),
+        ({"confirmation_token": "WRONG"}, "INVALID_VAULT_INIT_CONFIRMATION"),
+        ({"issued_at": _T0 + timedelta(minutes=10)}, "FUTURE_VAULT_INIT_AUTHORIZATION"),
+        ({"expires_at": _T0}, "EXPIRED_VAULT_INIT_AUTHORIZATION"),
+        ({"expires_at": _T0 + timedelta(hours=5)}, "EXCESSIVE_VAULT_INIT_LIFETIME"),
+        ({"approved_plan_digest": f"sha256:{'0' * 64}"}, "VAULT_INIT_PLAN_MISMATCH"),
+        ({"approved_base_head_sha": _CONCURRENT_SHA}, "VAULT_INIT_PLAN_MISMATCH"),
+        ({"approved_careeros_app_sha": "9" * 40}, "VAULT_INIT_PLAN_MISMATCH"),
+    ):
+        with pytest.raises(ReleaseError) as exc:
+            verify_live_vault_init_authorization(
+                policy=_live_policy(allow_live_execution=True),
+                plan=plan,
+                approval=appr.model_copy(update=update),
+                platform_evidence=platform,
+                verified_now=_T0 + timedelta(minutes=1),
+            )
+        assert exc.value.code == code
+
+
+# ---------------------------------------------------------------------------
+# Group D & E — Exact 6-file mutation, recovery, and post-write verification
+# ---------------------------------------------------------------------------
+
+
+def test_group_d_e_live_init_execution_conflicts_and_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Groups D & E: full synthetic live-init orchestration, conflicts, ambiguous, readback."""
+    import careeros.vault.live_init as live_mod
+
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    appr = _approval(plan)
+
+    res = execute_live_vault_initialization(
+        transport=t_ok,
+        credential=_cred(),
+        policy=_live_policy(allow_live_execution=True),
+        plan=plan,
+        approval=appr,
+        run_id=101,
+        now_fn=lambda: _T0 + timedelta(minutes=1),
+    )
+    assert isinstance(res, LiveVaultInitializationResult)
+    assert res.status == "initialized"
+    assert res.revision == 0
+    assert res.revision_id == _NEW_COMMIT_SHA
+    assert res.mutated is True
+    assert res.readback_verified is True
+    assert res.unrelated_files_count == 2
+    assert res.production_publishing_enabled is False
+    assert res.production_scheduling_enabled is False
+    assert t_ok.graphql_calls == 1
+    assert t_ok.rest_patch_calls == 0
+
+    # Re-execution against initialized vault fails closed with zero writes
+    writes_before = len(t_ok.write_methods)
+    with pytest.raises(StorageError, match="durable replay provenance is unavailable"):
+        execute_live_vault_initialization(
+            transport=t_ok,
+            credential=_cred(),
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr,
+            run_id=101,
+            now_fn=lambda: _T0 + timedelta(minutes=2),
+        )
+    assert len(t_ok.write_methods) == writes_before
+
+    # Unexpected managed path rejected
+    t_unexp = _MockLiveGitHubTransport()
+    t_unexp.seed_unexpected_managed()
+    with pytest.raises(StorageError, match="Unexpected managed file"):
+        execute_live_vault_initialization(
+            transport=t_unexp,
+            credential=_cred(),
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr,
+            run_id=101,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+    assert t_unexp.write_methods == []
+
+    # Pre-write HEAD divergence rejected
+    t_head = _MockLiveGitHubTransport(head_sha=_CONCURRENT_SHA)
+    with pytest.raises(StaleRevisionError, match="HEAD changed"):
+        execute_live_vault_initialization(
+            transport=t_head,
+            credential=_cred(),
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr,
+            run_id=101,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+    assert t_head.write_methods == []
+
+    # Unrelated entry identity change rejected
+    t_unrel = _MockLiveGitHubTransport()
+    t_unrel._trees[_BASE_TREE_SHA][1]["mode"] = "100755"
+    with pytest.raises(StorageError, match="unrelated entries changed"):
+        execute_live_vault_initialization(
+            transport=t_unrel,
+            credential=_cred(),
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr,
+            run_id=101,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+    assert t_unrel.write_methods == []
+
+    # Ambiguous landed mutation reconciles and verifies
+    t_landed = _MockLiveGitHubTransport(graphql_mode="ambiguous_landed")
+    reconciled = execute_live_vault_initialization(
+        transport=t_landed,
+        credential=_cred(),
+        policy=_live_policy(allow_live_execution=True),
+        plan=plan,
+        approval=appr,
+        run_id=101,
+        now_fn=lambda: _T0 + timedelta(minutes=1),
+    )
+    assert reconciled.revision_id == _NEW_COMMIT_SHA
+
+    # Ambiguous unlanded mutation fails closed
+    t_unlanded = _MockLiveGitHubTransport(graphql_mode="ambiguous_unlanded")
+    with pytest.raises(StaleRevisionError, match="HEAD unchanged"):
+        execute_live_vault_initialization(
+            transport=t_unlanded,
+            credential=_cred(),
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr,
+            run_id=101,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+
+    # Failed readback after ambiguous write fails closed
+    t_read_fail = _MockLiveGitHubTransport(
+        graphql_mode="ambiguous_unlanded",
+        readback_fail=True,
+    )
+    with pytest.raises(StorageError, match="readback unavailable"):
+        execute_live_vault_initialization(
+            transport=t_read_fail,
+            credential=_cred(),
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr,
+            run_id=101,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+
+    # Invalid/non-advancing handle SHA and contradictory post-write content fail closed
+    t_contra = _MockLiveGitHubTransport(contradictory_readback=True)
+    with pytest.raises(StorageError):
+        execute_live_vault_initialization(
+            transport=t_contra,
+            credential=_cred(),
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr,
+            run_id=101,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+
+    def _non_advancing_init(
+        self: object,
+        bundle: object,
+        *,
+        expected_base_commit_sha: str,
+        commit_message: str = "",
+    ) -> VaultRevisionHandle:
+        del self, bundle, expected_base_commit_sha, commit_message
+        return VaultRevisionHandle(
+            revision_id=_BASE_SHA,
+            manifest_digest=plan.canonical_manifest_digest,
+        )
+
+    t_bad_rev = _MockLiveGitHubTransport()
+    monkeypatch.setattr(
+        live_mod.GitHubVaultStorage,
+        "initialize_empty_vault",
+        _non_advancing_init,
+    )
+    with pytest.raises(StorageError, match="invalid or non-advancing"):
+        execute_live_vault_initialization(
+            transport=t_bad_rev,
+            credential=_cred(),
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=appr,
+            run_id=101,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Group F & G — Workflow template, pins, privacy, and zero-cost readiness
+# ---------------------------------------------------------------------------
+
+
+def test_group_f_g_live_template_pins_isolation_and_privacy() -> None:
+    """Groups F & G: live template stays disabled/isolated, pins match CI, zero secret leaks."""
+    repo_root = Path(__file__).resolve().parents[1]
+    active = {p.name for p in (repo_root / ".github" / "workflows").glob("*.yml")}
+    assert "career-vault-live-initialize.yml" not in active
+    assert "vault-live-initialize.yml" not in active
+
+    ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    setup_pin = re.findall(r"actions/setup-python@[0-9a-f]{40}", ci_yml)[0]
+    checkout_pin = re.findall(r"actions/checkout@[0-9a-f]{40}", ci_yml)[0]
+
+    tpl = (repo_root / "docs" / "templates" / "career-vault-live-initialize.yml").read_text(
+        encoding="utf-8"
+    )
+    assert setup_pin in tpl
+    assert checkout_pin in tpl
+    assert "workflow_dispatch:" in tpl
+    assert "\n  schedule:" not in tpl
+    assert "\n  push:" not in tpl
+    assert "\n  pull_request:" not in tpl
+    assert "contents: read" in tpl
+    assert "contents: write" not in tpl
+    assert 'LIVE_VAULT_INIT_ENABLED: "false"' in tpl
+    assert "if: false" in tpl
+    assert 'CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"' in tpl
+    assert "persist-credentials: false" in tpl
+    assert "--require-hashes" in tpl
+    assert "upload-artifact" not in tpl
+    assert "actions/cache" not in tpl
+    assert "ACTIONS_STEP_DEBUG" not in tpl
+    assert 'PRODUCTION_PUBLISHING_ENABLED: "false"' in tpl
+    assert 'PRODUCTION_SCHEDULING_ENABLED: "false"' in tpl
+
+    heredocs = re.findall(r"python3?\s+-\s+<<\s+'PYEOF'\r?\n(.*?)\r?\n\s*PYEOF", tpl, flags=re.S)
+    assert len(heredocs) == 1
+    ast.parse(textwrap.dedent(heredocs[0]))
+
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    res = execute_live_vault_initialization(
+        transport=t_ok,
+        credential=_cred(),
+        policy=_live_policy(allow_live_execution=True),
+        plan=plan,
+        approval=_approval(plan),
+        run_id=101,
+        now_fn=lambda: _T0 + timedelta(minutes=1),
+    )
+    for text in (res.model_dump_json(), repr(res)):
+        assert _SECRET_CANARY not in text
+        assert "example-owner" not in text
+        assert "synth-private-vault" not in text
+        assert "R_live_vault_001" not in text

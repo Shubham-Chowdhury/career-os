@@ -1,0 +1,178 @@
+# Reviewable Disabled Private Vault Live Initialization Workflow Template
+# (NOT an active public workflow; NOT an active runtime mutation workflow).
+# Intended destination: private `career-vault/.github/workflows/vault-live-initialize.yml`
+# ONLY after:
+# 1. Foundation CI #141 verifies Prompt 017-C5 on `main`.
+# 2. Fresh owner-side zero-cost billing and Actions allowance recheck (`OQ-08`).
+# 3. Replacing `CAREEROS_APP_SHA` in the private copy with the CI-verified 40-hex commit SHA.
+# 4. Separate reviewed activation of the disabled mutation job (`if: false` removed,
+#    `LIVE_VAULT_INIT_ENABLED: "true"`, scoped repository write permission, and
+#    re-preparing the canonical plan against the post-workflow-install HEAD).
+
+name: CareerVault One-Time Live Initialization (Template - Disabled)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_live_init:
+        description: "Type CONFIRM_LIVE_CAREER_VAULT_INIT_PLAN after reviewing exact plan digest"
+        required: true
+        type: string
+        default: ""
+      approved_plan_digest:
+        description: "Exact sha256:<64hex> canonical VaultInitializationPlan digest"
+        required: true
+        type: string
+        default: ""
+      approved_base_head_sha:
+        description: "Exact 40-char lowercase hex HEAD SHA of private career-vault"
+        required: true
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: career-vault-live-initialize
+  cancel-in-progress: false
+
+jobs:
+  prepare_plan:
+    name: Read-Only Plan Preparation (Safe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"
+      EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}
+      EXPECTED_VAULT_NODE_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_NODE_ID }}
+      APPROVED_BASE_HEAD_SHA: ${{ inputs.approved_base_head_sha }}
+      PRODUCTION_PUBLISHING_ENABLED: "false"
+      PRODUCTION_SCHEDULING_ENABLED: "false"
+    steps:
+      - name: Validate immutable CareerOS SHA and identity configuration
+        run: |
+          case "${CAREEROS_APP_SHA}" in
+            REPLACE_WITH_*|""|main|master|HEAD)
+              echo "ERROR: CAREEROS_APP_SHA must be an immutable 40-hex commit SHA."
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "${CAREEROS_APP_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: CAREEROS_APP_SHA is not a valid 40-character lowercase hex OID."
+            exit 1
+          fi
+          if [ -z "${EXPECTED_VAULT_OWNER}" ] || [ -z "${EXPECTED_VAULT_NODE_ID}" ]; then
+            echo "ERROR: Expected private vault owner/node_id variables must be configured."
+            exit 1
+          fi
+
+      - name: Check out pinned CareerOS application revision (immutable SHA)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: Shubham-Chowdhury/career-os
+          ref: ${{ env.CAREEROS_APP_SHA }}
+          path: career-os
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-verified CareerOS dependencies (no cache, no private artifacts)
+        run: |
+          cd career-os
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-cache-dir --no-build-isolation --no-deps .
+
+      - name: Prepare read-only canonical initialization plan (sanitized summary)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+        run: |
+          python - << 'PYEOF'
+          import json
+          import os
+          import sys
+          from datetime import UTC, datetime
+
+          from careeros.collectors.models import GitHubTokenCredential
+          from careeros.collectors.transport import UrllibGitHubTransport
+          from careeros.vault.bootstrap import (
+              RemoteVaultTargetPolicy,
+              prepare_vault_initialization_readonly,
+          )
+
+          target_repo = os.environ["TARGET_REPO"]
+          if "/" not in target_repo:
+              print("ERROR: Invalid repository format.", file=sys.stderr)
+              sys.exit(1)
+          owner, repo = target_repo.split("/", 1)
+          expected_owner = os.environ["EXPECTED_VAULT_OWNER"].strip()
+          if owner.lower() != expected_owner.lower():
+              print("ERROR: Repository owner mismatch.", file=sys.stderr)
+              sys.exit(1)
+
+          plan = prepare_vault_initialization_readonly(
+              transport=UrllibGitHubTransport(),
+              credential=GitHubTokenCredential(token=os.environ["GH_TOKEN"]),
+              policy=RemoteVaultTargetPolicy(
+                  expected_owner=expected_owner,
+                  expected_repo=repo,
+                  expected_branch="main",
+                  expected_repo_node_id=os.environ["EXPECTED_VAULT_NODE_ID"].strip(),
+                  require_private=True,
+                  require_exact_cas=True,
+                  allow_simulated_rest_mutation=False,
+                  for_production=True,
+              ),
+              careeros_app_sha=os.environ["CAREEROS_APP_SHA"].strip(),
+              now=datetime.now(UTC),
+              run_id=f"run_gh_plan_{os.environ['GITHUB_RUN_ID_VAL']}",
+          )
+          print(
+              json.dumps(
+                  {
+                      "operation_purpose": plan.operation_purpose,
+                      "canonical_bundle_revision": plan.canonical_bundle_revision,
+                      "canonical_file_count": len(plan.canonical_file_paths),
+                      "read_only_prepared": plan.read_only_prepared,
+                      "authorized_for_execution": plan.authorized_for_execution,
+                      "mutated": plan.mutated,
+                  }
+              )
+          )
+          PYEOF
+
+  live_initialize:
+    name: One-Time Live Initialization (Disabled by Default)
+    if: false
+    needs: prepare_plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      LIVE_VAULT_INIT_ENABLED: "false"
+      CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"
+      CONFIRM_LIVE_INIT: ${{ inputs.confirm_live_init }}
+      APPROVED_PLAN_DIGEST: ${{ inputs.approved_plan_digest }}
+      APPROVED_BASE_HEAD_SHA: ${{ inputs.approved_base_head_sha }}
+      PRODUCTION_PUBLISHING_ENABLED: "false"
+      PRODUCTION_SCHEDULING_ENABLED: "false"
+    steps:
+      - name: Enforce disabled default activation lockout
+        run: |
+          if [ "${LIVE_VAULT_INIT_ENABLED}" != "true" ]; then
+            echo "ERROR: Live vault initialization is disabled in template."
+            exit 1
+          fi
+          if [ "${CONFIRM_LIVE_INIT}" != "CONFIRM_LIVE_CAREER_VAULT_INIT_PLAN" ]; then
+            echo "ERROR: Live initialization confirmation mismatch."
+            exit 1
+          fi
