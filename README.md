@@ -19,7 +19,7 @@
 
 ---
 
-> **Current Status:** Phase 2–5, `T-601` Parts 1 & 2 (`CI #59`), `T-602` (`CI #66`), `T-701` Parts 1 & 2 (`CI #85`), `T-702 Part 1` (`CI #87`), `T-702 Part 2A` (`CI #97`), and `015-C1a`–`015-C3b` (`CI #103` at `8cc4fc3`: `451 passed`, `96%` overall, `95.70%` aggregate, all release modules `>= 91.24%`) are **Hosted Synthetic CI-Verified (not production-qualified)**. `Prompt 015-C4` (`T-702 Part 2B`: independent HTTP verification, authenticated publication finalization & forward-only rollback) is **implemented and awaiting hosted CI #104**. `T-703`, `CP-6`, `CP-7`, and `Phase 8` are **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production publishing is DISABLED (`release_ready=False`).** Zero modifications have been made to `Portfolio`.
+> **Current Status:** Phases 2–5, `T-601` Parts 1 & 2 (`CI #59`), `T-602` (`CI #66`), `T-701` Parts 1 & 2 (`CI #85`), `T-702` (`CI #108` at `e4ee6f5`: `467 passed`, `95.68%` agg), and `Prompt 016-C` (`CI #117` at `f0fff18`: `499 passed`, `96%` overall, `95.84%` agg, `candidate.py` `98.48%`, `pipeline.py` `97.15%`) are **Hosted Synthetic CI-Verified (not production-qualified)**. `Prompt 016-D1` (`automation/browser_stage.py`, candidate-bound `browser-qa.yml`) is **implemented and awaiting hosted `CI #118` & candidate-bound Browser QA**. `Prompt 016-D2`, `CP-6`, `CP-7`, manual accessibility review, and `Phase 8` remain **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production scheduling & publishing are DISABLED.** Zero modifications have been made to `Portfolio`.
 
 ---
 
@@ -67,7 +67,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full module boundaries and 
 | **Portfolio Integration** | Content-only discovery & patching with zero visual design drift | Content adapter contracts |
 | **QA Engine (`MOD-07`)** | Privacy/PII scan, hallucination grounding, artifact & Playwright checks | Pytest, Playwright (`browser_qa/`) |
 | **Release Orchestrator** | Atomic state machine, preview verification, authenticated publish & rollback | GitHub Actions, HTTP verifier |
-| **Pipeline Integration** | Authoritative vault -> CV render -> portfolio -> `CV_RELEASE` core QA handoff (`automation/candidate.py`) | Pending browser QA & `016-D` |
+| **Pipeline Integration** | Authoritative vault -> CV render -> portfolio -> `CV_RELEASE` core QA -> candidate-bound browser QA (`automation/candidate.py`, `browser_stage.py`) | Pending `CI #118` & `016-D2` |
 
 ---
 

@@ -2,6 +2,15 @@ name: CareerOS Browser QA
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Browser QA execution mode"
+        required: true
+        type: choice
+        default: candidate_bound
+        options:
+          - candidate_bound
+          - legacy_fixture
 
 permissions:
   contents: read
@@ -46,7 +55,41 @@ jobs:
           npm ci --ignore-scripts
           npx playwright install --with-deps chromium
 
-      - name: Start synthetic fixture server, run Playwright QA, and bind evidence
+      - name: Install system PDF, font, and DOCX tools (candidate_bound only)
+        if: ${{ (inputs.mode || 'candidate_bound') == 'candidate_bound' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            poppler-utils \
+            fonts-liberation \
+            fonts-dejavu-core \
+            libreoffice-writer
+          pdftoppm -v
+          libreoffice --version
+
+      - name: Install pinned Typst v0.14.2 binary (candidate_bound only, SHA-256 & size verified)
+        if: ${{ (inputs.mode || 'candidate_bound') == 'candidate_bound' }}
+        run: |
+          TYPST_VERSION="0.14.2"
+          TYPST_ARCHIVE="typst-x86_64-unknown-linux-musl.tar.xz"
+          TYPST_SIZE="15877252"
+          TYPST_SHA256="a6044cbad2a954deb921167e257e120ac0a16b20339ec01121194ff9d394996d"
+          curl -fsSL \
+            "https://github.com/typst/typst/releases/download/v${TYPST_VERSION}/${TYPST_ARCHIVE}" \
+            -o "/tmp/${TYPST_ARCHIVE}"
+          ACTUAL_SIZE="$(stat -c%s "/tmp/${TYPST_ARCHIVE}")"
+          if [ "${ACTUAL_SIZE}" != "${TYPST_SIZE}" ]; then
+            echo "Typst archive size mismatch: expected ${TYPST_SIZE}, got ${ACTUAL_SIZE}"
+            exit 1
+          fi
+          echo "${TYPST_SHA256}  /tmp/${TYPST_ARCHIVE}" | sha256sum -c -
+          tar -xJf "/tmp/${TYPST_ARCHIVE}" -C /tmp
+          sudo install -m 0755 "/tmp/typst-x86_64-unknown-linux-musl/typst" /usr/local/bin/typst
+          rm -rf "/tmp/${TYPST_ARCHIVE}" "/tmp/typst-x86_64-unknown-linux-musl"
+          typst --version
+
+      - name: Start legacy synthetic fixture server, run Playwright QA, and bind evidence
+        if: ${{ inputs.mode == 'legacy_fixture' }}
         run: |
           python -c '
           import hashlib, json, os, subprocess, sys
@@ -116,6 +159,137 @@ jobs:
               print("Browser QA evidence verification failed:", errors, file=sys.stderr)
               sys.exit(1)
           print("Hosted synthetic Playwright QA evidence verified (release_ready=False).")
+          '
+
+      - name: Run candidate-bound Playwright QA and assemble complete synthetic QA report
+        if: ${{ (inputs.mode || 'candidate_bound') == 'candidate_bound' }}
+        run: |
+          python -c '
+          import json, os, subprocess, sys, tempfile
+          from datetime import UTC, datetime
+          from pathlib import Path
+          from careeros.automation import (
+              build_synthetic_authoritative_collector,
+              build_synthetic_initial_vault_bundle,
+              create_synthetic_portfolio_repo,
+              finalize_candidate_browser_qa,
+              prepare_authoritative_candidate,
+              start_candidate_browser_fixture_server,
+              verify_candidate_for_browser_qa,
+          )
+          from careeros.cv.models import ContactDisclosurePolicy
+          from careeros.portfolio.models import PortfolioContent
+          from careeros.vault.store import FileVaultStorage
+
+          now = datetime.now(UTC)
+          out_dir = Path("browser_qa_artifacts")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          gh_sha = os.environ.get("GITHUB_SHA", "a" * 40)
+          port_rev = f"rev_port_{gh_sha[:12]}"
+          policy = ContactDisclosurePolicy(include_public_emails=["public@example.dev"])
+          with tempfile.TemporaryDirectory(prefix="careeros_bqa_") as tmp:
+              tmp_root = Path(tmp)
+              storage = FileVaultStorage(tmp_root / "vault")
+              initial = build_synthetic_initial_vault_bundle(now=now, run_id="run_bqa_init")
+              storage.commit_bundle(initial, expected_revision="0")
+              repo_dir = create_synthetic_portfolio_repo(tmp_root / "portfolio", PortfolioContent())
+              prep = prepare_authoritative_candidate(
+                  run_id="run_bqa_cand_001",
+                  vault_storage=storage,
+                  collector=build_synthetic_authoritative_collector("a" * 40),
+                  portfolio_repo_root=repo_dir,
+                  owner_contact_policy=policy,
+                  now=now,
+                  portfolio_source_revision=port_rev,
+                  render_output_dir=tmp_root / "render_out",
+                  for_production=False,
+              )
+              if prep.status != "ready_for_browser_qa":
+                  print("Candidate preparation blocked:", prep.blockers, file=sys.stderr)
+                  sys.exit(1)
+              cid, errs = verify_candidate_for_browser_qa(
+                  prep,
+                  vault_storage=storage,
+                  expected_portfolio_source_revision=port_rev,
+              )
+              if errs or cid is None:
+                  print("Candidate verification failed:", errs, file=sys.stderr)
+                  sys.exit(1)
+              assert prep.portfolio_content is not None and prep.pdf_bytes is not None
+              assert prep.portfolio_content.public_cv is not None
+              cv_dl_path = prep.portfolio_content.public_cv.download_path
+              server, thread, url, exp = start_candidate_browser_fixture_server(
+                  content=prep.portfolio_content,
+                  pdf_bytes=prep.pdf_bytes,
+                  candidate_id=cid,
+                  cv_download_path=cv_dl_path,
+              )
+              try:
+                  full_env = {
+                      **os.environ,
+                      "CAREEROS_FIXTURE_URL": url,
+                      "CAREEROS_BROWSER_QA_OUT": str(out_dir),
+                      "CAREEROS_FIXTURE_ID": "cand_preview_v1",
+                      "CAREEROS_CANDIDATE_ID": cid,
+                      "CAREEROS_CV_URL_PATH": exp["cv_url_path"],
+                      "CAREEROS_CONTENT_URL_PATH": exp["content_url_path"],
+                      "CAREEROS_EXPECTED_CV_SHA256": exp["pdf_digest"],
+                      "CAREEROS_EXPECTED_HTML_SHA256": exp["html_digest"],
+                      "CAREEROS_EXPECTED_CONTENT_SHA256": exp["content_bytes_digest"],
+                  }
+                  res = subprocess.run(
+                      ["node", "browser_qa/run_playwright_qa.mjs"],
+                      env=full_env,
+                      timeout=300,
+                      check=False,
+                  )
+                  if res.returncode != 0:
+                      sys.exit(res.returncode)
+              finally:
+                  server.shutdown()
+                  server.server_close()
+                  thread.join(timeout=5)
+              report = json.loads((out_dir / "browser_qa_report.json").read_text(encoding="utf-8"))
+              stage_res = finalize_candidate_browser_qa(
+                  prep,
+                  vault_storage=storage,
+                  expected_portfolio_source_revision=port_rev,
+                  browser_report=report,
+                  expected_html_digest=exp["html_digest"],
+                  expected_content_bytes_digest=exp["content_bytes_digest"],
+                  evaluation_time=datetime.now(UTC),
+                  screenshot_dir=out_dir,
+              )
+              if stage_res.status != "synthetic_qa_complete" or stage_res.final_qa_report is None:
+                  print("Browser stage verification failed:", stage_res.blockers, file=sys.stderr)
+                  sys.exit(1)
+              assert stage_res.original_core_qa_release_ready is False
+              assert stage_res.final_qa_report.evidence_classification == "synthetic"
+              assert stage_res.final_qa_report.release_ready is True
+              assert prep.qa_report is not None and prep.qa_report.release_ready is False
+              (out_dir / "candidate_browser_stage_result.json").write_text(
+                  json.dumps(
+                      {
+                          "status": stage_res.status,
+                          "candidate_id": stage_res.candidate_id,
+                          "fixture_id": stage_res.fixture_id,
+                          "html_digest": stage_res.html_digest,
+                          "observed_content_digest": stage_res.observed_content_digest,
+                          "observed_html_digest": stage_res.observed_html_digest,
+                          "observed_cv_digest": stage_res.observed_cv_digest,
+                          "original_core_qa_release_ready": stage_res.original_core_qa_release_ready,
+                          "final_qa_status": stage_res.final_qa_report.status.value,
+                          "final_qa_release_ready": stage_res.final_qa_report.release_ready,
+                          "final_qa_report_digest": stage_res.final_qa_report.report_digest,
+                          "evidence_classification": stage_res.final_qa_report.evidence_classification,
+                          "production_publishing_enabled": False,
+                          "manual_a11y_review_required": True,
+                      },
+                      indent=2,
+                  ),
+                  encoding="utf-8",
+              )
+              print("Candidate-bound hosted Playwright QA verified (synthetic only).")
           '
 
       - name: Upload sanitized browser QA report and screenshots

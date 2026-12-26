@@ -12,6 +12,12 @@ const baseUrl = process.env.CAREEROS_FIXTURE_URL || "http://127.0.0.1:4173";
 const baseOrigin = new URL(baseUrl).origin;
 const outDir = process.env.CAREEROS_BROWSER_QA_OUT || "browser_qa_artifacts";
 const expectedCvSha256 = process.env.CAREEROS_EXPECTED_CV_SHA256 || "";
+const fixtureId = process.env.CAREEROS_FIXTURE_ID || "synth_portfolio_v1";
+const candidateId = process.env.CAREEROS_CANDIDATE_ID || "";
+const cvUrlPath = process.env.CAREEROS_CV_URL_PATH || "/cv/resume.pdf";
+const contentUrlPath = process.env.CAREEROS_CONTENT_URL_PATH || "";
+const expectedHtmlSha256 = process.env.CAREEROS_EXPECTED_HTML_SHA256 || "";
+const expectedContentSha256 = process.env.CAREEROS_EXPECTED_CONTENT_SHA256 || "";
 fs.mkdirSync(outDir, { recursive: true });
 
 const viewports = [
@@ -188,6 +194,10 @@ async function main() {
   let cvOk = false;
   let cvMime = null;
   let cvSha = null;
+  let observedHtmlDigest = null;
+  let observedContentDigest = null;
+  let cvLinkPresent = false;
+  let privateDocumentExposed = false;
   const negativeChecks = {};
 
   try {
@@ -260,7 +270,46 @@ async function main() {
         const axeRes = await page.evaluate(async () => await window.axe.run());
         a11yViolations = axeRes.violations.map((v) => v.id);
 
-        const cvResp = await page.request.get(baseUrl + "/cv/resume.pdf", {
+        const htmlBuf = await resp.body();
+        observedHtmlDigest = sha256Hex(htmlBuf);
+        if (expectedHtmlSha256 && observedHtmlDigest !== expectedHtmlSha256) {
+          throw new Error("Observed HTML digest mismatch");
+        }
+        cvLinkPresent = await page.evaluate(
+          (targetPath) =>
+            Array.from(document.querySelectorAll("a[href]")).some(
+              (a) => a.getAttribute("href") === targetPath
+            ),
+          cvUrlPath
+        );
+        if (contentUrlPath) {
+          const cntResp = await page.request.get(baseUrl + contentUrlPath, {
+            maxRedirects: 0,
+          });
+          if (cntResp.status() !== 200) {
+            throw new Error(`Content endpoint returned HTTP ${cntResp.status()}`);
+          }
+          const cntBuf = await cntResp.body();
+          observedContentDigest = sha256Hex(cntBuf);
+          if (expectedContentSha256 && observedContentDigest !== expectedContentSha256) {
+            throw new Error("Observed content JSON digest mismatch");
+          }
+        }
+        for (const privPath of [
+          "/cv/private.pdf",
+          "/cv/resume.docx",
+          "/vault/state.json",
+          "/../secrets.json",
+        ]) {
+          const privResp = await page.request.get(baseUrl + privPath, {
+            maxRedirects: 0,
+          });
+          if (privResp.status() !== 404) {
+            privateDocumentExposed = true;
+          }
+        }
+
+        const cvResp = await page.request.get(baseUrl + cvUrlPath, {
           maxRedirects: 0,
         });
         const cvBody = await cvResp.body();
@@ -333,7 +382,12 @@ async function main() {
 
   const report = {
     browser_version: browserVersion,
-    fixture_id: "synth_portfolio_v1",
+    fixture_id: fixtureId,
+    candidate_id: candidateId || undefined,
+    observed_html_digest: observedHtmlDigest,
+    observed_content_digest: observedContentDigest,
+    observed_cv_digest: cvSha,
+    cv_link_present: cvLinkPresent,
     viewports: viewportResults,
     a11y: {
       violations_count: a11yViolations.length,
@@ -350,7 +404,7 @@ async function main() {
       broken_internal_links: brokenInternal,
       unsafe_url_schemes: unsafeSchemes,
       unexpected_external_requests: unexpectedExternal,
-      private_document_exposed: false,
+      private_document_exposed: privateDocumentExposed,
       cv_download_ok: cvOk,
       cv_mime_type: cvMime,
       cv_sha256: cvSha,
@@ -380,7 +434,9 @@ async function main() {
     brokenInternal > 0 ||
     unsafeSchemes > 0 ||
     unexpectedExternal > 0 ||
-    !cvOk;
+    privateDocumentExposed ||
+    !cvOk ||
+    (Boolean(candidateId) && !cvLinkPresent);
   const failedNegative = Object.values(negativeChecks).some((ok) => !ok);
   if (failedPositive || failedNegative) {
     console.error(

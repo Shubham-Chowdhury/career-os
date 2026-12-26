@@ -1,5 +1,12 @@
 """Scheduled pipeline orchestration, eligibility, and synthetic E2E integration (`T-703`)."""
 
+from careeros.automation.browser_stage import (
+    CandidateBrowserStageResult,
+    finalize_candidate_browser_qa,
+    render_candidate_preview_html,
+    start_candidate_browser_fixture_server,
+    verify_candidate_for_browser_qa,
+)
 from careeros.automation.candidate import (
     AuthoritativeCandidatePreparationResult,
     VerifiedCandidateHandoff,
@@ -29,6 +36,7 @@ from careeros.automation.pipeline import (
 
 __all__ = [
     "AuthoritativeCandidatePreparationResult",
+    "CandidateBrowserStageResult",
     "IntegratedPipelineEvidence",
     "PipelineAction",
     "PipelineEligibility",
@@ -42,8 +50,12 @@ __all__ = [
     "create_synthetic_portfolio_repo",
     "evaluate_pipeline_eligibility",
     "execute_coordinated_pipeline",
+    "finalize_candidate_browser_qa",
     "prepare_authoritative_candidate",
+    "render_candidate_preview_html",
     "run_integrated_synthetic_pipeline",
     "run_synthetic_pipeline_demo",
     "select_permitted_action",
+    "start_candidate_browser_fixture_server",
+    "verify_candidate_for_browser_qa",
 ]
