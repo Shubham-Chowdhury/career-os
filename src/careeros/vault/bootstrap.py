@@ -13,13 +13,20 @@ from __future__ import annotations
 
 import re
 import urllib.parse
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
-from careeros.collectors.transport import DEFAULT_GITHUB_API_HOST, RateLimitedGitHubClient
+from careeros.collectors.models import GitHubTokenCredential
+from careeros.collectors.transport import (
+    DEFAULT_GITHUB_API_HOST,
+    HttpResponse,
+    HttpTransport,
+    RateLimitedGitHubClient,
+)
 from careeros.errors import (
     GitHubNotFoundError,
     GitHubResponseError,
@@ -89,6 +96,57 @@ class RemoteVaultPreflightResult(StrictBaseModel):
     vault_state: Literal["uninitialized", "initialized"]
     unrelated_entries: dict[StrictStr, RemoteTreeEntry]
     unrelated_files_count: StrictInt = Field(ge=0)
+
+
+class PrivateVaultQualificationReport(StrictBaseModel):
+    """Sanitized read-only qualification outcome with no credentials, PII, or repo names."""
+
+    status: Literal["qualified_uninitialized", "qualified_initialized"]
+    visibility: Literal["private"] = "private"
+    vault_state: Literal["uninitialized", "initialized"]
+    branch: NonEmptyStr = Field(max_length=128)
+    head_commit_sha: NonEmptyStr = Field(max_length=128)
+    canonical_bundle_revision: Literal[0] = 0
+    canonical_manifest_digest: Sha256Digest
+    canonical_file_count: Literal[6] = 6
+    unrelated_files_count: StrictInt = Field(ge=0)
+    read_only_enforced: Literal[True] = True
+    mutated: Literal[False] = False
+    production_publishing_enabled: Literal[False] = False
+    production_scheduling_enabled: Literal[False] = False
+
+
+class ReadOnlyGitHubTransport:
+    """Fail-closed HTTP transport wrapper forbidding any GitHub mutation request."""
+
+    def __init__(self, inner: HttpTransport) -> None:
+        self._inner = inner
+        self.read_requests = 0
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_seconds: float,
+        max_response_bytes: int,
+        body: bytes | None = None,
+    ) -> HttpResponse:
+        """Execute only HTTP GET requests; reject any mutation method or request body."""
+        normalized = method.strip().upper()
+        if normalized != "GET" or body is not None:
+            raise StorageError(
+                f"Read-only qualification transport forbids mutation request: '{normalized}'."
+            )
+        self.read_requests += 1
+        return self._inner.request(
+            "GET",
+            url,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            max_response_bytes=max_response_bytes,
+        )
 
 
 def build_canonical_initial_bundle(*, now: datetime, run_id: str) -> VaultStateBundle:
@@ -432,4 +490,70 @@ def bootstrap_remote_vault_guarded(
         mutated=True,
         reconciliation_completed=False,
         production_publishing_enabled=False,
+    )
+
+
+def qualify_private_vault_readonly(
+    *,
+    transport: HttpTransport,
+    credential: GitHubTokenCredential,
+    policy: RemoteVaultTargetPolicy,
+    now: datetime,
+    run_id: str,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+    allow_initialized: bool = True,
+) -> PrivateVaultQualificationReport:
+    """Execute fail-closed read-only private vault qualification without mutations."""
+    if not policy.require_private:
+        raise StorageError("Refusing qualification: require_private cannot be disabled.")
+    if policy.expected_repo_node_id is None or not policy.expected_repo_node_id.strip():
+        raise StorageError(
+            "Refusing qualification: expected_repo_node_id is required for target binding."
+        )
+
+    ro_transport = ReadOnlyGitHubTransport(transport)
+    client = RateLimitedGitHubClient(
+        transport=ro_transport,
+        credential=credential,
+        allowed_host=api_host,
+    )
+
+    canonical = build_canonical_initial_bundle(now=now, run_id=run_id)
+    canonical_digest = _manifest_digest(canonical.manifest)
+    preflight = verify_remote_vault_repository(client, policy=policy, api_host=api_host)
+
+    if preflight.vault_state == "initialized":
+        if not allow_initialized:
+            raise StorageError("Remote vault is already initialized; uninitialized state required.")
+        storage = GitHubVaultStorage(
+            client=client,
+            owner=policy.expected_owner,
+            repo=policy.expected_repo,
+            branch=policy.expected_branch,
+            api_host=api_host,
+            exact_cas=True,
+            expected_repo_node_id=policy.expected_repo_node_id,
+            for_production=False,
+        )
+        storage.load_bundle()
+        status: Literal["qualified_uninitialized", "qualified_initialized"] = (
+            "qualified_initialized"
+        )
+    else:
+        status = "qualified_uninitialized"
+
+    return PrivateVaultQualificationReport(
+        status=status,
+        visibility="private",
+        vault_state=preflight.vault_state,
+        branch=preflight.branch,
+        head_commit_sha=preflight.head_commit_sha,
+        canonical_bundle_revision=0,
+        canonical_manifest_digest=canonical_digest,
+        canonical_file_count=6,
+        unrelated_files_count=preflight.unrelated_files_count,
+        read_only_enforced=True,
+        mutated=False,
+        production_publishing_enabled=False,
+        production_scheduling_enabled=False,
     )

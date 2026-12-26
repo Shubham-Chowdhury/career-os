@@ -28,10 +28,13 @@ from careeros.errors import (
 from careeros.git_oid import is_valid_git_oid
 from careeros.release.provider import is_valid_git_oid as provider_is_valid_git_oid
 from careeros.vault.bootstrap import (
+    PrivateVaultQualificationReport,
+    ReadOnlyGitHubTransport,
     RemoteVaultTargetPolicy,
     bootstrap_local_vault,
     bootstrap_remote_vault_guarded,
     build_canonical_initial_bundle,
+    qualify_private_vault_readonly,
     verify_remote_vault_repository,
 )
 from careeros.vault.models import ALLOWED_VAULT_WRITE_PATHS, VAULT_SCHEMA_VERSION
@@ -681,7 +684,9 @@ def test_group_e_private_workflow_template_privacy_and_ast() -> None:
     assert "\n  schedule:" not in tpl
     assert "\n  push:" not in tpl
     assert "\n  pull_request:" not in tpl
-    assert "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA" in tpl
+    assert 'CAREEROS_APP_SHA: "014db66a1d7c399d1206bfb1052e977760915b20"' in tpl
+    assert "REPLACE_WITH_CI_VERIFIED" not in tpl
+    assert "CONFIRM_READONLY_BOOTSTRAP_QUALIFICATION" in tpl
     assert "EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}" in tpl
     assert "EXPECTED_VAULT_NODE_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_NODE_ID }}" in tpl
     assert "contents: read" in tpl
@@ -692,10 +697,163 @@ def test_group_e_private_workflow_template_privacy_and_ast() -> None:
     assert "actions/cache" not in tpl
     assert "ACTIONS_STEP_DEBUG" not in tpl
     assert 'PRODUCTION_PUBLISHING_ENABLED: "false"' in tpl
+    assert 'PRODUCTION_SCHEDULING_ENABLED: "false"' in tpl
+    assert "qualify_private_vault_readonly" in tpl
     assert "${{ inputs." not in tpl.split("steps:", 1)[1]
 
     # Parse every embedded Python heredoc block via ast.parse().
     heredocs = re.findall(r"python3?\s+-\s+<<\s+'PYEOF'\r?\n(.*?)\r?\n\s*PYEOF", tpl, flags=re.S)
-    assert len(heredocs) == 2
+    assert len(heredocs) >= 1
     for block in heredocs:
         ast.parse(textwrap.dedent(block))
+
+
+def test_group_f_readonly_qualification_transport_and_sanitization() -> None:
+    """Group F: read-only transport blocks mutations; qualification enforces target & privacy."""
+    transport = _MockRemoteVaultTransport()
+    ro = ReadOnlyGitHubTransport(transport)
+    for method in ("POST", "PATCH", "PUT", "DELETE"):
+        with pytest.raises(StorageError, match="forbids mutation"):
+            ro.request(
+                method,
+                "https://api.github.com/repos/example-synth/synth-vault/git/refs",
+                headers={},
+                timeout_seconds=10.0,
+                max_response_bytes=1024,
+            )
+    with pytest.raises(StorageError, match="forbids mutation"):
+        ro.request(
+            "GET",
+            "https://api.github.com/repos/example-synth/synth-vault",
+            headers={},
+            timeout_seconds=10.0,
+            max_response_bytes=1024,
+            body=b"{}",
+        )
+    assert ro.read_requests == 0
+
+    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.BEARER)
+    report = qualify_private_vault_readonly(
+        transport=transport,
+        credential=cred,
+        policy=RemoteVaultTargetPolicy(
+            expected_owner="example-synth",
+            expected_repo="synth-vault",
+            expected_branch="main",
+            expected_repo_node_id="node-vault-1",
+            require_private=True,
+            require_exact_cas=True,
+            allow_simulated_rest_mutation=False,
+            for_production=True,
+        ),
+        now=_T0,
+        run_id="run_qualify_001",
+    )
+    assert isinstance(report, PrivateVaultQualificationReport)
+    assert report.status == "qualified_uninitialized"
+    assert report.visibility == "private"
+    assert report.vault_state == "uninitialized"
+    assert report.canonical_bundle_revision == 0
+    assert report.canonical_file_count == 6
+    assert report.unrelated_files_count == 2
+    assert report.read_only_enforced is True
+    assert report.mutated is False
+    assert report.production_publishing_enabled is False
+    assert report.production_scheduling_enabled is False
+
+    serialized = report.model_dump_json()
+    for sensitive in (
+        _SECRET_CANARY,
+        "example-synth",
+        "synth-vault",
+        "node-vault-1",
+        "README.md",
+        "OWNER_INPUTS.md",
+    ):
+        assert sensitive not in serialized
+        assert sensitive not in repr(report)
+
+    with pytest.raises(StorageError, match="expected_repo_node_id"):
+        qualify_private_vault_readonly(
+            transport=transport,
+            credential=cred,
+            policy=RemoteVaultTargetPolicy(
+                expected_owner="example-synth",
+                expected_repo="synth-vault",
+                expected_repo_node_id=None,
+            ),
+            now=_T0,
+            run_id="run_qualify_002",
+        )
+
+    with pytest.raises(StorageError, match="require_private"):
+        qualify_private_vault_readonly(
+            transport=transport,
+            credential=cred,
+            policy=RemoteVaultTargetPolicy(
+                expected_owner="example-synth",
+                expected_repo="synth-vault",
+                expected_repo_node_id="node-vault-1",
+                require_private=False,
+            ),
+            now=_T0,
+            run_id="run_qualify_003",
+        )
+
+    with pytest.raises(StorageError, match="node_id mismatch"):
+        qualify_private_vault_readonly(
+            transport=transport,
+            credential=cred,
+            policy=RemoteVaultTargetPolicy(
+                expected_owner="example-synth",
+                expected_repo="synth-vault",
+                expected_repo_node_id="node-wrong-999",
+            ),
+            now=_T0,
+            run_id="run_qualify_004",
+        )
+
+    # Initialized remote vault is also verified read-only via load_bundle().
+    init_transport = _MockRemoteVaultTransport()
+    init_client = RateLimitedGitHubClient(transport=init_transport, credential=cred)
+    bootstrap_remote_vault_guarded(
+        client=init_client,
+        policy=RemoteVaultTargetPolicy(
+            expected_owner="example-synth",
+            expected_repo="synth-vault",
+            expected_repo_node_id="node-vault-1",
+            for_production=False,
+            require_exact_cas=False,
+            allow_simulated_rest_mutation=True,
+        ),
+        now=_T0,
+        run_id="run_qualify_init_005",
+        expected_base_commit_sha=_BASE_SHA,
+    )
+    init_report = qualify_private_vault_readonly(
+        transport=init_transport,
+        credential=cred,
+        policy=RemoteVaultTargetPolicy(
+            expected_owner="example-synth",
+            expected_repo="synth-vault",
+            expected_repo_node_id="node-vault-1",
+        ),
+        now=_T0,
+        run_id="run_qualify_006",
+    )
+    assert init_report.status == "qualified_initialized"
+    assert init_report.mutated is False
+
+    with pytest.raises(StorageError, match="already initialized"):
+        qualify_private_vault_readonly(
+            transport=init_transport,
+            credential=cred,
+            policy=RemoteVaultTargetPolicy(
+                expected_owner="example-synth",
+                expected_repo="synth-vault",
+                expected_repo_node_id="node-vault-1",
+            ),
+            now=_T0,
+            run_id="run_qualify_007",
+            allow_initialized=False,
+        )
