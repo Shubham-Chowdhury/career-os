@@ -268,7 +268,11 @@ def execute_coordinated_pipeline(
                 evidence_classification="synthetic",
                 production_publishing_enabled=False,
             )
-        if approve_handler is None or not approve_handler(pending_release_id):
+        if (
+            release_persistence is None
+            or approve_handler is None
+            or not approve_handler(pending_release_id)
+        ):
             return PipelineExecutionReport(
                 run_id=request.run_id,
                 mode=request.mode,
@@ -282,6 +286,22 @@ def execute_coordinated_pipeline(
                 evidence_classification="synthetic",
                 production_publishing_enabled=False,
             )
+        post_appr_snap = release_persistence.load_snapshot()
+        post_appr_lc = post_appr_snap.lifecycles.get(pending_release_id)
+        if post_appr_lc is None or post_appr_lc.state != ReleaseState.APPROVED:
+            return PipelineExecutionReport(
+                run_id=request.run_id,
+                mode=request.mode,
+                trigger=request.trigger,
+                evaluated_at=request.now,
+                action=PipelineAction.BLOCKED,
+                status="blocked",
+                reason_code="approval_not_persisted",
+                release_id=pending_release_id,
+                last_verified_release_id=post_appr_snap.last_verified_release_id,
+                evidence_classification="synthetic",
+                production_publishing_enabled=False,
+            )
         return PipelineExecutionReport(
             run_id=request.run_id,
             mode=request.mode,
@@ -292,7 +312,7 @@ def execute_coordinated_pipeline(
             reason_code="candidate_approved",
             expensive_processing_executed=False,
             release_id=pending_release_id,
-            last_verified_release_id=last_verified_release_id,
+            last_verified_release_id=post_appr_snap.last_verified_release_id,
             evidence_classification="synthetic",
             production_publishing_enabled=False,
         )
@@ -315,7 +335,11 @@ def execute_coordinated_pipeline(
                 evidence_classification="synthetic",
                 production_publishing_enabled=False,
             )
-        if publish_handler is None or not publish_handler(pending_release_id):
+        if (
+            release_persistence is None
+            or publish_handler is None
+            or not publish_handler(pending_release_id)
+        ):
             return PipelineExecutionReport(
                 run_id=request.run_id,
                 mode=request.mode,
@@ -329,6 +353,27 @@ def execute_coordinated_pipeline(
                 evidence_classification="synthetic",
                 production_publishing_enabled=False,
             )
+        post_pub_snap = release_persistence.load_snapshot()
+        post_pub_lc = post_pub_snap.lifecycles.get(pending_release_id)
+        if (
+            post_pub_lc is None
+            or post_pub_lc.state != ReleaseState.PUBLISHED
+            or post_pub_snap.last_verified_release_id != pending_release_id
+            or post_pub_lc.deployment_record.deployment_verification_evidence is None
+        ):
+            return PipelineExecutionReport(
+                run_id=request.run_id,
+                mode=request.mode,
+                trigger=request.trigger,
+                evaluated_at=request.now,
+                action=PipelineAction.BLOCKED,
+                status="blocked",
+                reason_code="publish_not_persisted_or_unverified",
+                release_id=pending_release_id,
+                last_verified_release_id=post_pub_snap.last_verified_release_id,
+                evidence_classification="synthetic",
+                production_publishing_enabled=False,
+            )
         return PipelineExecutionReport(
             run_id=request.run_id,
             mode=request.mode,
@@ -339,7 +384,7 @@ def execute_coordinated_pipeline(
             reason_code="synthetic_publish_completed",
             expensive_processing_executed=True,
             release_id=pending_release_id,
-            last_verified_release_id=pending_release_id,
+            last_verified_release_id=post_pub_snap.last_verified_release_id,
             evidence_classification="synthetic",
             production_publishing_enabled=False,
         )
@@ -358,7 +403,11 @@ def execute_coordinated_pipeline(
                 evidence_classification="synthetic",
                 production_publishing_enabled=False,
             )
-        if rollback_handler is None or not rollback_handler(last_verified_release_id):
+        if (
+            release_persistence is None
+            or rollback_handler is None
+            or not rollback_handler(last_verified_release_id)
+        ):
             return PipelineExecutionReport(
                 run_id=request.run_id,
                 mode=request.mode,
@@ -372,6 +421,30 @@ def execute_coordinated_pipeline(
                 evidence_classification="synthetic",
                 production_publishing_enabled=False,
             )
+        post_rb_snap = release_persistence.load_snapshot()
+        post_rb_lc = (
+            post_rb_snap.lifecycles.get(pending_release_id)
+            if pending_release_id is not None
+            else None
+        )
+        prior_preserved = post_rb_snap.last_verified_release_id == last_verified_release_id
+        pending_restored = pending_release_id is None or (
+            post_rb_lc is not None and post_rb_lc.state == ReleaseState.RESTORED
+        )
+        if not prior_preserved or post_rb_snap.recovery_required or not pending_restored:
+            return PipelineExecutionReport(
+                run_id=request.run_id,
+                mode=request.mode,
+                trigger=request.trigger,
+                evaluated_at=request.now,
+                action=PipelineAction.BLOCKED,
+                status="blocked",
+                reason_code="rollback_not_persisted_or_unverified",
+                release_id=pending_release_id,
+                last_verified_release_id=post_rb_snap.last_verified_release_id,
+                evidence_classification="synthetic",
+                production_publishing_enabled=False,
+            )
         return PipelineExecutionReport(
             run_id=request.run_id,
             mode=request.mode,
@@ -382,7 +455,7 @@ def execute_coordinated_pipeline(
             reason_code="synthetic_rollback_restored",
             expensive_processing_executed=True,
             release_id=pending_release_id,
-            last_verified_release_id=last_verified_release_id,
+            last_verified_release_id=post_rb_snap.last_verified_release_id,
             evidence_classification="synthetic",
             production_publishing_enabled=False,
         )
@@ -687,12 +760,41 @@ def run_integrated_synthetic_pipeline(
     )
     cv_res = generate_cv_candidate(cv_snap, cv_req, owner_contact_policy=contact_policy)
     port_res = compose_public_portfolio_content(cv_snap, evaluation_date=eval_date)
-    candidate_generated = (
-        cv_res.status == "ready"
-        and cv_res.document is not None
-        and cv_res.renderer_safe_document is not None
-        and port_res.content is not None
-    )
+    if (
+        cv_res.status != "ready"
+        or cv_res.document is None
+        or cv_res.renderer_safe_document is None
+        or port_res.content is None
+    ):
+        return PipelineExecutionReport(
+            run_id=run_id,
+            mode=PipelineMode.RECONCILE_ONLY,
+            trigger=TriggerType.WORKFLOW_DISPATCH,
+            evaluated_at=eval_time,
+            action=PipelineAction.FAILED,
+            status="failed",
+            reason_code="candidate_generation_failed",
+            expensive_processing_executed=True,
+            checkpoint_advanced=evidence.checkpoint_advanced,
+            reconciliation_complete=evidence.reconciliation_complete,
+            evidence_classification="synthetic",
+            production_publishing_enabled=False,
+            summary={
+                "collection_executed": evidence.collection_executed,
+                "reconciliation_complete": evidence.reconciliation_complete,
+                "checkpoint_advanced": evidence.checkpoint_advanced,
+                "candidate_generated": False,
+                "cv_rendered": False,
+                "core_qa_executed": False,
+                "core_qa_release_ready": False,
+                "browser_qa_executed": False,
+                "browser_qa_status": "not_run",
+                "live_production_modified": False,
+                "cp7_status": "pending_hosted_verification",
+            },
+        )
+    candidate_generated = True
+    portfolio: PortfolioContent = port_res.content
 
     cv_render_res = None
     pdf_bytes: bytes | None = None
@@ -795,7 +897,8 @@ def run_integrated_synthetic_pipeline(
         initial_commit_sha=base_sha,
         initial_files={"index.html": b"<html>preserved</html>"},
     )
-    portfolio: PortfolioContent = port_res.content
+    # Note (FIX-005): Stage 4 uses a separate synthetic fixture QA digest and placeholder PDF
+    # bytes when render_cv_artifacts=False. It is NOT end-to-end QA-bound publication.
     cnt_bytes = portfolio.canonical_json().encode("utf-8")
     cnt_canon = portfolio.compute_digest()
     cnt_raw = f"sha256:{hashlib.sha256(cnt_bytes).hexdigest()}"
