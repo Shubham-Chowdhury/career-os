@@ -1,0 +1,416 @@
+"""Production vault bootstrap & private execution boundary (`Phase 8`, `T-801 Part 1`).
+
+Provides canonical empty vault bundle construction, fail-closed local directory
+bootstrap with symlink/unexpected-file guards, and a fail-closed remote GitHub
+vault preflight/bootstrap guard that enforces private visibility, repository
+identity, non-truncated tree inspection, post-write readback, and production
+mutation lockout until Phase 8 qualification completes.
+"""
+
+from __future__ import annotations
+
+import re
+import urllib.parse
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Final, Literal
+
+from pydantic import Field, StrictBool, StrictInt, StrictStr
+
+from careeros.collectors.transport import DEFAULT_GITHUB_API_HOST, RateLimitedGitHubClient
+from careeros.errors import (
+    GitHubNotFoundError,
+    GitHubResponseError,
+    KnowledgeValidationError,
+    ReleaseError,
+    StaleRevisionError,
+    StorageError,
+)
+from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
+from careeros.models.common import StrictBaseModel
+from careeros.release.provider import is_valid_git_oid
+from careeros.vault.github_store import GitHubVaultStorage
+from careeros.vault.models import (
+    ALLOWED_VAULT_WRITE_PATHS,
+    VAULT_SCHEMA_VERSION,
+    VaultStateBundle,
+)
+from careeros.vault.store import (
+    FileVaultStorage,
+    _manifest_digest,
+    decode_bundle_from_files,
+    validate_vault_write_paths,
+)
+
+_RUN_ID_RE: Final[re.Pattern[str]] = re.compile(r"^run_[a-zA-Z0-9_-]{3,64}$")
+
+
+class VaultBootstrapReport(StrictBaseModel):
+    """Sanitized outcome of canonical vault bootstrap preparation or validation."""
+
+    status: Literal["initialized", "already_initialized"]
+    schema_version: Literal["1.0.0"] = "1.0.0"
+    revision: StrictInt = Field(ge=0)
+    revision_id: NonEmptyStr = Field(max_length=128)
+    manifest_digest: Sha256Digest
+    file_paths: tuple[StrictStr, ...]
+    mutated: StrictBool
+    reconciliation_completed: StrictBool = False
+    production_publishing_enabled: StrictBool = False
+
+
+class RemoteVaultTargetPolicy(StrictBaseModel):
+    """Fail-closed policy binding remote vault target identity, visibility, and CAS."""
+
+    expected_owner: NonEmptyStr = Field(max_length=128)
+    expected_repo: NonEmptyStr = Field(max_length=128)
+    expected_branch: NonEmptyStr = Field(default="main", max_length=128)
+    expected_repo_node_id: StrictStr | None = Field(default=None, max_length=128)
+    require_private: StrictBool = True
+    require_exact_cas: StrictBool = True
+    for_production: StrictBool = True
+
+
+class RemoteVaultPreflightResult(StrictBaseModel):
+    """Sanitized preflight result for a remote private vault repository."""
+
+    owner: NonEmptyStr = Field(max_length=128)
+    repo: NonEmptyStr = Field(max_length=128)
+    branch: NonEmptyStr = Field(max_length=128)
+    repo_node_id: NonEmptyStr = Field(max_length=128)
+    visibility: Literal["private"]
+    head_commit_sha: NonEmptyStr = Field(max_length=128)
+    base_tree_sha: NonEmptyStr = Field(max_length=128)
+    vault_state: Literal["uninitialized", "initialized"]
+    unrelated_files_count: StrictInt = Field(ge=0)
+
+
+def build_canonical_initial_bundle(*, now: datetime, run_id: str) -> VaultStateBundle:
+    """Construct and readback-verify a canonical empty revision-0 `VaultStateBundle`."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise KnowledgeValidationError("Bootstrap requires timezone-aware UTC timestamp.")
+    if _RUN_ID_RE.fullmatch(run_id) is None:
+        raise KnowledgeValidationError("Bootstrap run_id must match '^run_[a-zA-Z0-9_-]{3,64}$'.")
+
+    now_utc = now.astimezone(UTC)
+    bundle = VaultStateBundle.empty(now=now_utc, run_id=run_id)
+    files = bundle.all_files()
+    validate_vault_write_paths(set(files))
+    if frozenset(files) != ALLOWED_VAULT_WRITE_PATHS:
+        raise StorageError("Canonical bootstrap bundle must contain the exact 6 state files.")
+    if bundle.manifest.schema_version != VAULT_SCHEMA_VERSION or bundle.manifest.revision != 0:
+        raise StorageError("Canonical bootstrap bundle must start at schema 1.0.0 revision 0.")
+    if bundle.checkpoint.last_successful_full_reconciliation is not None:
+        raise StorageError("Canonical bootstrap bundle must not set a reconciliation checkpoint.")
+
+    k = bundle.knowledge
+    if (
+        k.profiles
+        or k.repositories
+        or k.projects
+        or k.certifications
+        or k.claims
+        or k.approvals
+        or k.evidence
+    ):
+        raise StorageError("Canonical bootstrap bundle must not contain fabricated career records.")
+
+    decoded = decode_bundle_from_files(files)
+    if decoded.canonical_data_files() != bundle.canonical_data_files():
+        raise StorageError("Canonical bootstrap readback validation mismatch.")
+    return bundle
+
+
+def _inspect_local_state_dir(
+    root_dir: Path,
+) -> tuple[Literal["uninitialized", "initialized"], dict[str, str]]:
+    if root_dir.is_symlink():
+        raise StorageError("Vault root directory must not be a symlink.")
+    root_resolved = root_dir.resolve()
+    state_dir = root_dir / "state"
+    if not state_dir.exists():
+        if state_dir.is_symlink():
+            raise StorageError("Vault state directory must not be a symlink.")
+        return "uninitialized", {}
+    if state_dir.is_symlink() or not state_dir.is_dir():
+        raise StorageError("Vault state path must be a non-symlink directory.")
+    try:
+        state_dir.resolve().relative_to(root_resolved)
+    except ValueError as exc:
+        raise StorageError("Vault state directory escapes approved workspace root.") from exc
+
+    raw_files: dict[str, str] = {}
+    unexpected: list[str] = []
+    for entry in sorted(state_dir.iterdir(), key=lambda p: p.name):
+        rel = f"state/{entry.name}"
+        if entry.is_symlink():
+            raise StorageError(f"Symlink rejected inside vault state directory: '{rel}'.")
+        try:
+            entry.resolve().relative_to(root_resolved)
+        except ValueError as exc:
+            raise StorageError(f"Vault entry escapes workspace root: '{rel}'.") from exc
+        if not entry.is_file() or rel not in ALLOWED_VAULT_WRITE_PATHS:
+            unexpected.append(rel)
+            continue
+        try:
+            raw_files[rel] = entry.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise StorageError(f"Failed to read vault state file '{rel}'.") from exc
+
+    if unexpected:
+        raise StorageError(f"Unexpected managed file in vault state directory: '{unexpected[0]}'.")
+    if not raw_files:
+        return "uninitialized", {}
+    if frozenset(raw_files) != ALLOWED_VAULT_WRITE_PATHS:
+        missing = sorted(ALLOWED_VAULT_WRITE_PATHS - frozenset(raw_files))
+        raise StorageError(f"Partially initialized vault detected; missing '{missing[0]}'.")
+    return "initialized", raw_files
+
+
+def bootstrap_local_vault(
+    root_dir: Path,
+    *,
+    now: datetime,
+    run_id: str,
+    allow_existing: bool = True,
+) -> VaultBootstrapReport:
+    """Safely initialize an empty local vault directory without touching unrelated files."""
+    canonical = build_canonical_initial_bundle(now=now, run_id=run_id)
+    state, existing_raw = _inspect_local_state_dir(root_dir)
+    if state == "initialized":
+        existing_bundle = decode_bundle_from_files(existing_raw)
+        if not allow_existing:
+            raise StorageError("Vault is already initialized; overwrite is forbidden.")
+        return VaultBootstrapReport(
+            status="already_initialized",
+            revision=existing_bundle.manifest.revision,
+            revision_id=str(existing_bundle.manifest.revision),
+            manifest_digest=_manifest_digest(existing_bundle.manifest),
+            file_paths=tuple(sorted(ALLOWED_VAULT_WRITE_PATHS)),
+            mutated=False,
+            reconciliation_completed=False,
+            production_publishing_enabled=False,
+        )
+
+    storage = FileVaultStorage(root_dir)
+    handle = storage.commit_bundle(canonical, expected_revision="0")
+    reloaded, reloaded_handle = storage.load_bundle()
+    if (
+        reloaded.canonical_data_files() != canonical.canonical_data_files()
+        or reloaded_handle.manifest_digest != handle.manifest_digest
+        or reloaded.manifest.revision != 0
+    ):
+        raise StorageError("Post-bootstrap local vault readback verification failed.")
+
+    return VaultBootstrapReport(
+        status="initialized",
+        revision=0,
+        revision_id=reloaded_handle.revision_id,
+        manifest_digest=reloaded_handle.manifest_digest,
+        file_paths=tuple(sorted(ALLOWED_VAULT_WRITE_PATHS)),
+        mutated=True,
+        reconciliation_completed=False,
+        production_publishing_enabled=False,
+    )
+
+
+def _api_url(api_host: str, path: str, query: dict[str, str] | None = None) -> str:
+    base = f"https://{api_host}{path}"
+    if query:
+        return f"{base}?{urllib.parse.urlencode(query)}"
+    return base
+
+
+def verify_remote_vault_repository(
+    client: RateLimitedGitHubClient,
+    *,
+    policy: RemoteVaultTargetPolicy,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+) -> RemoteVaultPreflightResult:
+    """Verify remote repository identity, private visibility, branch OID, and tree state."""
+    owner_q = urllib.parse.quote(policy.expected_owner, safe="")
+    repo_q = urllib.parse.quote(policy.expected_repo, safe="")
+    prefix = f"/repos/{owner_q}/{repo_q}"
+
+    try:
+        repo_obj, _ = client.get_json(_api_url(api_host, prefix))
+    except GitHubNotFoundError as exc:
+        raise StorageError("Target vault repository was not found.") from exc
+    if not isinstance(repo_obj, dict):
+        raise GitHubResponseError("Repository metadata response must be a JSON object.")
+
+    repo_name = repo_obj.get("name")
+    owner_obj = repo_obj.get("owner")
+    owner_login = owner_obj.get("login") if isinstance(owner_obj, dict) else None
+    node_id = repo_obj.get("node_id")
+    is_private = repo_obj.get("private")
+    visibility = repo_obj.get("visibility")
+
+    if (
+        not isinstance(owner_login, str)
+        or owner_login.lower() != policy.expected_owner.lower()
+        or not isinstance(repo_name, str)
+        or repo_name != policy.expected_repo
+    ):
+        raise StorageError("Remote vault repository owner/name contradicts target policy.")
+    if not isinstance(node_id, str) or not node_id:
+        raise GitHubResponseError("Remote vault repository payload missing immutable node_id.")
+    if policy.expected_repo_node_id is not None and node_id != policy.expected_repo_node_id:
+        raise StorageError("Remote vault repository immutable node_id mismatch.")
+    if policy.require_private and (is_private is not True or visibility != "private"):
+        raise StorageError("Refusing vault operation: target repository is not private.")
+
+    branch_q = urllib.parse.quote(policy.expected_branch, safe="/")
+    try:
+        ref_obj, _ = client.get_json(_api_url(api_host, f"{prefix}/git/ref/heads/{branch_q}"))
+    except GitHubNotFoundError as exc:
+        raise StorageError("Target vault branch was not found.") from exc
+    obj = ref_obj.get("object") if isinstance(ref_obj, dict) else None
+    head_sha = obj.get("sha") if isinstance(obj, dict) else None
+    if not isinstance(head_sha, str) or not is_valid_git_oid(head_sha):
+        raise GitHubResponseError("Remote vault branch HEAD is not a valid 40-char Git OID.")
+
+    commit_obj, _ = client.get_json(
+        _api_url(api_host, f"{prefix}/git/commits/{urllib.parse.quote(head_sha, safe='')}")
+    )
+    tree_meta = commit_obj.get("tree") if isinstance(commit_obj, dict) else None
+    base_tree_sha = tree_meta.get("sha") if isinstance(tree_meta, dict) else None
+    if not isinstance(base_tree_sha, str) or not is_valid_git_oid(base_tree_sha):
+        raise GitHubResponseError("Remote vault commit missing valid base tree SHA.")
+
+    tree_obj, _ = client.get_json(
+        _api_url(
+            api_host,
+            f"{prefix}/git/trees/{urllib.parse.quote(base_tree_sha, safe='')}",
+            {"recursive": "1"},
+        )
+    )
+    if not isinstance(tree_obj, dict) or not isinstance(tree_obj.get("tree"), list):
+        raise GitHubResponseError("Remote vault tree payload missing 'tree' list.")
+    if tree_obj.get("truncated") is True:
+        raise StorageError("Remote vault tree response was truncated; refusing unsafe write.")
+
+    tree_paths: set[str] = set()
+    for item in tree_obj["tree"]:
+        if isinstance(item, dict) and isinstance(item.get("path"), str):
+            tree_paths.add(item["path"])
+
+    unexpected_managed = [
+        p
+        for p in sorted(tree_paths)
+        if p.startswith("state/") and p not in ALLOWED_VAULT_WRITE_PATHS
+    ]
+    if unexpected_managed:
+        raise StorageError(
+            f"Unexpected managed file in remote vault state directory: '{unexpected_managed[0]}'."
+        )
+
+    present = ALLOWED_VAULT_WRITE_PATHS & tree_paths
+    if not present:
+        vault_state: Literal["uninitialized", "initialized"] = "uninitialized"
+    elif present == ALLOWED_VAULT_WRITE_PATHS:
+        vault_state = "initialized"
+    else:
+        missing = sorted(ALLOWED_VAULT_WRITE_PATHS - present)
+        raise StorageError(f"Partially initialized remote vault; missing '{missing[0]}'.")
+
+    unrelated_count = len(tree_paths - present)
+    return RemoteVaultPreflightResult(
+        owner=owner_login,
+        repo=repo_name,
+        branch=policy.expected_branch,
+        repo_node_id=node_id,
+        visibility="private",
+        head_commit_sha=head_sha,
+        base_tree_sha=base_tree_sha,
+        vault_state=vault_state,
+        unrelated_files_count=unrelated_count,
+    )
+
+
+def bootstrap_remote_vault_guarded(
+    *,
+    client: RateLimitedGitHubClient,
+    policy: RemoteVaultTargetPolicy,
+    now: datetime,
+    run_id: str,
+    expected_base_commit_sha: str,
+    allow_existing: bool = True,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+) -> VaultBootstrapReport:
+    """Fail-closed remote vault bootstrap enforcing private target, CAS, and readback."""
+    if policy.for_production:
+        raise ReleaseError(
+            "Production remote vault bootstrap is disabled until Phase 8 qualification.",
+            code="PRODUCTION_VAULT_BOOTSTRAP_DISABLED",
+        )
+    if policy.require_exact_cas:
+        raise StorageError(
+            "GitHubVaultStorage REST ref PATCH lacks exact beforeOid CAS; "
+            "require_exact_cas=True blocks live mutation until GraphQL updateRefs is integrated."
+        )
+
+    canonical = build_canonical_initial_bundle(now=now, run_id=run_id)
+    preflight = verify_remote_vault_repository(client, policy=policy, api_host=api_host)
+    if preflight.head_commit_sha != expected_base_commit_sha:
+        raise StaleRevisionError(
+            f"Initialization base conflict: expected '{expected_base_commit_sha}', "
+            f"found '{preflight.head_commit_sha}'."
+        )
+
+    storage = GitHubVaultStorage(
+        client=client,
+        owner=policy.expected_owner,
+        repo=policy.expected_repo,
+        branch=policy.expected_branch,
+        api_host=api_host,
+    )
+    if preflight.vault_state == "initialized":
+        existing_bundle, existing_handle = storage.load_bundle()
+        if not allow_existing:
+            raise StorageError("Remote vault is already initialized; overwrite is forbidden.")
+        return VaultBootstrapReport(
+            status="already_initialized",
+            revision=existing_bundle.manifest.revision,
+            revision_id=existing_handle.revision_id,
+            manifest_digest=existing_handle.manifest_digest,
+            file_paths=tuple(sorted(ALLOWED_VAULT_WRITE_PATHS)),
+            mutated=False,
+            reconciliation_completed=False,
+            production_publishing_enabled=False,
+        )
+
+    handle = storage.initialize_empty_vault(
+        canonical,
+        expected_base_commit_sha=expected_base_commit_sha,
+    )
+    if not is_valid_git_oid(handle.revision_id) or handle.revision_id == expected_base_commit_sha:
+        raise StorageError("Remote vault initialization returned invalid or non-advancing SHA.")
+
+    reloaded, reloaded_handle = storage.load_bundle()
+    if (
+        reloaded_handle.revision_id != handle.revision_id
+        or reloaded_handle.manifest_digest != handle.manifest_digest
+        or reloaded.canonical_data_files() != canonical.canonical_data_files()
+        or reloaded.manifest.revision != 0
+    ):
+        raise StorageError("Post-write remote vault readback verification failed.")
+
+    # Confirm unrelated files in the repository were preserved after initialization.
+    post_preflight = verify_remote_vault_repository(client, policy=policy, api_host=api_host)
+    if (
+        post_preflight.head_commit_sha != handle.revision_id
+        or post_preflight.unrelated_files_count != preflight.unrelated_files_count
+    ):
+        raise StorageError("Post-write remote vault tree verification failed.")
+
+    return VaultBootstrapReport(
+        status="initialized",
+        revision=0,
+        revision_id=reloaded_handle.revision_id,
+        manifest_digest=reloaded_handle.manifest_digest,
+        file_paths=tuple(sorted(ALLOWED_VAULT_WRITE_PATHS)),
+        mutated=True,
+        reconciliation_completed=False,
+        production_publishing_enabled=False,
+    )

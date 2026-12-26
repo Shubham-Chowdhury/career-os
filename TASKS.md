@@ -25,7 +25,7 @@
 *Dependencies: `CP-2`, owner GitHub handle & repo scope (`OPEN_QUESTIONS.md` `OQ-01`, `OQ-02`).*
 - [x] `T-301`: Implement `MOD-03` 21-entity contracts, JSON loader/writer, schema export, privacy projection, diff, durable vault, and ephemeral SQLite *(Verified at `989062b` in CI #29, `runs/50478116444`, `158 passed`, `94.56%` scoped coverage; live `career-vault` provisioning `T-801` pending)*.
 - [x] `T-302`: Implement `MOD-02` incremental repository hashing, rename/delete detection, and cache invalidation *(Pure repository engine verified in CI #11, `0a47884`, 95 tests passed; collector/vault integration and non-repository source detection pending).*
-- [x] `T-303`: Implement `MOD-01` GitHub REST collector with rate-limit backoff and private repo auth *(Verified at `7fadca2` in CI #22, `runs/50464697685`, `140 passed`, `91.51%` `github.py`, `92.81%` `transport.py`; live private repo scope `OQ-02` & credentials remain pending `T-801`)*.
+- [x] `T-303`: Implement `MOD-01` GitHub REST collector with rate-limit backoff and private repo auth *(Verified at `7fadca2` in CI #22, `runs/50464697685`, `140 passed`, `91.51%` `github.py`, `92.81%` `transport.py`; `OQ-02` monitoring scope is owner-confirmed in private `career-vault/OWNER_INPUTS.md`, while least-privilege credentials & live collection remain pending `T-801`)*.
 - **Checkpoint `CP-3`:** **PASSED** — CI #22 (`runs/50464697685`) passed `140` tests with `93.93%` scoped `MOD-01`–`MOD-03` coverage (`>= 90%`).
 
 ## Phase 4 — Certificate Engine (`MOD-01`)
@@ -64,5 +64,5 @@
 
 ## Phase 8 — Production Cutover & Verification
 *Dependencies: `CP-7`, owner approval.*
-- [ ] `T-801`: Provision `career-vault` runtime state (planning-only `OWNER_INPUTS.md` exists; runtime state NOT initialized), configure least-privilege secrets, assess public `career-os` CI isolation, and run initial full reconciliation (`NOT STARTED`).
+- [-] `T-801`: Provision `career-vault` runtime state (**Part 1 `Prompt 017-A` implemented, awaiting `CI #123`**: `vault/bootstrap.py`, `docs/templates/career-vault-bootstrap.yml`, `tests/test_vault_bootstrap.py`; private `career-vault` runtime state is **NOT YET INITIALIZED**, `OQ-08` billing verification, least-privilege collector access, and initial full reconciliation remain **PENDING**).
 - [ ] `T-802`: Verify live portfolio + owner CV template + billing controls + manual approval publication + 240-hour reconciliation cadence (`NOT STARTED`).

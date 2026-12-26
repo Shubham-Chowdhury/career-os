@@ -1,0 +1,108 @@
+# Reviewable Private Vault Bootstrap Workflow Template (NOT an active public workflow).
+# Intended destination: private `career-vault/.github/workflows/vault-bootstrap.yml` ONLY
+# after Phase 8 owner authorization, billing verification, and exact SHA pinning.
+#
+# Built-in `GITHUB_TOKEN` evaluation:
+# - `GITHUB_TOKEN` in private `career-vault` is scoped strictly to `career-vault`.
+# - It CANNOT read other private repositories and CANNOT write to the public portfolio.
+# - Do NOT create PATs or grant additional cross-repo permissions for bootstrap.
+
+name: CareerVault Bootstrap (Template - Disabled Until Owner Activation)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_bootstrap:
+        description: "Type CONFIRM_VAULT_BOOTSTRAP after verifying billing and private visibility"
+        required: true
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: career-vault-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  bootstrap_preflight_and_validate:
+    name: Private Vault Canonical Bootstrap Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      CAREEROS_APP_SHA: "fb88e1f19000db2a7fe62fc65e1f22c336609844"
+      CONFIRM_TOKEN: ${{ inputs.confirm_bootstrap }}
+      REPO_VISIBILITY_REQUIRED: "private"
+      PRODUCTION_PUBLISHING_ENABLED: "false"
+    steps:
+      - name: Verify manual activation confirmation and zero-secret boundary
+        run: |
+          if [ "${CONFIRM_TOKEN}" != "CONFIRM_VAULT_BOOTSTRAP" ]; then
+            echo "Bootstrap confirmation not provided; exiting without changes."
+            exit 1
+          fi
+
+      - name: Check out private career-vault (read-only verification)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: vault
+          persist-credentials: false
+
+      - name: Check out pinned CareerOS application revision (immutable SHA)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: Shubham-Chowdhury/career-os
+          ref: ${{ env.CAREEROS_APP_SHA }}
+          path: career-os
+          persist-credentials: false
+
+      - name: Verify repository is private via GitHub API (built-in GITHUB_TOKEN)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          python3 -c '
+          import json, os, sys, urllib.request
+          repo = os.environ["TARGET_REPO"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}",
+              headers={
+                  "Authorization": f"Bearer {os.environ[\"GH_TOKEN\"]}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+          if data.get("private") is not True or data.get("visibility") != "private":
+              print("ERROR: Target repository is not private.", file=sys.stderr)
+              sys.exit(1)
+          print("Verified private repository boundary.")
+          '
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-verified CareerOS dependencies (no cache, no private artifacts)
+        run: |
+          cd career-os
+          python -m pip install --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-build-isolation --no-deps .
+
+      - name: Construct and verify canonical empty initial vault bundle
+        run: |
+          python -c '
+          from datetime import UTC, datetime
+          from careeros.vault.bootstrap import build_canonical_initial_bundle
+          bundle = build_canonical_initial_bundle(
+              now=datetime.now(UTC),
+              run_id="run_vault_bootstrap_check",
+          )
+          print("Canonical 6-file bootstrap bundle verified at revision", bundle.manifest.revision)
+          '
