@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import textwrap
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -76,7 +76,7 @@ class _MockRemoteVaultTransport:
         visibility: str = "private",
         head_sha: str = _BASE_SHA,
         commit_tree_sha: str = _TREE_SHA,
-        tree_entries: list[dict[str, str]] | None = None,
+        tree_entries: Sequence[object] | None = None,
         truncated: bool = False,
         repo_status: int = 200,
         ref_status: int = 200,
@@ -85,6 +85,9 @@ class _MockRemoteVaultTransport:
         commit_resp_sha: str = _NEW_COMMIT_SHA,
         post_write_mode: str = "preserve",
         corrupt_readback: bool = False,
+        contradictory_readback: bool = False,
+        raw_repo_override: object | None = None,
+        raw_tree_override: object | None = None,
     ) -> None:
         self._owner = owner
         self._repo = repo
@@ -104,6 +107,9 @@ class _MockRemoteVaultTransport:
         self._commit_resp_sha = commit_resp_sha
         self._post_write_mode = post_write_mode
         self._corrupt_readback = corrupt_readback
+        self._contradictory_readback = contradictory_readback
+        self._raw_repo_override = raw_repo_override
+        self._raw_tree_override = raw_tree_override
         self._written_files: dict[str, str] = {}
 
     def request(
@@ -120,6 +126,11 @@ class _MockRemoteVaultTransport:
         if method == "GET" and url.endswith(f"/repos/{self._owner}/{self._repo}"):
             if self._repo_status != 200:
                 return CollectorHttpResponse(status_code=self._repo_status, body=b"{}")
+            if self._raw_repo_override is not None:
+                return CollectorHttpResponse(
+                    status_code=200,
+                    body=json.dumps(self._raw_repo_override).encode("utf-8"),
+                )
             repo_payload: dict[str, object] = {
                 "name": self._repo,
                 "owner": {"login": self._owner},
@@ -145,6 +156,11 @@ class _MockRemoteVaultTransport:
                 body=json.dumps({"tree": {"sha": self._commit_tree_sha}}).encode("utf-8"),
             )
         if method == "GET" and "/git/trees/" in url:
+            if self._raw_tree_override is not None:
+                return CollectorHttpResponse(
+                    status_code=200,
+                    body=json.dumps(self._raw_tree_override).encode("utf-8"),
+                )
             return CollectorHttpResponse(
                 status_code=200,
                 body=json.dumps({"tree": self._tree_entries, "truncated": self._truncated}).encode(
@@ -158,6 +174,9 @@ class _MockRemoteVaultTransport:
                 return CollectorHttpResponse(status_code=404, body=b"{}")
             if self._corrupt_readback and path == "state/execution_state.json":
                 content = content.replace("initialized", "tampered")
+            elif self._contradictory_readback:
+                alt = build_canonical_initial_bundle(now=_T0, run_id="run_other_001").all_files()
+                content = alt[path]
             return CollectorHttpResponse(
                 status_code=200,
                 body=json.dumps(
@@ -305,7 +324,9 @@ def test_group_a_canonical_initial_bundle_and_local_bootstrap(tmp_path: Path) ->
     assert rep2.manifest_digest == rep1.manifest_digest
 
 
-def test_group_b_invalid_destinations_and_symlinks_rejected(tmp_path: Path) -> None:
+def test_group_b_invalid_destinations_and_symlinks_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Group B: existing vault, partial init, unexpected files, symlinks, malformed inputs."""
     with pytest.raises(KnowledgeValidationError):
         build_canonical_initial_bundle(now=datetime(2026, 12, 26, 14, 0), run_id="run_naive_01")
@@ -356,10 +377,31 @@ def test_group_b_invalid_destinations_and_symlinks_rejected(tmp_path: Path) -> N
     with pytest.raises(StorageError):
         bootstrap_local_vault(file_state, now=_T0, run_id="run_boot_017")
 
+    # Dangling symlink at state/ rejected.
+    dangling = tmp_path / "dangling_vault"
+    dangling.mkdir()
+    (dangling / "state").symlink_to(tmp_path / "missing_target_dir")
+    with pytest.raises(StorageError):
+        bootstrap_local_vault(dangling, now=_T0, run_id="run_boot_018")
 
-def test_group_c_remote_storage_trust_boundary_and_exact_tree(tmp_path: Path) -> None:
-    """Group C: identity, public target, exact tree preservation, adversarial tree checks."""
-    del tmp_path
+    # Empty state/ directory is treated as uninitialized and succeeds.
+    empty_state = tmp_path / "empty_state_dir"
+    (empty_state / "state").mkdir(parents=True)
+    rep_empty = bootstrap_local_vault(empty_state, now=_T0, run_id="run_boot_019")
+    assert rep_empty.status == "initialized"
+
+    # OSError reading a managed file fails closed with StorageError.
+    def _raise_oserror(self: Path, *args: object, **kwargs: object) -> str:
+        del self, args, kwargs
+        raise OSError("simulated read failure")
+
+    monkeypatch.setattr(Path, "read_text", _raise_oserror)
+    with pytest.raises(StorageError):
+        bootstrap_local_vault(empty_state, now=_T0, run_id="run_boot_020")
+
+
+def test_group_c1_remote_repo_and_tree_validation() -> None:
+    """Group C1: identity, public target, malformed responses, unsafe paths, and tree checks."""
     policy = RemoteVaultTargetPolicy(
         expected_owner="example-synth",
         expected_repo="synth-vault",
@@ -372,6 +414,7 @@ def test_group_c_remote_storage_trust_boundary_and_exact_tree(tmp_path: Path) ->
 
     for bad_transport in (
         _MockRemoteVaultTransport(private=False, visibility="public"),
+        _MockRemoteVaultTransport(owner="other-owner"),
         _MockRemoteVaultTransport(node_id="R_wrong_999"),
         _MockRemoteVaultTransport(truncated=True),
         _MockRemoteVaultTransport(repo_status=404),
@@ -416,16 +459,55 @@ def test_group_c_remote_storage_trust_boundary_and_exact_tree(tmp_path: Path) ->
         with pytest.raises(StorageError):
             verify_remote_vault_repository(_make_client(bad_transport), policy=policy)
 
+    # Owner/name mismatch where URL hits expected path but payload reports wrong owner.
+    with pytest.raises(StorageError):
+        verify_remote_vault_repository(
+            _make_client(
+                _MockRemoteVaultTransport(
+                    raw_repo_override={
+                        "name": "synth-vault",
+                        "owner": {"login": "rogue-owner"},
+                        "node_id": "R_vault_001",
+                        "private": True,
+                        "visibility": "private",
+                    }
+                )
+            ),
+            policy=policy,
+        )
+
     for bad_resp_transport in (
+        _MockRemoteVaultTransport(raw_repo_override=["not-a-dict"]),
+        _MockRemoteVaultTransport(raw_tree_override={"truncated": False}),
         _MockRemoteVaultTransport(node_id=None),
         _MockRemoteVaultTransport(head_sha="not-a-git-oid"),
         _MockRemoteVaultTransport(commit_tree_sha="bad-tree-oid"),
         _MockRemoteVaultTransport(
+            tree_entries=[{"path": "", "type": "blob", "mode": "100644", "sha": _BLOB_SHA}]
+        ),
+        _MockRemoteVaultTransport(
+            tree_entries=[{"path": "/abs.txt", "type": "blob", "mode": "100644", "sha": _BLOB_SHA}]
+        ),
+        _MockRemoteVaultTransport(
             tree_entries=[{"path": "../escape", "type": "blob", "mode": "100644", "sha": _BLOB_SHA}]
         ),
+        _MockRemoteVaultTransport(tree_entries=["not-a-dict"]),
     ):
         with pytest.raises(GitHubResponseError):
             verify_remote_vault_repository(_make_client(bad_resp_transport), policy=policy)
+
+
+def test_group_c2_remote_bootstrap_stale_ambiguity_and_readback() -> None:
+    """Group C2: stale rev, ambiguous PATCH, schema-invalid/contradictory readback, tampering."""
+    policy = RemoteVaultTargetPolicy(
+        expected_owner="example-synth",
+        expected_repo="synth-vault",
+        expected_repo_node_id="R_vault_001",
+        require_private=True,
+        require_exact_cas=False,
+        allow_simulated_rest_mutation=True,
+        for_production=False,
+    )
 
     with pytest.raises(StaleRevisionError):
         bootstrap_remote_vault_guarded(
@@ -455,12 +537,26 @@ def test_group_c_remote_storage_trust_boundary_and_exact_tree(tmp_path: Path) ->
                 expected_base_commit_sha=_BASE_SHA,
             )
 
-    with pytest.raises(StorageError):
+    # Schema-invalid readback raises KnowledgeValidationError with sanitized message.
+    with pytest.raises(
+        KnowledgeValidationError,
+        match="Vault state bundle failed schema or digest validation.",
+    ):
         bootstrap_remote_vault_guarded(
             client=_make_client(_MockRemoteVaultTransport(corrupt_readback=True)),
             policy=policy,
             now=_T0,
             run_id="run_rem_corrupt",
+            expected_base_commit_sha=_BASE_SHA,
+        )
+
+    # Schema-valid but contradictory readback raises StorageError.
+    with pytest.raises(StorageError, match="Post-write remote vault readback verification failed."):
+        bootstrap_remote_vault_guarded(
+            client=_make_client(_MockRemoteVaultTransport(contradictory_readback=True)),
+            policy=policy,
+            now=_T0,
+            run_id="run_rem_contradict",
             expected_base_commit_sha=_BASE_SHA,
         )
 
@@ -475,7 +571,19 @@ def test_group_c_remote_storage_trust_boundary_and_exact_tree(tmp_path: Path) ->
             expected_base_commit_sha=_BASE_SHA,
         )
 
-    # Valid realistic remote bootstrap + safe repeat invocation.
+
+def test_group_c3_remote_bootstrap_success_and_repeat_refusal() -> None:
+    """Group C3: valid realistic remote bootstrap, safe repeat, and allow_existing=False."""
+    policy = RemoteVaultTargetPolicy(
+        expected_owner="example-synth",
+        expected_repo="synth-vault",
+        expected_repo_node_id="R_vault_001",
+        require_private=True,
+        require_exact_cas=False,
+        allow_simulated_rest_mutation=True,
+        for_production=False,
+    )
+
     ok_transport = _MockRemoteVaultTransport()
     rep = bootstrap_remote_vault_guarded(
         client=_make_client(ok_transport),
@@ -498,6 +606,16 @@ def test_group_c_remote_storage_trust_boundary_and_exact_tree(tmp_path: Path) ->
     )
     assert rep_repeat.status == "already_initialized"
     assert rep_repeat.mutated is False
+
+    with pytest.raises(StorageError, match="already initialized"):
+        bootstrap_remote_vault_guarded(
+            client=_make_client(ok_transport),
+            policy=policy,
+            now=_T0,
+            run_id="run_rem_007",
+            expected_base_commit_sha=_NEW_COMMIT_SHA,
+            allow_existing=False,
+        )
 
 
 def test_group_d_execution_safeguards_and_sanitization() -> None:

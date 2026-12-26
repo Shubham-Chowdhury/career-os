@@ -64,5 +64,5 @@
 
 ## Phase 8 — Production Cutover & Verification
 *Dependencies: `CP-7`, owner approval.*
-- [-] `T-801`: Provision `career-vault` runtime state (**Part 1 `Prompt 017-A1` implemented, awaiting `CI #124`**: `CI #123` at `a948ebb` failed pytest collection & CLI smoke on circular import `vault.bootstrap -> release.provider`; fixed via leaf `git_oid.py`, exact remote `RemoteTreeEntry` preservation, mandatory `require_private`, and corrected `docs/templates/career-vault-bootstrap.yml`; private `career-vault` runtime state is **NOT YET INITIALIZED**, exact-CAS live transport, `OQ-08` billing verification, and least-privilege collector access remain **PENDING**).
+- [-] `T-801`: Provision `career-vault` runtime state (**Part 1 `Prompt 017-A2` implemented, awaiting `CI #125`**: `CI #124` at `38a85e0` resolved circular imports with `514 passed, 1 failed`, `7` mypy re-export errors, and `vault/bootstrap.py` `87.47%`; fixed explicit `provider.py` re-export, `KnowledgeValidationError` readback assertion, and split Group C coverage tests; private `career-vault` runtime state is **NOT YET INITIALIZED**, exact-CAS live transport, `OQ-08` billing verification, and least-privilege collector access remain **PENDING**).
 - [ ] `T-802`: Verify live portfolio + owner CV template + billing controls + manual approval publication + 240-hour reconciliation cadence (`NOT STARTED`).

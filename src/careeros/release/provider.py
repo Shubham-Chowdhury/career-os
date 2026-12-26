@@ -14,7 +14,7 @@ from typing import Final, Literal, Protocol
 from pydantic import Field, StrictBool, StrictStr
 
 from careeros.errors import ReleaseError, StaleRevisionError
-from careeros.git_oid import is_valid_git_oid
+from careeros.git_oid import is_valid_git_oid as is_valid_git_oid
 from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel
 from careeros.release.models import sha256_bytes
