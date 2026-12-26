@@ -60,6 +60,7 @@ _ALLOWED_REGULAR_FILE_MODES: Final[frozenset[str]] = frozenset({"100644", "10075
 MAX_VAULT_INIT_LIFETIME_SECONDS: Final[int] = 3600
 DEFAULT_VAULT_INIT_CLOCK_SKEW_SECONDS: Final[int] = 60
 MAX_VAULT_INIT_CLOCK_SKEW_SECONDS: Final[int] = 300
+EXPECTED_VAULT_INIT_CONFIRMATION: Final[str] = "CONFIRM_PRIVATE_VAULT_INITIALIZATION"
 
 
 class VaultBootstrapReport(StrictBaseModel):
@@ -117,6 +118,39 @@ class PrivateVaultQualificationReport(StrictBaseModel):
     canonical_file_count: Literal[6] = 6
     unrelated_files_count: StrictInt = Field(ge=0)
     read_only_enforced: Literal[True] = True
+    mutated: Literal[False] = False
+    production_publishing_enabled: Literal[False] = False
+    production_scheduling_enabled: Literal[False] = False
+
+
+class PreActivationQualificationReport(StrictBaseModel):
+    """Sanitized read-only pre-activation qualification report (never an auth receipt)."""
+
+    status: Literal["qualified_uninitialized", "already_initialized"]
+    visibility: Literal["private"] = "private"
+    vault_state: Literal["uninitialized", "initialized"]
+    branch: NonEmptyStr = Field(max_length=128)
+    head_commit_sha: NonEmptyStr = Field(max_length=64)
+    careeros_app_sha: NonEmptyStr = Field(max_length=64)
+    canonical_schema_version: Literal["1.0.0"] = "1.0.0"
+    canonical_bundle_revision: Literal[0] = 0
+    canonical_file_count: Literal[6] = 6
+    canonical_manifest_digest: Sha256Digest
+    canonical_bundle_digest: Sha256Digest
+    canonical_file_digests: dict[StrictStr, Sha256Digest]
+    unrelated_files_count: StrictInt = Field(ge=0)
+    authorization_readiness: Literal["pending_owner_authorization"] = "pending_owner_authorization"
+    workflow_readiness: Literal["disabled_template_only"] = "disabled_template_only"
+    cost_readiness_status: Literal[
+        "verified_current",
+        "historical_only_recheck_required",
+        "pending",
+    ] = "pending"
+    read_only_enforced: Literal[True] = True
+    live_mutation_authorized: Literal[False] = False
+    credentials_provisioned: Literal[False] = False
+    owner_consent_verified: Literal[False] = False
+    provider_write_qualified: Literal[False] = False
     mutated: Literal[False] = False
     production_publishing_enabled: Literal[False] = False
     production_scheduling_enabled: Literal[False] = False
@@ -958,10 +992,15 @@ def verify_vault_initialization_authorization(
             "Vault initialization authorization digest contradicts canonical bundle.",
             code="VAULT_INIT_DIGEST_MISMATCH",
         )
-    if authorization.plan_digest is not None and authorization.plan_digest != plan.plan_digest:
+    if authorization.plan_digest is None or authorization.plan_digest != plan.plan_digest:
         raise ReleaseError(
-            "Vault initialization authorization plan_digest contradicts prepared plan.",
+            "Vault initialization authorization missing or mismatched plan_digest.",
             code="VAULT_INIT_DIGEST_MISMATCH",
+        )
+    if authorization.confirmation_token != EXPECTED_VAULT_INIT_CONFIRMATION:
+        raise ReleaseError(
+            "Vault initialization authorization missing valid confirmation token.",
+            code="INVALID_VAULT_INIT_CONFIRMATION",
         )
     if verifier is None or not verifier.verify_initialization_authorization(
         authorization,
@@ -977,3 +1016,70 @@ def verify_vault_initialization_authorization(
             "Production remote vault bootstrap is disabled until Phase 8 qualification.",
             code="PRODUCTION_VAULT_BOOTSTRAP_DISABLED",
         )
+
+
+def qualify_pre_activation_readonly(
+    *,
+    transport: HttpTransport,
+    credential: GitHubTokenCredential,
+    policy: RemoteVaultTargetPolicy,
+    careeros_app_sha: str,
+    now: datetime,
+    run_id: str,
+    cost_readiness_status: Literal[
+        "verified_current",
+        "historical_only_recheck_required",
+        "pending",
+    ] = "pending",
+    require_uninitialized: bool = True,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+) -> PreActivationQualificationReport:
+    """Consolidate read-only pre-activation qualification without mutating remote state."""
+    if not policy.require_private:
+        raise StorageError("Refusing qualification: require_private cannot be disabled.")
+    if policy.expected_repo_node_id is None or not policy.expected_repo_node_id.strip():
+        raise StorageError(
+            "Refusing qualification: expected_repo_node_id is required for target binding."
+        )
+    if not is_valid_git_oid(careeros_app_sha):
+        raise StorageError("Refusing qualification: careeros_app_sha must be a 40-char Git OID.")
+
+    ro_client = RateLimitedGitHubClient(
+        transport=ReadOnlyGitHubTransport(transport),
+        credential=credential,
+        allowed_host=api_host,
+    )
+    canonical = build_canonical_initial_bundle(now=now, run_id=run_id)
+    preflight = verify_remote_vault_repository(ro_client, policy=policy, api_host=api_host)
+    if preflight.vault_state == "initialized":
+        GitHubVaultStorage(
+            client=ro_client,
+            owner=policy.expected_owner,
+            repo=policy.expected_repo,
+            branch=policy.expected_branch,
+            api_host=api_host,
+            exact_cas=True,
+            expected_repo_node_id=policy.expected_repo_node_id,
+            for_production=False,
+        ).load_bundle()
+        if require_uninitialized:
+            raise StorageError(
+                "Pre-activation qualification failed: remote vault is already initialized."
+            )
+        status: Literal["qualified_uninitialized", "already_initialized"] = "already_initialized"
+    else:
+        status = "qualified_uninitialized"
+
+    return PreActivationQualificationReport(
+        status=status,
+        visibility="private",
+        vault_state=preflight.vault_state,
+        branch=preflight.branch,
+        head_commit_sha=preflight.head_commit_sha,
+        careeros_app_sha=careeros_app_sha,
+        canonical_manifest_digest=_manifest_digest(canonical.manifest),
+        canonical_bundle_digest=_canonical_bundle_digest(canonical),
+        canonical_file_digests=_canonical_file_digests(canonical),
+        unrelated_files_count=preflight.unrelated_files_count,
+        cost_readiness_status=cost_readiness_status,
+    )

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import re
 from collections.abc import Mapping
@@ -13,7 +15,7 @@ import pytest
 
 from careeros.collectors.models import GitHubTokenCredential, TokenScheme
 from careeros.collectors.transport import HttpResponse as CollectorHttpResponse
-from careeros.collectors.transport import RateLimitedGitHubClient
+from careeros.collectors.transport import RateLimitedGitHubClient, UrllibGitHubTransport
 from careeros.errors import (
     GitHubCollectorError,
     KnowledgeValidationError,
@@ -24,18 +26,23 @@ from careeros.errors import (
 from careeros.vault.bootstrap import (
     MAX_VAULT_INIT_CLOCK_SKEW_SECONDS,
     MAX_VAULT_INIT_LIFETIME_SECONDS,
+    PreActivationQualificationReport,
     RemoteVaultTargetPolicy,
     VaultBootstrapReport,
     build_canonical_initial_bundle,
     prepare_vault_initialization_readonly,
+    qualify_pre_activation_readonly,
     validate_vault_initialization_plan,
     verify_vault_initialization_authorization,
 )
 from careeros.vault.github_store import GitHubVaultStorage
 from careeros.vault.initialization import (
+    SyntheticVaultTransport,
     VaultInitHmacAuthority,
+    VaultInitializationExecutionContext,
     VaultInitializationExecutionResult,
     VaultInitSigningKeyPolicy,
+    evaluate_vault_initialization_context,
     execute_authorized_vault_initialization,
 )
 from careeros.vault.models import ALLOWED_VAULT_WRITE_PATHS, VAULT_PATH_MANIFEST
@@ -60,8 +67,8 @@ def _unrel_entries() -> list[dict[str, str]]:
     ]
 
 
-class _ExactCasC3Transport:
-    """Self-contained deterministic GraphQL/REST transport for 017-C3 tests."""
+class _ExactCasC3Transport(SyntheticVaultTransport):
+    """Self-contained deterministic GraphQL/REST transport for 017-C3/C4 tests."""
 
     def __init__(
         self,
@@ -72,6 +79,7 @@ class _ExactCasC3Transport:
         private: bool = True,
         visibility: str = "private",
         head_sha: str = _BASE_SHA,
+        truncated: bool = False,
         graphql_mode: str = "ok",
         readback_fail: bool = False,
         contradictory_readback: bool = False,
@@ -83,6 +91,7 @@ class _ExactCasC3Transport:
         self._private = private
         self._visibility = visibility
         self.head_sha = head_sha
+        self._truncated = truncated
         self._graphql_mode = graphql_mode
         self._readback_fail = readback_fail
         self._contradictory_readback = contradictory_readback
@@ -176,7 +185,11 @@ class _ExactCasC3Transport:
             return CollectorHttpResponse(
                 status_code=200,
                 body=json.dumps(
-                    {"sha": tree_sha, "truncated": False, "tree": self._trees.get(tree_sha, [])}
+                    {
+                        "sha": tree_sha,
+                        "truncated": self._truncated,
+                        "tree": self._trees.get(tree_sha, []),
+                    }
                 ).encode("utf-8"),
             )
         if method == "GET" and "/contents/" in url:
@@ -1220,3 +1233,307 @@ def test_group_f_privacy_redaction_and_workflow_isolation() -> None:
     assert 'VAULT_INIT_ACTIVATION_ENABLED: "false"' in init_tpl
     assert 'PRODUCTION_PUBLISHING_ENABLED: "false"' in init_tpl
     assert 'PRODUCTION_SCHEDULING_ENABLED: "false"' in init_tpl
+
+
+# ---------------------------------------------------------------------------
+# 017-C4 — Transport isolation, confirmation binding, context & qualification
+# ---------------------------------------------------------------------------
+
+
+def test_group_a_c4_transport_isolation_blocks_network_and_wrappers() -> None:
+    """Group A (017-C4): UrllibGitHubTransport, forwarding wrappers, and fake labels fail."""
+    t_plan = _ExactCasC3Transport()
+    plan = prepare_vault_initialization_readonly(
+        transport=t_plan,
+        credential=_cred(),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_c4_a1",
+    )
+    auth_issuer = _authority()
+    auth = auth_issuer.issue_authorization(
+        plan=plan,
+        authorization_id="auth_c4_a1",
+        issuer_id="owner-ci-authority",
+        key_id="key_init_1",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(minutes=15),
+    )
+
+    class _ForwardingProxy:
+        is_synthetic = True
+        transport_kind = "synthetic"
+
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: Mapping[str, str],
+            timeout_seconds: float,
+            max_response_bytes: int,
+        ) -> CollectorHttpResponse:
+            del method, url, headers, timeout_seconds, max_response_bytes
+            raise AssertionError("Proxy must never be invoked.")
+
+    class _SneakySyntheticSubclass(SyntheticVaultTransport):
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+    urllib_transport = UrllibGitHubTransport()
+    for bad_transport in (
+        urllib_transport,
+        _ForwardingProxy(urllib_transport),
+        _SneakySyntheticSubclass(urllib_transport),
+        _SneakySyntheticSubclass(_ForwardingProxy(object())),
+    ):
+        with pytest.raises(ReleaseError) as exc:
+            execute_authorized_vault_initialization(
+                transport=bad_transport,
+                credential=_cred(),
+                policy=_policy(for_production=False),
+                plan=plan,
+                authorization=auth,
+                verifier=auth_issuer,
+                expected_careeros_app_sha=_APP_SHA,
+                now_fn=lambda: _T0 + timedelta(minutes=1),
+            )
+        assert exc.value.code == "UNTRUSTED_SYNTHETIC_TRANSPORT"
+
+
+def test_group_b_c4_authorization_confirmation_and_v2_domain_binding() -> None:
+    """Group B (017-C4): confirmation tampering, missing plan_digest, and v1 sigs fail."""
+    t_plan = _ExactCasC3Transport()
+    plan = prepare_vault_initialization_readonly(
+        transport=t_plan,
+        credential=_cred(),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_c4_b1",
+    )
+    auth_issuer = _authority()
+    auth = auth_issuer.issue_authorization(
+        plan=plan,
+        authorization_id="auth_c4_b1",
+        issuer_id="owner-ci-authority",
+        key_id="key_init_1",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(minutes=15),
+    )
+
+    with pytest.raises(ReleaseError) as exc_blank_conf:
+        auth_issuer.issue_authorization(
+            plan=plan,
+            authorization_id="auth_c4_b2",
+            issuer_id="owner-ci-authority",
+            key_id="key_init_1",
+            issued_at=_T0,
+            expires_at=_T0 + timedelta(minutes=15),
+            confirmation_token="WRONG_CONFIRM",
+        )
+    assert exc_blank_conf.value.code == "INVALID_VAULT_INIT_CONFIRMATION"
+
+    for bad_conf in ("", "CONFIRM_READONLY_BOOTSTRAP_QUALIFICATION"):
+        with pytest.raises(ReleaseError) as exc_conf:
+            verify_vault_initialization_authorization(
+                plan=plan,
+                authorization=auth.model_copy(update={"confirmation_token": bad_conf}),
+                verifier=auth_issuer,
+                policy=_policy(for_production=False),
+                verified_now=_T0 + timedelta(minutes=1),
+                expected_careeros_app_sha=_APP_SHA,
+            )
+        assert exc_conf.value.code == "INVALID_VAULT_INIT_CONFIRMATION"
+
+    with pytest.raises(ReleaseError) as exc_no_pd:
+        verify_vault_initialization_authorization(
+            plan=plan,
+            authorization=auth.model_copy(update={"plan_digest": None}),
+            verifier=auth_issuer,
+            policy=_policy(for_production=False),
+            verified_now=_T0 + timedelta(minutes=1),
+            expected_careeros_app_sha=_APP_SHA,
+        )
+    assert exc_no_pd.value.code == "VAULT_INIT_DIGEST_MISMATCH"
+
+    # Legacy v1 signature without confirmation_token/v2 domain is rejected
+    v1_payload = {
+        "authorization_id": auth.authorization_id,
+        "operation_purpose": auth.operation_purpose,
+        "issuer_id": auth.issuer_id,
+        "key_id": auth.key_id,
+        "owner_scope": auth.owner_scope,
+        "expected_owner": auth.expected_owner,
+        "expected_repo": auth.expected_repo,
+        "expected_repo_node_id": auth.expected_repo_node_id,
+        "expected_branch": auth.expected_branch,
+        "expected_head_sha": auth.expected_head_sha,
+        "careeros_app_sha": auth.careeros_app_sha,
+        "canonical_bundle_digest": auth.canonical_bundle_digest,
+        "plan_digest": plan.plan_digest,
+        "evidence_classification": auth.evidence_classification,
+        "issued_at": auth.issued_at.astimezone(UTC).isoformat(),
+        "expires_at": auth.expires_at.astimezone(UTC).isoformat(),
+    }
+    v1_sig = hmac.new(
+        _HMAC_KEY_CANARY,
+        b"careeros:vault:init_auth:v1\n"
+        + json.dumps(v1_payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    with pytest.raises(ReleaseError) as exc_v1:
+        verify_vault_initialization_authorization(
+            plan=plan,
+            authorization=auth.model_copy(update={"signature": v1_sig}),
+            verifier=auth_issuer,
+            policy=_policy(for_production=False),
+            verified_now=_T0 + timedelta(minutes=1),
+            expected_careeros_app_sha=_APP_SHA,
+        )
+    assert exc_v1.value.code == "UNVERIFIED_VAULT_INIT_RECEIPT"
+
+
+def test_group_c_c4_execution_context_and_production_lockout() -> None:
+    """Group C (017-C4): execution context enforces owner, trigger, cost, and prod lockout."""
+    t_plan = _ExactCasC3Transport()
+    plan = prepare_vault_initialization_readonly(
+        transport=t_plan,
+        credential=_cred(),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_c4_c1",
+    )
+    valid_ctx = VaultInitializationExecutionContext(
+        trigger_type="workflow_dispatch",
+        workflow_operation="runtime_vault_initialization",
+        activation_requested=False,
+        live_execution_requested=False,
+        observed_owner="example-synth",
+        observed_repo="synth-vault",
+        observed_repo_node_id="R_vault_c3_001",
+        observed_visibility="private",
+        observed_branch="main",
+        observed_head_sha=_BASE_SHA,
+        verified_app_sha=_APP_SHA,
+        owner_identity_verified=True,
+        authorized_owner_login="example-synth",
+        canonical_plan_digest=plan.plan_digest,
+        authorization_expires_at=_T0 + timedelta(minutes=15),
+        cost_readiness_verified=True,
+        billing_recheck_completed=True,
+    )
+    evaluate_vault_initialization_context(
+        context=valid_ctx,
+        policy=_policy(for_production=False),
+        plan=plan,
+        verified_now=_T0 + timedelta(minutes=1),
+    )
+
+    for bad_update, expected_code in (
+        ({"workflow_operation": "other_op"}, "INVALID_EXECUTION_CONTEXT"),
+        ({"trigger_type": "schedule"}, "UNEXPECTED_TRIGGER_TYPE"),
+        ({"owner_identity_verified": False}, "UNVERIFIED_OWNER_IDENTITY"),
+        ({"authorized_owner_login": "other-owner"}, "UNVERIFIED_OWNER_IDENTITY"),
+        ({"observed_visibility": "public"}, "EXECUTION_CONTEXT_MISMATCH"),
+        ({"observed_repo_node_id": "R_wrong"}, "EXECUTION_CONTEXT_MISMATCH"),
+        ({"verified_app_sha": "9" * 40}, "EXECUTION_CONTEXT_MISMATCH"),
+        ({"canonical_plan_digest": f"sha256:{'0' * 64}"}, "EXECUTION_CONTEXT_PLAN_MISMATCH"),
+        ({"authorization_expires_at": _T0}, "EXPIRED_VAULT_INIT_AUTHORIZATION"),
+        ({"cost_readiness_verified": False}, "COST_READINESS_UNVERIFIED"),
+        ({"billing_recheck_completed": False}, "COST_READINESS_UNVERIFIED"),
+        (
+            {"activation_requested": True, "live_execution_requested": True},
+            "PRODUCTION_VAULT_BOOTSTRAP_DISABLED",
+        ),
+    ):
+        with pytest.raises(ReleaseError) as exc:
+            evaluate_vault_initialization_context(
+                context=valid_ctx.model_copy(update=bad_update),
+                policy=_policy(for_production=False),
+                plan=plan,
+                verified_now=_T0 + timedelta(minutes=1),
+            )
+        assert exc.value.code == expected_code
+
+    with pytest.raises(ReleaseError) as exc_prod:
+        evaluate_vault_initialization_context(
+            context=valid_ctx.model_copy(update={"activation_requested": True}),
+            policy=_policy(for_production=True),
+            plan=plan,
+            verified_now=_T0 + timedelta(minutes=1),
+        )
+    assert exc_prod.value.code == "PRODUCTION_VAULT_BOOTSTRAP_DISABLED"
+
+
+def test_group_d_g_c4_pre_activation_qualification_and_cost_privacy() -> None:
+    """Groups D & G (017-C4): read-only pre-activation qualification never writes or leaks."""
+    t_ok = _ExactCasC3Transport()
+    report = qualify_pre_activation_readonly(
+        transport=t_ok,
+        credential=_cred(),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_c4_qual_001",
+        cost_readiness_status="historical_only_recheck_required",
+    )
+    assert isinstance(report, PreActivationQualificationReport)
+    assert report.status == "qualified_uninitialized"
+    assert report.cost_readiness_status == "historical_only_recheck_required"
+    assert report.live_mutation_authorized is False
+    assert report.credentials_provisioned is False
+    assert report.owner_consent_verified is False
+    assert report.provider_write_qualified is False
+    assert report.mutated is False
+    assert report.production_publishing_enabled is False
+    assert report.production_scheduling_enabled is False
+    assert t_ok.write_methods == []
+
+    serialized = report.model_dump_json()
+    for canary in (_SECRET_CANARY, "example-synth", "synth-vault", "R_vault_c3_001"):
+        assert canary not in serialized
+        assert canary not in repr(report)
+
+    t_trunc = _ExactCasC3Transport(truncated=True)
+    with pytest.raises(StorageError, match="truncated"):
+        qualify_pre_activation_readonly(
+            transport=t_trunc,
+            credential=_cred(),
+            policy=_policy(for_production=True),
+            careeros_app_sha=_APP_SHA,
+            now=_T0,
+            run_id="run_c4_qual_trunc",
+        )
+    assert t_trunc.write_methods == []
+
+    t_init = _ExactCasC3Transport()
+    t_init.seed_initialized()
+    with pytest.raises(StorageError, match="already initialized"):
+        qualify_pre_activation_readonly(
+            transport=t_init,
+            credential=_cred(),
+            policy=_policy(for_production=True),
+            careeros_app_sha=_APP_SHA,
+            now=_T0,
+            run_id="run_c4_qual_init",
+        )
+    assert t_init.write_methods == []
+
+    init_report = qualify_pre_activation_readonly(
+        transport=t_init,
+        credential=_cred(),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_c4_qual_init2",
+        require_uninitialized=False,
+    )
+    assert init_report.status == "already_initialized"
+    assert init_report.live_mutation_authorized is False
+    assert t_init.write_methods == []

@@ -298,6 +298,7 @@ def _auth_from_plan(plan: VaultInitializationPlan) -> VaultInitializationAuthori
         expected_head_sha=plan.expected_head_sha,
         careeros_app_sha=plan.careeros_app_sha,
         canonical_bundle_digest=plan.canonical_bundle_digest,
+        plan_digest=plan.plan_digest,
         issued_at=_T0 - timedelta(minutes=5),
         expires_at=_T0 + timedelta(minutes=25),
         confirmation_token="CONFIRM_PRIVATE_VAULT_INITIALIZATION",
@@ -353,8 +354,8 @@ def test_group_a_initialize_and_bootstrap_templates_match_ci_pins_and_stay_disab
         encoding="utf-8"
     )
     assert 'VAULT_INIT_ACTIVATION_ENABLED: "false"' in init_tpl
-    assert "CONFIRM_PRIVATE_VAULT_INITIALIZATION" in init_tpl
-    assert "prepare_vault_initialization_readonly" in init_tpl
+    assert "CONFIRM_PREACTIVATION_READONLY_QUALIFICATION" in init_tpl
+    assert "qualify_pre_activation_readonly" in init_tpl
 
 
 # ---------------------------------------------------------------------------

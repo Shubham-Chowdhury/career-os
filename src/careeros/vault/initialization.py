@@ -1,6 +1,6 @@
 """Cryptographic vault initialization authorization and controlled synthetic executor (`017-C3`).
 
-Uses a dedicated domain-separated HMAC-SHA256 contract (`careeros:vault:init_auth:v1`)
+Uses a dedicated domain-separated HMAC-SHA256 contract (`careeros:vault:init_auth:v2`)
 separate from `careeros.release.receipts` so vault initialization never fabricates a
 `release_id` or reuses release-scoped purposes (`release_approval`, etc.).
 """
@@ -10,7 +10,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Final, Literal
 
@@ -20,8 +21,10 @@ from pydantic_core import PydanticSerializationError
 from careeros.collectors.models import GitHubTokenCredential
 from careeros.collectors.transport import (
     DEFAULT_GITHUB_API_HOST,
+    HttpResponse,
     HttpTransport,
     RateLimitedGitHubClient,
+    UrllibGitHubTransport,
 )
 from careeros.errors import ReleaseError, StaleRevisionError, StorageError
 from careeros.git_oid import is_valid_git_oid
@@ -29,6 +32,7 @@ from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel, UtcDatetime
 from careeros.vault.bootstrap import (
     DEFAULT_VAULT_INIT_CLOCK_SKEW_SECONDS,
+    EXPECTED_VAULT_INIT_CONFIRMATION,
     MAX_VAULT_INIT_CLOCK_SKEW_SECONDS,
     MAX_VAULT_INIT_LIFETIME_SECONDS,
     ReadOnlyGitHubTransport,
@@ -45,9 +49,87 @@ from careeros.vault.github_store import GitHubVaultStorage
 from careeros.vault.models import ALLOWED_VAULT_WRITE_PATHS, VAULT_SCHEMA_VERSION
 from careeros.vault.store import _manifest_digest
 
-_VAULT_INIT_AUTH_DOMAIN: Final[bytes] = b"careeros:vault:init_auth:v1\n"
+_VAULT_INIT_AUTH_DOMAIN: Final[bytes] = b"careeros:vault:init_auth:v2\n"
 _HEX64_PATTERN: Final[str] = r"^[0-9a-f]{64}$"
 MIN_VAULT_INIT_KEY_BYTES: Final[int] = 32
+_FORBIDDEN_TRANSPORT_MODULES: Final[frozenset[str]] = frozenset(
+    {"urllib", "http", "socket", "ssl", "requests", "httpx"}
+)
+
+
+class SyntheticVaultTransport:
+    """Marker base class for in-memory synthetic transports (defense-in-depth only).
+
+    Note: Arbitrary Python code execution is not equivalent to an infrastructure sandbox;
+    live credentials must never be present inside synthetic execution environments.
+    """
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_seconds: float,
+        max_response_bytes: int,
+        body: bytes | None = None,
+    ) -> HttpResponse:
+        """Execute an in-memory synthetic HTTP request."""
+        raise NotImplementedError
+
+
+def _assert_synthetic_transport_isolated(transport: object) -> None:
+    """Reject genuine network transports, forwarding proxies, and non-synthetic wrappers."""
+    if not isinstance(transport, SyntheticVaultTransport):
+        raise ReleaseError(
+            "Controlled synthetic vault initialization requires an isolated "
+            "SyntheticVaultTransport.",
+            code="UNTRUSTED_SYNTHETIC_TRANSPORT",
+        )
+    visited: set[int] = set()
+    stack: list[object] = [transport]
+    depth = 0
+    while stack and depth < 64:
+        depth += 1
+        obj = stack.pop()
+        obj_id = id(obj)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+
+        if isinstance(obj, UrllibGitHubTransport):
+            raise ReleaseError(
+                "Network-capable UrllibGitHubTransport is forbidden in synthetic initialization.",
+                code="UNTRUSTED_SYNTHETIC_TRANSPORT",
+            )
+        mod_root = type(obj).__module__.split(".", 1)[0]
+        if mod_root in _FORBIDDEN_TRANSPORT_MODULES or obj in (
+            sys.modules.get("urllib"),
+            sys.modules.get("http"),
+            sys.modules.get("socket"),
+        ):
+            raise ReleaseError(
+                "Network-capable module/object is forbidden inside synthetic transport.",
+                code="UNTRUSTED_SYNTHETIC_TRANSPORT",
+            )
+        if obj is not transport and callable(getattr(obj, "request", None)):
+            if not isinstance(obj, SyntheticVaultTransport):
+                raise ReleaseError(
+                    "Delegating/forwarding non-synthetic transport wrapper is forbidden.",
+                    code="UNTRUSTED_SYNTHETIC_TRANSPORT",
+                )
+
+        if isinstance(obj, Mapping):
+            stack.extend(obj.values())
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            stack.extend(obj)
+        else:
+            obj_dict = getattr(obj, "__dict__", None)
+            if isinstance(obj_dict, dict):
+                stack.extend(obj_dict.values())
+            for slot in getattr(type(obj), "__slots__", ()):
+                if isinstance(slot, str) and hasattr(obj, slot):
+                    stack.append(getattr(obj, slot))
 
 
 class VaultInitSigningKeyPolicy(StrictBaseModel):
@@ -82,6 +164,7 @@ def _init_signing_bytes(
         "careeros_app_sha": authorization.careeros_app_sha,
         "canonical_bundle_digest": authorization.canonical_bundle_digest,
         "plan_digest": plan_digest,
+        "confirmation_token": authorization.confirmation_token,
         "evidence_classification": authorization.evidence_classification,
         "issued_at": authorization.issued_at.astimezone(UTC).isoformat(),
         "expires_at": authorization.expires_at.astimezone(UTC).isoformat(),
@@ -217,6 +300,11 @@ class VaultInitHmacAuthority:
                 "Authorization lifetime exceeds maximum permitted bound.",
                 code="EXCESSIVE_VAULT_INIT_LIFETIME",
             )
+        if confirmation_token != EXPECTED_VAULT_INIT_CONFIRMATION:
+            raise ReleaseError(
+                "Authorization requires exact expected confirmation token.",
+                code="INVALID_VAULT_INIT_CONFIRMATION",
+            )
         key = self._validate_key_policy(
             key_id=key_id,
             issuer_id=issuer_id,
@@ -261,7 +349,9 @@ class VaultInitHmacAuthority:
             return False
         if not authorization.issuer_id.strip() or not authorization.key_id.strip():
             return False
-        if authorization.plan_digest != plan.plan_digest:
+        if authorization.plan_digest is None or authorization.plan_digest != plan.plan_digest:
+            return False
+        if authorization.confirmation_token != EXPECTED_VAULT_INIT_CONFIRMATION:
             return False
         if len(authorization.signature) != 64:
             return False
@@ -296,6 +386,101 @@ class VaultInitializationExecutionResult(StrictBaseModel):
     production_scheduling_enabled: Literal[False] = False
 
 
+class VaultInitializationExecutionContext(StrictBaseModel):
+    """Trusted execution context separating caller inputs, observations, auth, and cost."""
+
+    # Caller-provided inputs
+    trigger_type: NonEmptyStr = Field(max_length=64)
+    workflow_operation: NonEmptyStr = Field(max_length=64)
+    activation_requested: StrictBool = False
+    live_execution_requested: StrictBool = False
+
+    # Independently verified platform/repository observations
+    observed_owner: NonEmptyStr = Field(max_length=128)
+    observed_repo: NonEmptyStr = Field(max_length=128)
+    observed_repo_node_id: NonEmptyStr = Field(max_length=128)
+    observed_visibility: StrictStr
+    observed_branch: NonEmptyStr = Field(max_length=128)
+    observed_head_sha: NonEmptyStr = Field(max_length=64)
+    verified_app_sha: NonEmptyStr = Field(max_length=64)
+
+    # Trusted authorization evidence
+    owner_identity_verified: StrictBool = False
+    authorized_owner_login: StrictStr = ""
+    canonical_plan_digest: Sha256Digest
+    authorization_expires_at: UtcDatetime
+
+    # Operational cost-readiness
+    cost_readiness_verified: StrictBool = False
+    billing_recheck_completed: StrictBool = False
+
+
+def evaluate_vault_initialization_context(
+    *,
+    context: VaultInitializationExecutionContext,
+    policy: RemoteVaultTargetPolicy,
+    plan: VaultInitializationPlan,
+    verified_now: datetime,
+) -> None:
+    """Validate execution context and unconditionally reject live/production execution."""
+    if verified_now.tzinfo is None or verified_now.utcoffset() is None:
+        raise ReleaseError(
+            "Execution context evaluation requires timezone-aware UTC timestamp.",
+            code="INVALID_VERIFICATION_CLOCK",
+        )
+    if context.workflow_operation != "runtime_vault_initialization":
+        raise ReleaseError(
+            "Unexpected workflow operation in vault initialization execution context.",
+            code="INVALID_EXECUTION_CONTEXT",
+        )
+    if context.trigger_type != "workflow_dispatch":
+        raise ReleaseError(
+            "Vault initialization requires manual workflow_dispatch trigger.",
+            code="UNEXPECTED_TRIGGER_TYPE",
+        )
+    if (
+        not context.owner_identity_verified
+        or context.authorized_owner_login.strip().lower() != policy.expected_owner.lower()
+    ):
+        raise ReleaseError(
+            "Owner identity is not independently verified for vault initialization.",
+            code="UNVERIFIED_OWNER_IDENTITY",
+        )
+    if (
+        context.observed_visibility != "private"
+        or context.observed_owner.lower() != policy.expected_owner.lower()
+        or context.observed_repo != policy.expected_repo
+        or context.observed_repo_node_id != policy.expected_repo_node_id
+        or context.observed_branch != policy.expected_branch
+        or context.observed_head_sha != plan.expected_head_sha
+        or context.verified_app_sha != plan.careeros_app_sha
+    ):
+        raise ReleaseError(
+            "Observed repository or application identity contradicts execution policy/plan.",
+            code="EXECUTION_CONTEXT_MISMATCH",
+        )
+    if context.canonical_plan_digest != plan.plan_digest:
+        raise ReleaseError(
+            "Execution context canonical_plan_digest contradicts prepared plan.",
+            code="EXECUTION_CONTEXT_PLAN_MISMATCH",
+        )
+    if context.authorization_expires_at.astimezone(UTC) <= verified_now.astimezone(UTC):
+        raise ReleaseError(
+            "Execution context authorization has expired.",
+            code="EXPIRED_VAULT_INIT_AUTHORIZATION",
+        )
+    if not context.cost_readiness_verified or not context.billing_recheck_completed:
+        raise ReleaseError(
+            "Current zero-cost billing recheck is required before vault initialization.",
+            code="COST_READINESS_UNVERIFIED",
+        )
+    if policy.for_production or context.live_execution_requested:
+        raise ReleaseError(
+            "Production remote vault initialization is disabled until Phase 8 qualification.",
+            code="PRODUCTION_VAULT_BOOTSTRAP_DISABLED",
+        )
+
+
 def execute_authorized_vault_initialization(
     *,
     transport: HttpTransport,
@@ -306,6 +491,7 @@ def execute_authorized_vault_initialization(
     verifier: VaultInitHmacAuthority | None,
     expected_careeros_app_sha: str,
     now_fn: Callable[[], datetime],
+    context: VaultInitializationExecutionContext | None = None,
     api_host: str = DEFAULT_GITHUB_API_HOST,
 ) -> VaultInitializationExecutionResult:
     """Execute controlled synthetic exact-CAS initialization after trusted authorization."""
@@ -314,8 +500,16 @@ def execute_authorized_vault_initialization(
             "Production remote vault initialization is disabled until Phase 8 qualification.",
             code="PRODUCTION_VAULT_BOOTSTRAP_DISABLED",
         )
+    _assert_synthetic_transport_isolated(transport)
 
     verified_now = now_fn()
+    if context is not None:
+        evaluate_vault_initialization_context(
+            context=context,
+            policy=policy,
+            plan=plan,
+            verified_now=verified_now,
+        )
     verify_vault_initialization_authorization(
         plan=plan,
         authorization=authorization,
