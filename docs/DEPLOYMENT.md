@@ -93,11 +93,11 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 
 ---
 
-## 5. Owner Read-Only Private Vault Qualification Checklist (`T-801` / `OQ-08` — Pending)
+## 5. Owner Private Vault Qualification & Initialization Prerequisites (`T-801` IN PROGRESS)
 
-1. Confirm `Foundation CI #131` passes on `main`.
-2. Note `OQ-08` GitHub `$0` Actions budget & paid-usage block was verified on `2026-12-26` (recheck before production activation; Gemini and external service cost qualification remain pending).
-3. Configure private `career-vault` repository variables `CAREEROS_VAULT_EXPECTED_OWNER` and `CAREEROS_VAULT_EXPECTED_NODE_ID` (never store in public `career-os`).
-4. Copy `docs/templates/career-vault-bootstrap.yml` to private `career-vault` and pin `CAREEROS_APP_SHA` in the private copy to the independently verified `CI #131` commit SHA (`contents: read`, `workflow_dispatch` only; never use `main` or `HEAD`).
-5. Run with exact confirmation `CONFIRM_READONLY_BOOTSTRAP_QUALIFICATION` and verify sanitized JSON output (`mutated: false`, `read_only_enforced: true`, `production_publishing_enabled: false`, `production_scheduling_enabled: false`).
-6. Keep production vault mutation, portfolio publication, and automated scheduling disabled until separate Phase 8 write-bootstrap authorization (`T-801` remains **NOT COMPLETE**).
+- **Completed (`CI #131` + Hosted Qualification):** Hosted synthetic exact-CAS & read-only qualification (`CI #131` at `7699bd1`: `526 passed`, `95.74%` agg) and **hosted private vault read-only qualification** (`VERIFIED`: privacy/identity & rev-0 6-file bundle verified, zero mutation, zero state initialized; after correcting a 1-char `setup-python` SHA omission in the private copy). `OQ-08` GitHub `$0` billing controls were verified `2026-12-26` (subject to pre-activation recheck).
+- **Pending Before Any Live Initialization (`NOT STARTED`):**
+  1. Confirm `Foundation CI #132` passes on `main` (covering `Prompt 017-C2` init preparation, `VaultInitializationPlan`, `verify_vault_initialization_authorization()`, disabled `docs/templates/career-vault-initialize.yml`, and Groups A–F tests).
+  2. Complete Gemini and external service cost qualification (`OQ-08` Gemini `PENDING`) and recheck GitHub `$0` billing controls before activation.
+  3. Separately authorize live runtime initialization with an independent `InitializationAuthorizationVerifier` receipt bound to exact owner, repo, `node_id`, branch, expected HEAD SHA, `CI #132+` `careeros_app_sha`, and canonical bundle digest, plus reviewed activation of `career-vault-initialize.yml` (`VAULT_INIT_ACTIVATION_ENABLED: "true"`, `contents: write` scoped strictly to `career-vault`, exact-CAS write + post-write readback).
+  4. Keep `T-801` `IN PROGRESS` (not complete), live collector credentials `NOT PROVISIONED`, live GitHub collection `NOT QUALIFIED`, `T-802` `NOT STARTED`, `CP-6`/`CP-7` `PENDING`, and production scheduling & publishing `DISABLED`.

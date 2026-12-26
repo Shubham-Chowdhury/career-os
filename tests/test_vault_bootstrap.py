@@ -680,6 +680,10 @@ def test_group_e_private_workflow_template_privacy_and_ast() -> None:
     tpl = (repo_root / "docs" / "templates" / "career-vault-bootstrap.yml").read_text(
         encoding="utf-8"
     )
+    ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    setup_pins = re.findall(r"actions/setup-python@[0-9a-f]{40}", ci_yml)
+    assert setup_pins
+    assert setup_pins[0] in tpl
     assert "workflow_dispatch:" in tpl
     assert "\n  schedule:" not in tpl
     assert "\n  push:" not in tpl

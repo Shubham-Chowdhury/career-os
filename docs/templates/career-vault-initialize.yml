@@ -1,0 +1,168 @@
+# Reviewable Disabled Private Vault Initialization Workflow Template
+# (NOT an active public workflow; NOT an active runtime mutation workflow).
+# Intended destination: private `career-vault/.github/workflows/vault-initialize.yml`
+# ONLY after:
+# 1. Foundation CI verification of the corrective CareerOS commit on `main`.
+# 2. Explicit owner authorization and pre-activation billing recheck (`OQ-08`).
+# 3. Replacing `CAREEROS_APP_SHA` in the private copy with the CI-verified 40-hex commit SHA.
+# 4. Separate reviewed activation change: setting `VAULT_INIT_ACTIVATION_ENABLED: "true"`,
+#    granting `contents: write` scoped strictly to `career-vault`, and switching from
+#    read-only preparation to exact-CAS initialization with independent authorization receipt.
+
+name: CareerVault Runtime Initialization (Template - Disabled)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_initialization:
+        description: "Type CONFIRM_PRIVATE_VAULT_INITIALIZATION after reviewing pinned SHA and HEAD"
+        required: true
+        type: string
+        default: ""
+      expected_head_sha:
+        description: "Expected 40-character lowercase hex Git HEAD SHA of private career-vault"
+        required: true
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: career-vault-runtime-init
+  cancel-in-progress: false
+
+jobs:
+  prepare_vault_initialization:
+    name: Private Vault Initialization Preparation (Disabled / Read-Only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"
+      VAULT_INIT_ACTIVATION_ENABLED: "false"
+      EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}
+      EXPECTED_VAULT_NODE_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_NODE_ID }}
+      CONFIRM_TOKEN: ${{ inputs.confirm_initialization }}
+      EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+      PRODUCTION_PUBLISHING_ENABLED: "false"
+      PRODUCTION_SCHEDULING_ENABLED: "false"
+    steps:
+      - name: Enforce fail-closed activation guard, confirmation, and immutable OIDs
+        run: |
+          if [ "${VAULT_INIT_ACTIVATION_ENABLED}" != "true" ]; then
+            echo "ERROR: Private vault initialization activation is disabled (preparation-only template)."
+            exit 1
+          fi
+          if [ "${CONFIRM_TOKEN}" != "CONFIRM_PRIVATE_VAULT_INITIALIZATION" ]; then
+            echo "ERROR: Dedicated initialization confirmation not provided."
+            exit 1
+          fi
+          case "${CAREEROS_APP_SHA}" in
+            REPLACE_WITH_*|""|main|master|HEAD)
+              echo "ERROR: CAREEROS_APP_SHA must be an immutable 40-hex commit SHA."
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "${CAREEROS_APP_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: CAREEROS_APP_SHA is not a valid 40-character lowercase hex OID."
+            exit 1
+          fi
+          if ! printf '%s' "${EXPECTED_HEAD_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: EXPECTED_HEAD_SHA must be a valid 40-character lowercase hex OID."
+            exit 1
+          fi
+          if [ -z "${EXPECTED_VAULT_OWNER}" ] || [ -z "${EXPECTED_VAULT_NODE_ID}" ]; then
+            echo "ERROR: Expected private vault owner/node_id variables must be configured."
+            exit 1
+          fi
+
+      - name: Check out private career-vault (read-only)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: vault
+          persist-credentials: false
+
+      - name: Check out pinned CareerOS application revision (immutable SHA)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: Shubham-Chowdhury/career-os
+          ref: ${{ env.CAREEROS_APP_SHA }}
+          path: career-os
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e79783bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-verified CareerOS dependencies (no cache, no private artifacts)
+        run: |
+          cd career-os
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-cache-dir --no-build-isolation --no-deps .
+
+      - name: Run read-only initialization preparation (no mutation)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+        run: |
+          python - << 'PYEOF'
+          import json
+          import os
+          import sys
+          from datetime import UTC, datetime
+
+          from careeros.collectors.models import GitHubTokenCredential
+          from careeros.collectors.transport import UrllibGitHubTransport
+          from careeros.vault.bootstrap import (
+              RemoteVaultTargetPolicy,
+              prepare_vault_initialization_readonly,
+          )
+
+          target_repo = os.environ["TARGET_REPO"]
+          if "/" not in target_repo:
+              print("ERROR: Invalid repository format.", file=sys.stderr)
+              sys.exit(1)
+          owner, repo = target_repo.split("/", 1)
+          expected_owner = os.environ["EXPECTED_VAULT_OWNER"].strip()
+          if owner.lower() != expected_owner.lower():
+              print("ERROR: Repository owner mismatch.", file=sys.stderr)
+              sys.exit(1)
+
+          plan = prepare_vault_initialization_readonly(
+              transport=UrllibGitHubTransport(),
+              credential=GitHubTokenCredential(token=os.environ["GH_TOKEN"]),
+              policy=RemoteVaultTargetPolicy(
+                  expected_owner=expected_owner,
+                  expected_repo=repo,
+                  expected_branch="main",
+                  expected_repo_node_id=os.environ["EXPECTED_VAULT_NODE_ID"].strip(),
+                  require_private=True,
+                  require_exact_cas=True,
+                  allow_simulated_rest_mutation=False,
+                  for_production=True,
+              ),
+              careeros_app_sha=os.environ["CAREEROS_APP_SHA"].strip(),
+              now=datetime.now(UTC),
+              run_id=f"run_gh_init_prep_{os.environ['GITHUB_RUN_ID_VAL']}",
+          )
+          if plan.expected_head_sha != os.environ["EXPECTED_HEAD_SHA"].strip():
+              print("ERROR: Remote HEAD does not match expected_head_sha.", file=sys.stderr)
+              sys.exit(1)
+          print(
+              json.dumps(
+                  {
+                      "operation_purpose": plan.operation_purpose,
+                      "canonical_bundle_revision": plan.canonical_bundle_revision,
+                      "canonical_file_count": len(plan.canonical_file_paths),
+                      "read_only_prepared": plan.read_only_prepared,
+                      "authorized_for_execution": plan.authorized_for_execution,
+                      "mutated": plan.mutated,
+                  }
+              )
+          )
+          PYEOF

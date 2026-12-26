@@ -11,12 +11,14 @@ post-write readback, and production mutation lockout until Phase 8 qualification
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import urllib.parse
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
@@ -114,6 +116,69 @@ class PrivateVaultQualificationReport(StrictBaseModel):
     mutated: Literal[False] = False
     production_publishing_enabled: Literal[False] = False
     production_scheduling_enabled: Literal[False] = False
+
+
+class VaultInitializationPlan(StrictBaseModel):
+    """Read-only, non-authorizing initialization preparation plan for private `career-vault`."""
+
+    operation_purpose: Literal["runtime_vault_initialization"] = "runtime_vault_initialization"
+    expected_owner: NonEmptyStr = Field(max_length=128)
+    expected_repo: NonEmptyStr = Field(max_length=128)
+    expected_repo_node_id: NonEmptyStr = Field(max_length=128)
+    expected_branch: NonEmptyStr = Field(default="main", max_length=128)
+    expected_head_sha: NonEmptyStr = Field(max_length=64)
+    careeros_app_sha: NonEmptyStr = Field(max_length=64)
+    expected_vault_state: Literal["uninitialized"] = "uninitialized"
+    canonical_file_paths: tuple[StrictStr, ...]
+    canonical_schema_version: Literal["1.0.0"] = "1.0.0"
+    canonical_bundle_revision: Literal[0] = 0
+    canonical_manifest_digest: Sha256Digest
+    canonical_bundle_digest: Sha256Digest
+    unrelated_files_count: StrictInt = Field(ge=0)
+    read_only_prepared: Literal[True] = True
+    authorized_for_execution: Literal[False] = False
+    mutated: Literal[False] = False
+
+
+class VaultInitializationAuthorization(StrictBaseModel):
+    """Untrusted caller-supplied authorization claim verified before any future write."""
+
+    authorization_id: NonEmptyStr = Field(max_length=128)
+    operation_purpose: NonEmptyStr = Field(max_length=64)
+    owner_scope: NonEmptyStr = Field(max_length=128)
+    expected_owner: NonEmptyStr = Field(max_length=128)
+    expected_repo: NonEmptyStr = Field(max_length=128)
+    expected_repo_node_id: NonEmptyStr = Field(max_length=128)
+    expected_branch: NonEmptyStr = Field(max_length=128)
+    expected_head_sha: NonEmptyStr = Field(max_length=64)
+    careeros_app_sha: NonEmptyStr = Field(max_length=64)
+    canonical_bundle_digest: Sha256Digest
+    issued_at: datetime
+    expires_at: datetime
+    confirmation_token: StrictStr = ""
+
+
+class InitializationAuthorizationVerifier(Protocol):
+    """Independent cryptographic/trust verifier for vault initialization authorization."""
+
+    def verify_initialization_authorization(
+        self,
+        authorization: VaultInitializationAuthorization,
+        *,
+        plan: VaultInitializationPlan,
+        now: datetime,
+    ) -> bool:
+        """Return True iff the authorization is cryptographically valid and bound to plan."""
+        ...
+
+
+def _canonical_bundle_digest(bundle: VaultStateBundle) -> str:
+    payload = json.dumps(
+        bundle.canonical_data_files(),
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 class ReadOnlyGitHubTransport:
@@ -557,3 +622,123 @@ def qualify_private_vault_readonly(
         production_publishing_enabled=False,
         production_scheduling_enabled=False,
     )
+
+
+def prepare_vault_initialization_readonly(
+    *,
+    transport: HttpTransport,
+    credential: GitHubTokenCredential,
+    policy: RemoteVaultTargetPolicy,
+    careeros_app_sha: str,
+    now: datetime,
+    run_id: str,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+) -> VaultInitializationPlan:
+    """Prepare an uninitialized private vault initialization plan strictly read-only."""
+    if not policy.require_private:
+        raise StorageError("Refusing preparation: require_private cannot be disabled.")
+    if policy.expected_repo_node_id is None or not policy.expected_repo_node_id.strip():
+        raise StorageError(
+            "Refusing preparation: expected_repo_node_id is required for target binding."
+        )
+    if not is_valid_git_oid(careeros_app_sha):
+        raise StorageError("Refusing preparation: careeros_app_sha must be a 40-char Git OID.")
+
+    ro_transport = ReadOnlyGitHubTransport(transport)
+    client = RateLimitedGitHubClient(
+        transport=ro_transport,
+        credential=credential,
+        allowed_host=api_host,
+    )
+
+    canonical = build_canonical_initial_bundle(now=now, run_id=run_id)
+    preflight = verify_remote_vault_repository(client, policy=policy, api_host=api_host)
+    if preflight.vault_state != "uninitialized":
+        raise StorageError(
+            "Refusing initialization preparation: remote vault is already initialized."
+        )
+
+    return VaultInitializationPlan(
+        expected_owner=preflight.owner,
+        expected_repo=preflight.repo,
+        expected_repo_node_id=preflight.repo_node_id,
+        expected_branch=preflight.branch,
+        expected_head_sha=preflight.head_commit_sha,
+        careeros_app_sha=careeros_app_sha,
+        canonical_file_paths=tuple(sorted(ALLOWED_VAULT_WRITE_PATHS)),
+        canonical_manifest_digest=_manifest_digest(canonical.manifest),
+        canonical_bundle_digest=_canonical_bundle_digest(canonical),
+        unrelated_files_count=preflight.unrelated_files_count,
+    )
+
+
+def verify_vault_initialization_authorization(
+    *,
+    plan: VaultInitializationPlan,
+    authorization: VaultInitializationAuthorization | None,
+    verifier: InitializationAuthorizationVerifier | None,
+    policy: RemoteVaultTargetPolicy,
+    verified_now: datetime,
+) -> None:
+    """Verify independent initialization authorization and enforce production lockout."""
+    if verified_now.tzinfo is None or verified_now.utcoffset() is None:
+        raise ReleaseError(
+            "Authorization verification requires timezone-aware UTC timestamp.",
+            code="INVALID_VERIFICATION_CLOCK",
+        )
+    if authorization is None:
+        raise ReleaseError(
+            "Missing vault initialization authorization.",
+            code="MISSING_VAULT_INIT_AUTHORIZATION",
+        )
+    if authorization.operation_purpose != "runtime_vault_initialization":
+        raise ReleaseError(
+            "Invalid vault initialization authorization purpose.",
+            code="INVALID_VAULT_INIT_PURPOSE",
+        )
+    if authorization.issued_at.tzinfo is None or authorization.expires_at.tzinfo is None:
+        raise ReleaseError(
+            "Vault initialization authorization timestamps must be timezone-aware.",
+            code="INVALID_VAULT_INIT_TIMESTAMPS",
+        )
+    now_utc = verified_now.astimezone(UTC)
+    if (
+        authorization.expires_at.astimezone(UTC) <= authorization.issued_at.astimezone(UTC)
+        or authorization.expires_at.astimezone(UTC) <= now_utc
+    ):
+        raise ReleaseError(
+            "Vault initialization authorization has expired.",
+            code="EXPIRED_VAULT_INIT_AUTHORIZATION",
+        )
+    if (
+        authorization.owner_scope.lower() != plan.expected_owner.lower()
+        or authorization.expected_owner.lower() != plan.expected_owner.lower()
+        or authorization.expected_repo != plan.expected_repo
+        or authorization.expected_repo_node_id != plan.expected_repo_node_id
+        or authorization.expected_branch != plan.expected_branch
+        or authorization.expected_head_sha != plan.expected_head_sha
+        or authorization.careeros_app_sha != plan.careeros_app_sha
+    ):
+        raise ReleaseError(
+            "Vault initialization authorization does not match prepared target or revisions.",
+            code="VAULT_INIT_TARGET_MISMATCH",
+        )
+    if authorization.canonical_bundle_digest != plan.canonical_bundle_digest:
+        raise ReleaseError(
+            "Vault initialization authorization digest contradicts canonical bundle.",
+            code="VAULT_INIT_DIGEST_MISMATCH",
+        )
+    if verifier is None or not verifier.verify_initialization_authorization(
+        authorization,
+        plan=plan,
+        now=now_utc,
+    ):
+        raise ReleaseError(
+            "Vault initialization requires an independently verified authorization receipt.",
+            code="UNVERIFIED_VAULT_INIT_RECEIPT",
+        )
+    if policy.for_production:
+        raise ReleaseError(
+            "Production remote vault bootstrap is disabled until Phase 8 qualification.",
+            code="PRODUCTION_VAULT_BOOTSTRAP_DISABLED",
+        )
