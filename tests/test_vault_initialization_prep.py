@@ -34,7 +34,11 @@ from careeros.vault.bootstrap import (
     qualify_private_vault_readonly,
     verify_vault_initialization_authorization,
 )
-from careeros.vault.models import ALLOWED_VAULT_WRITE_PATHS, VAULT_SCHEMA_VERSION
+from careeros.vault.models import (
+    ALLOWED_VAULT_WRITE_PATHS,
+    VAULT_PATH_MANIFEST,
+    VAULT_SCHEMA_VERSION,
+)
 
 _T0 = datetime(2026, 12, 26, 15, 0, tzinfo=UTC)
 _APP_SHA = "7699bd1f71d10bc91d417657c8f1edb683649ce6"
@@ -101,7 +105,7 @@ class _PrepExactCasTransport:
         self._trees[_BASE_TREE_SHA] = entries
         if self._corrupt_state:
             files = dict(files)
-            files["state/manifest.json"] = "{corrupt-json"
+            files[VAULT_PATH_MANIFEST] = "{corrupt-json"
         self._blobs_by_commit[self._head_sha] = files
 
     def seed_partial(self) -> None:
@@ -109,7 +113,20 @@ class _PrepExactCasTransport:
         entries.append({"path": "state", "type": "tree", "mode": "040000", "sha": _UNREL_SHA})
         entries.append(
             {
-                "path": "state/manifest.json",
+                "path": VAULT_PATH_MANIFEST,
+                "type": "blob",
+                "mode": "100644",
+                "sha": _UNREL_SHA,
+            }
+        )
+        self._trees[_BASE_TREE_SHA] = entries
+
+    def seed_unexpected_state_file(self, unexpected_path: str = "state/manifest.json") -> None:
+        entries = list(_uninitialized_tree_entries())
+        entries.append({"path": "state", "type": "tree", "mode": "040000", "sha": _UNREL_SHA})
+        entries.append(
+            {
+                "path": unexpected_path,
                 "type": "blob",
                 "mode": "100644",
                 "sha": _UNREL_SHA,
@@ -453,8 +470,52 @@ def test_group_c_canonical_bundle_inventory_determinism_and_unrelated_count() ->
     )
     assert plan1.canonical_manifest_digest == plan2.canonical_manifest_digest
     assert plan1.canonical_bundle_digest == plan2.canonical_bundle_digest
+    assert re.fullmatch(r"^sha256:[0-9a-f]{64}$", plan1.canonical_bundle_digest) is not None
     assert frozenset(plan1.canonical_file_paths) == ALLOWED_VAULT_WRITE_PATHS
     assert plan1.unrelated_files_count == 2
+
+    plan_later = prepare_vault_initialization_readonly(
+        transport=_PrepExactCasTransport(),
+        credential=cred,
+        policy=_policy(),
+        careeros_app_sha=_APP_SHA,
+        now=_T0 + timedelta(seconds=1),
+        run_id="run_canon_002",
+    )
+    assert plan_later.canonical_bundle_digest != plan1.canonical_bundle_digest
+
+
+def test_group_b4_prepare_rejects_invalid_policy_and_app_sha() -> None:
+    """Group B4: prepare rejects require_private=False, missing/empty node_id, and bad OID."""
+    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
+    with pytest.raises(StorageError, match="require_private"):
+        prepare_vault_initialization_readonly(
+            transport=_PrepExactCasTransport(),
+            credential=cred,
+            policy=_policy(require_private=False),
+            careeros_app_sha=_APP_SHA,
+            now=_T0,
+            run_id="run_prep_priv_001",
+        )
+    for bad_node in (None, "   "):
+        with pytest.raises(StorageError, match="expected_repo_node_id"):
+            prepare_vault_initialization_readonly(
+                transport=_PrepExactCasTransport(),
+                credential=cred,
+                policy=_policy(node_id=bad_node),
+                careeros_app_sha=_APP_SHA,
+                now=_T0,
+                run_id="run_prep_node_001",
+            )
+    with pytest.raises(StorageError, match="careeros_app_sha"):
+        prepare_vault_initialization_readonly(
+            transport=_PrepExactCasTransport(),
+            credential=cred,
+            policy=_policy(),
+            careeros_app_sha="main",
+            now=_T0,
+            run_id="run_prep_oid_001",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -462,8 +523,8 @@ def test_group_c_canonical_bundle_inventory_determinism_and_unrelated_count() ->
 # ---------------------------------------------------------------------------
 
 
-def test_group_d_authorization_boundary_and_production_lockout() -> None:
-    """Group D: untrusted, expired, mismatched, or unverified auth fails; lockout holds."""
+def test_group_d1_authorization_clock_presence_purpose_and_timestamps() -> None:
+    """Group D1: clock, missing auth, wrong purpose, naive/expired timestamps fail closed."""
     cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
     plan = prepare_vault_initialization_readonly(
         transport=_PrepExactCasTransport(),
@@ -471,12 +532,22 @@ def test_group_d_authorization_boundary_and_production_lockout() -> None:
         policy=_policy(),
         careeros_app_sha=_APP_SHA,
         now=_T0,
-        run_id="run_auth_001",
+        run_id="run_auth_d1",
     )
     valid_auth = _auth_from_plan(plan)
     verifier = _StaticTrustVerifier(valid=True)
 
-    with pytest.raises(ReleaseError, match="Missing vault initialization authorization"):
+    with pytest.raises(ReleaseError) as exc_clock:
+        verify_vault_initialization_authorization(
+            plan=plan,
+            authorization=valid_auth,
+            verifier=verifier,
+            policy=_policy(for_production=False),
+            verified_now=datetime(2026, 12, 26, 15, 0),
+        )
+    assert exc_clock.value.code == "INVALID_VERIFICATION_CLOCK"
+
+    with pytest.raises(ReleaseError) as exc_missing:
         verify_vault_initialization_authorization(
             plan=plan,
             authorization=None,
@@ -484,8 +555,9 @@ def test_group_d_authorization_boundary_and_production_lockout() -> None:
             policy=_policy(for_production=False),
             verified_now=_T0,
         )
+    assert exc_missing.value.code == "MISSING_VAULT_INIT_AUTHORIZATION"
 
-    with pytest.raises(ReleaseError, match="purpose"):
+    with pytest.raises(ReleaseError) as exc_purpose:
         verify_vault_initialization_authorization(
             plan=plan,
             authorization=valid_auth.model_copy(update={"operation_purpose": "other_op"}),
@@ -493,52 +565,112 @@ def test_group_d_authorization_boundary_and_production_lockout() -> None:
             policy=_policy(for_production=False),
             verified_now=_T0,
         )
+    assert exc_purpose.value.code == "INVALID_VAULT_INIT_PURPOSE"
 
-    with pytest.raises(ReleaseError, match="expired"):
-        verify_vault_initialization_authorization(
-            plan=plan,
-            authorization=valid_auth,
-            verifier=verifier,
-            policy=_policy(for_production=False),
-            verified_now=_T0 + timedelta(minutes=30),
-        )
-
-    for bad_field in (
-        {"expected_head_sha": _CONCURRENT_SHA},
-        {"careeros_app_sha": "9" * 40},
-        {"owner_scope": "wrong-owner"},
-        {"expected_repo": "wrong-repo"},
-        {"expected_repo_node_id": "R_wrong_999"},
+    for bad_ts in (
+        {"issued_at": datetime(2026, 12, 26, 14, 55)},
+        {"expires_at": datetime(2026, 12, 26, 15, 25)},
     ):
-        with pytest.raises(ReleaseError, match="does not match"):
+        with pytest.raises(ReleaseError) as exc_ts:
             verify_vault_initialization_authorization(
                 plan=plan,
-                authorization=valid_auth.model_copy(update=bad_field),
+                authorization=valid_auth.model_copy(update=bad_ts),
                 verifier=verifier,
                 policy=_policy(for_production=False),
                 verified_now=_T0,
             )
+        assert exc_ts.value.code == "INVALID_VAULT_INIT_TIMESTAMPS"
 
-    with pytest.raises(ReleaseError, match="digest contradicts"):
+    for exp_update, now_check in (
+        ({"expires_at": valid_auth.issued_at}, _T0),
+        ({}, _T0 + timedelta(minutes=30)),
+    ):
+        with pytest.raises(ReleaseError) as exc_exp:
+            verify_vault_initialization_authorization(
+                plan=plan,
+                authorization=valid_auth.model_copy(update=exp_update),
+                verifier=verifier,
+                policy=_policy(for_production=False),
+                verified_now=now_check,
+            )
+        assert exc_exp.value.code == "EXPIRED_VAULT_INIT_AUTHORIZATION"
+
+
+@pytest.mark.parametrize(
+    "bad_field",
+    [
+        {"owner_scope": "wrong-owner"},
+        {"expected_owner": "wrong-owner"},
+        {"expected_repo": "wrong-repo"},
+        {"expected_repo_node_id": "R_wrong_999"},
+        {"expected_branch": "develop"},
+        {"expected_head_sha": _CONCURRENT_SHA},
+        {"careeros_app_sha": "9" * 40},
+    ],
+)
+def test_group_d2_authorization_rejects_target_or_revision_mismatch(
+    bad_field: dict[str, str],
+) -> None:
+    """Group D2: any owner/repo/node/branch/HEAD/app-SHA mismatch fails closed."""
+    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
+    plan = prepare_vault_initialization_readonly(
+        transport=_PrepExactCasTransport(),
+        credential=cred,
+        policy=_policy(),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_auth_d2",
+    )
+    valid_auth = _auth_from_plan(plan)
+    with pytest.raises(ReleaseError) as exc_mismatch:
         verify_vault_initialization_authorization(
             plan=plan,
-            authorization=valid_auth.model_copy(update={"canonical_bundle_digest": "f" * 64}),
+            authorization=valid_auth.model_copy(update=bad_field),
+            verifier=_StaticTrustVerifier(valid=True),
+            policy=_policy(for_production=False),
+            verified_now=_T0,
+        )
+    assert exc_mismatch.value.code == "VAULT_INIT_TARGET_MISMATCH"
+
+
+def test_group_d3_authorization_digest_verifier_lockout_and_synthetic_pass() -> None:
+    """Group D3: digest mismatch, missing/failed verifier, and production lockout fail closed."""
+    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
+    plan = prepare_vault_initialization_readonly(
+        transport=_PrepExactCasTransport(),
+        credential=cred,
+        policy=_policy(),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_auth_d3",
+    )
+    valid_auth = _auth_from_plan(plan)
+    verifier = _StaticTrustVerifier(valid=True)
+
+    wrong_digest = f"sha256:{'f' * 64}"
+    if wrong_digest == plan.canonical_bundle_digest:
+        wrong_digest = f"sha256:{'0' * 64}"
+    with pytest.raises(ReleaseError) as exc_digest:
+        verify_vault_initialization_authorization(
+            plan=plan,
+            authorization=valid_auth.model_copy(update={"canonical_bundle_digest": wrong_digest}),
             verifier=verifier,
             policy=_policy(for_production=False),
             verified_now=_T0,
         )
+    assert exc_digest.value.code == "VAULT_INIT_DIGEST_MISMATCH"
 
-    # Confirmation token alone without trusted verifier fails closed.
-    with pytest.raises(ReleaseError, match="independently verified"):
-        verify_vault_initialization_authorization(
-            plan=plan,
-            authorization=valid_auth,
-            verifier=_StaticTrustVerifier(valid=False),
-            policy=_policy(for_production=False),
-            verified_now=_T0,
-        )
+    for bad_verifier in (None, _StaticTrustVerifier(valid=False)):
+        with pytest.raises(ReleaseError) as exc_unverified:
+            verify_vault_initialization_authorization(
+                plan=plan,
+                authorization=valid_auth,
+                verifier=bad_verifier,
+                policy=_policy(for_production=False),
+                verified_now=_T0,
+            )
+        assert exc_unverified.value.code == "UNVERIFIED_VAULT_INIT_RECEIPT"
 
-    # Production lockout holds even with valid authorization and verifier.
     with pytest.raises(ReleaseError) as exc_lockout:
         verify_vault_initialization_authorization(
             plan=plan,
@@ -549,7 +681,6 @@ def test_group_d_authorization_boundary_and_production_lockout() -> None:
         )
     assert exc_lockout.value.code == "PRODUCTION_VAULT_BOOTSTRAP_DISABLED"
 
-    # Non-production synthetic check passes.
     verify_vault_initialization_authorization(
         plan=plan,
         authorization=valid_auth,
@@ -564,10 +695,9 @@ def test_group_d_authorization_boundary_and_production_lockout() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_group_e1_prepare_rejects_already_initialized_partial_and_corrupt_state() -> None:
-    """Group E1: preparation refuses initialized/partial vaults; qualification rejects corrupt."""
+def test_group_e1a_prepare_rejects_already_initialized_vault() -> None:
+    """Group E1a: preparation refuses already initialized vault."""
     cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
-
     init_t = _PrepExactCasTransport()
     init_t.seed_initialized()
     with pytest.raises(StorageError, match="already initialized"):
@@ -580,6 +710,10 @@ def test_group_e1_prepare_rejects_already_initialized_partial_and_corrupt_state(
             run_id="run_e1_init",
         )
 
+
+def test_group_e1b_prepare_rejects_partial_vault_state() -> None:
+    """Group E1b: preparation refuses genuinely partial vault containing VAULT_PATH_MANIFEST."""
+    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
     part_t = _PrepExactCasTransport()
     part_t.seed_partial()
     with pytest.raises(StorageError, match="Partially initialized"):
@@ -592,15 +726,35 @@ def test_group_e1_prepare_rejects_already_initialized_partial_and_corrupt_state(
             run_id="run_e1_part",
         )
 
+
+def test_group_e1c_qualify_rejects_corrupt_canonical_manifest() -> None:
+    """Group E1c: qualification rejects corrupted canonical VAULT_PATH_MANIFEST."""
+    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
     corrupt_t = _PrepExactCasTransport(corrupt_state=True)
     corrupt_t.seed_initialized()
-    with pytest.raises((KnowledgeValidationError, StorageError)):
+    with pytest.raises(KnowledgeValidationError, match="Invalid JSON"):
         qualify_private_vault_readonly(
             transport=corrupt_t,
             credential=cred,
             policy=_policy(),
             now=_T0,
             run_id="run_e1_corrupt",
+        )
+
+
+def test_group_e1d_prepare_rejects_unexpected_state_file() -> None:
+    """Group E1d: unexpected state/manifest.json path is rejected as unexpected managed file."""
+    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
+    unexp_t = _PrepExactCasTransport()
+    unexp_t.seed_unexpected_state_file("state/manifest.json")
+    with pytest.raises(StorageError, match="Unexpected managed file"):
+        prepare_vault_initialization_readonly(
+            transport=unexp_t,
+            credential=cred,
+            policy=_policy(),
+            careeros_app_sha=_APP_SHA,
+            now=_T0,
+            run_id="run_e1_unexpected",
         )
 
 

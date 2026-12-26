@@ -178,7 +178,7 @@ def _canonical_bundle_digest(bundle: VaultStateBundle) -> str:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
 
 
 class ReadOnlyGitHubTransport:

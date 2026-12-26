@@ -6,7 +6,7 @@
 # 2. Explicit owner authorization and pre-activation billing recheck (`OQ-08`).
 # 3. Replacing `CAREEROS_APP_SHA` in the private copy with the CI-verified 40-hex commit SHA.
 # 4. Separate reviewed activation change: setting `VAULT_INIT_ACTIVATION_ENABLED: "true"`,
-#    granting `contents: write` scoped strictly to `career-vault`, and switching from
+#    granting scoped repository write permission strictly to `career-vault`, and switching from
 #    read-only preparation to exact-CAS initialization with independent authorization receipt.
 
 name: CareerVault Runtime Initialization (Template - Disabled)
