@@ -391,7 +391,7 @@ class GitHubVaultStorage:
             _, present_state, _ = self._read_validated_tree(commit_sha)
         else:
             _, tree_paths = self._read_commit_tree_info(commit_sha)
-            present_state = ALLOWED_VAULT_WRITE_PATHS & tree_paths
+            present_state = set(ALLOWED_VAULT_WRITE_PATHS & tree_paths)
         if not present_state:
             raise VaultUninitializedError("Prepared vault branch has no CareerOS state files.")
         if present_state != ALLOWED_VAULT_WRITE_PATHS:

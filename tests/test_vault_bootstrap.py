@@ -649,21 +649,6 @@ def test_group_d_execution_safeguards_and_sanitization() -> None:
     assert exc_prod.value.code == "PRODUCTION_VAULT_BOOTSTRAP_DISABLED"
     assert _SECRET_CANARY not in str(exc_prod.value)
 
-    rep_cas = bootstrap_remote_vault_guarded(
-        client=_make_client(_MockRemoteVaultTransport()),
-        policy=RemoteVaultTargetPolicy(
-            expected_owner="example-synth",
-            expected_repo="synth-vault",
-            for_production=False,
-            require_exact_cas=True,
-        ),
-        now=_T0,
-        run_id="run_safe_002",
-        expected_base_commit_sha=_BASE_SHA,
-    )
-    assert rep_cas.status == "initialized"
-    assert _SECRET_CANARY not in repr(rep_cas)
-
     with pytest.raises(StorageError) as exc_rest:
         bootstrap_remote_vault_guarded(
             client=_make_client(_MockRemoteVaultTransport()),

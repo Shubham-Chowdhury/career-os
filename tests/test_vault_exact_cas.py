@@ -573,3 +573,29 @@ def test_8_9_10_11_13_ambiguity_reconciliation_readback_and_prod_lockout() -> No
     with pytest.raises(ReleaseError) as exc_commit:
         s_prod.commit_bundle(b0, expected_revision=_BASE_SHA)
     assert exc_commit.value.code == "PRODUCTION_VAULT_MUTATION_DISABLED"
+
+
+def test_15_bootstrap_remote_vault_guarded_exact_cas_sanitization() -> None:
+    """Test 15: guarded exact-CAS bootstrap init, 6 files, 1 GraphQL write, 0 REST PATCH."""
+    transport = _ExactCasGitHubTransport()
+    rep = bootstrap_remote_vault_guarded(
+        client=_client(transport),
+        policy=RemoteVaultTargetPolicy(
+            expected_owner="example-synth",
+            expected_repo="synth-vault",
+            expected_repo_node_id="R_vault_cas_001",
+            require_private=True,
+            require_exact_cas=True,
+            for_production=False,
+        ),
+        now=_T0,
+        run_id="run_safe_002",
+        expected_base_commit_sha=_BASE_SHA,
+    )
+    assert rep.status == "initialized"
+    assert rep.revision == 0
+    assert frozenset(rep.file_paths) == ALLOWED_VAULT_WRITE_PATHS
+    assert _SECRET_CANARY not in repr(rep)
+    assert transport.graphql_calls == 1
+    assert transport.rest_patch_calls == 0
+    assert rep.revision_id == _C1_SHA
