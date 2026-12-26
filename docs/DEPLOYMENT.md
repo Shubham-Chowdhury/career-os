@@ -95,9 +95,9 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 
 ## 5. Owner Read-Only Private Vault Qualification Checklist (`T-801` / `OQ-08` — Pending)
 
-1. Confirm `Foundation CI #130` passes on `main`.
-2. Complete `OQ-08` billing verification (`$0` GitHub Actions spending limit and unlinked Gemini billing) and record evidence.
+1. Confirm `Foundation CI #131` passes on `main`.
+2. Note `OQ-08` GitHub `$0` Actions budget & paid-usage block was verified on `2026-12-26` (recheck before production activation; Gemini and external service cost qualification remain pending).
 3. Configure private `career-vault` repository variables `CAREEROS_VAULT_EXPECTED_OWNER` and `CAREEROS_VAULT_EXPECTED_NODE_ID` (never store in public `career-os`).
-4. Review `docs/templates/career-vault-bootstrap.yml` (pinned to `014db66a1d7c399d1206bfb1052e977760915b20`, `contents: read`, `workflow_dispatch` only) before manually installing/running it in private `career-vault`.
-5. Run with exact confirmation `CONFIRM_READONLY_BOOTSTRAP_QUALIFICATION` and verify sanitized JSON output (`mutated: false`, `read_only_enforced: true`, `production_publishing_enabled: false`).
+4. Copy `docs/templates/career-vault-bootstrap.yml` to private `career-vault` and pin `CAREEROS_APP_SHA` in the private copy to the independently verified `CI #131` commit SHA (`contents: read`, `workflow_dispatch` only; never use `main` or `HEAD`).
+5. Run with exact confirmation `CONFIRM_READONLY_BOOTSTRAP_QUALIFICATION` and verify sanitized JSON output (`mutated: false`, `read_only_enforced: true`, `production_publishing_enabled: false`, `production_scheduling_enabled: false`).
 6. Keep production vault mutation, portfolio publication, and automated scheduling disabled until separate Phase 8 write-bootstrap authorization (`T-801` remains **NOT COMPLETE**).

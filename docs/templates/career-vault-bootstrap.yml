@@ -1,7 +1,9 @@
 # Reviewable Private Vault Read-Only Bootstrap Qualification Template
 # (NOT an active public workflow; NOT a runtime state initialization workflow).
 # Intended destination: private `career-vault/.github/workflows/vault-bootstrap-qualify.yml`
-# ONLY after Phase 8 owner authorization and billing verification (`OQ-08`).
+# ONLY after Phase 8 owner authorization, `Foundation CI #131` passing on `main`,
+# billing recheck (`OQ-08`), and replacing `CAREEROS_APP_SHA` in the private copy with
+# the independently verified corrective 40-char lowercase hex commit SHA.
 #
 # Built-in `GITHUB_TOKEN` evaluation:
 # - `GITHUB_TOKEN` in private `career-vault` is scoped strictly to `career-vault`.
@@ -34,7 +36,7 @@ jobs:
     permissions:
       contents: read
     env:
-      CAREEROS_APP_SHA: "014db66a1d7c399d1206bfb1052e977760915b20"
+      CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"
       EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}
       EXPECTED_VAULT_NODE_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_NODE_ID }}
       CONFIRM_TOKEN: ${{ inputs.confirm_qualification }}

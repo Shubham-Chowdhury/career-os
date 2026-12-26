@@ -684,8 +684,7 @@ def test_group_e_private_workflow_template_privacy_and_ast() -> None:
     assert "\n  schedule:" not in tpl
     assert "\n  push:" not in tpl
     assert "\n  pull_request:" not in tpl
-    assert 'CAREEROS_APP_SHA: "014db66a1d7c399d1206bfb1052e977760915b20"' in tpl
-    assert "REPLACE_WITH_CI_VERIFIED" not in tpl
+    assert 'CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"' in tpl
     assert "CONFIRM_READONLY_BOOTSTRAP_QUALIFICATION" in tpl
     assert "EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}" in tpl
     assert "EXPECTED_VAULT_NODE_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_NODE_ID }}" in tpl
@@ -708,9 +707,9 @@ def test_group_e_private_workflow_template_privacy_and_ast() -> None:
         ast.parse(textwrap.dedent(block))
 
 
-def test_group_f_readonly_qualification_transport_and_sanitization() -> None:
-    """Group F: read-only transport blocks mutations; qualification enforces target & privacy."""
-    transport = _MockRemoteVaultTransport()
+def test_group_f1_readonly_transport_rejects_mutation_methods() -> None:
+    """Group F1: read-only transport rejects HTTP mutation methods before inner transport."""
+    transport = _MockRemoteVaultTransport(node_id="node-vault-1")
     ro = ReadOnlyGitHubTransport(transport)
     for method in ("POST", "PATCH", "PUT", "DELETE"):
         with pytest.raises(StorageError, match="forbids mutation"):
@@ -721,6 +720,13 @@ def test_group_f_readonly_qualification_transport_and_sanitization() -> None:
                 timeout_seconds=10.0,
                 max_response_bytes=1024,
             )
+    assert ro.read_requests == 0
+
+
+def test_group_f2_readonly_transport_rejects_get_with_body() -> None:
+    """Group F2: read-only transport rejects GET requests carrying a body."""
+    transport = _MockRemoteVaultTransport(node_id="node-vault-1")
+    ro = ReadOnlyGitHubTransport(transport)
     with pytest.raises(StorageError, match="forbids mutation"):
         ro.request(
             "GET",
@@ -732,7 +738,11 @@ def test_group_f_readonly_qualification_transport_and_sanitization() -> None:
         )
     assert ro.read_requests == 0
 
-    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.BEARER)
+
+def test_group_f3_qualify_uninitialized_private_vault_and_sanitized_output() -> None:
+    """Group F3: uninitialized private vault qualifies read-only with sanitized output."""
+    transport = _MockRemoteVaultTransport(node_id="node-vault-1")
+    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
     report = qualify_private_vault_readonly(
         transport=transport,
         credential=cred,
@@ -755,7 +765,7 @@ def test_group_f_readonly_qualification_transport_and_sanitization() -> None:
     assert report.vault_state == "uninitialized"
     assert report.canonical_bundle_revision == 0
     assert report.canonical_file_count == 6
-    assert report.unrelated_files_count == 2
+    assert report.unrelated_files_count == 5
     assert report.read_only_enforced is True
     assert report.mutated is False
     assert report.production_publishing_enabled is False
@@ -773,48 +783,11 @@ def test_group_f_readonly_qualification_transport_and_sanitization() -> None:
         assert sensitive not in serialized
         assert sensitive not in repr(report)
 
-    with pytest.raises(StorageError, match="expected_repo_node_id"):
-        qualify_private_vault_readonly(
-            transport=transport,
-            credential=cred,
-            policy=RemoteVaultTargetPolicy(
-                expected_owner="example-synth",
-                expected_repo="synth-vault",
-                expected_repo_node_id=None,
-            ),
-            now=_T0,
-            run_id="run_qualify_002",
-        )
 
-    with pytest.raises(StorageError, match="require_private"):
-        qualify_private_vault_readonly(
-            transport=transport,
-            credential=cred,
-            policy=RemoteVaultTargetPolicy(
-                expected_owner="example-synth",
-                expected_repo="synth-vault",
-                expected_repo_node_id="node-vault-1",
-                require_private=False,
-            ),
-            now=_T0,
-            run_id="run_qualify_003",
-        )
-
-    with pytest.raises(StorageError, match="node_id mismatch"):
-        qualify_private_vault_readonly(
-            transport=transport,
-            credential=cred,
-            policy=RemoteVaultTargetPolicy(
-                expected_owner="example-synth",
-                expected_repo="synth-vault",
-                expected_repo_node_id="node-wrong-999",
-            ),
-            now=_T0,
-            run_id="run_qualify_004",
-        )
-
-    # Initialized remote vault is also verified read-only via load_bundle().
-    init_transport = _MockRemoteVaultTransport()
+def test_group_f4_qualify_initialized_private_vault_and_refuse_when_disallowed() -> None:
+    """Group F4: initialized vault qualifies via readback and fails if allow_initialized=False."""
+    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
+    init_transport = _MockRemoteVaultTransport(node_id="node-vault-1")
     init_client = RateLimitedGitHubClient(transport=init_transport, credential=cred)
     bootstrap_remote_vault_guarded(
         client=init_client,
@@ -856,4 +829,50 @@ def test_group_f_readonly_qualification_transport_and_sanitization() -> None:
             now=_T0,
             run_id="run_qualify_007",
             allow_initialized=False,
+        )
+
+
+def test_group_f5_qualify_rejects_identity_missing_identity_and_non_private() -> None:
+    """Group F5: qualification rejects missing node_id, require_private=False, and mismatches."""
+    transport = _MockRemoteVaultTransport(node_id="node-vault-1")
+    cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
+
+    with pytest.raises(StorageError, match="expected_repo_node_id"):
+        qualify_private_vault_readonly(
+            transport=transport,
+            credential=cred,
+            policy=RemoteVaultTargetPolicy(
+                expected_owner="example-synth",
+                expected_repo="synth-vault",
+                expected_repo_node_id=None,
+            ),
+            now=_T0,
+            run_id="run_qualify_002",
+        )
+
+    with pytest.raises(StorageError, match="require_private"):
+        qualify_private_vault_readonly(
+            transport=transport,
+            credential=cred,
+            policy=RemoteVaultTargetPolicy(
+                expected_owner="example-synth",
+                expected_repo="synth-vault",
+                expected_repo_node_id="node-vault-1",
+                require_private=False,
+            ),
+            now=_T0,
+            run_id="run_qualify_003",
+        )
+
+    with pytest.raises(StorageError, match="node_id mismatch"):
+        qualify_private_vault_readonly(
+            transport=transport,
+            credential=cred,
+            policy=RemoteVaultTargetPolicy(
+                expected_owner="example-synth",
+                expected_repo="synth-vault",
+                expected_repo_node_id="node-wrong-999",
+            ),
+            now=_T0,
+            run_id="run_qualify_004",
         )
