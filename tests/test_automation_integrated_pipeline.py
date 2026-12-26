@@ -858,10 +858,13 @@ def test_group_a_b_c_first_not_due_due_preview_and_partial_execution() -> None:
         collector=_failing_collector(),
     )
     assert partial.status == "failed"
-    assert partial.action == PipelineAction.FAILED
+    assert partial.action == PipelineAction.CONTINUATION_REQUIRED
     assert partial.reconciliation_complete is False
     assert partial.checkpoint_advanced is False
+    assert partial.summary["pending_continuation"] is True
+    assert partial.summary["complete_inventory"] is False
     bundle_after_part, _ = storage.load_bundle()
+    assert bundle_after_part.continuation is not None
     assert bundle_after_part.checkpoint.last_successful_full_reconciliation == _T0
 
     no_col = execute_coordinated_pipeline(
