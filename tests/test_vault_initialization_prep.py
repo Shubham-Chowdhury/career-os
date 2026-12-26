@@ -732,7 +732,7 @@ def test_group_e1c_qualify_rejects_corrupt_canonical_manifest() -> None:
     cred = GitHubTokenCredential(token=_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP)
     corrupt_t = _PrepExactCasTransport(corrupt_state=True)
     corrupt_t.seed_initialized()
-    with pytest.raises(KnowledgeValidationError, match="Invalid JSON"):
+    with pytest.raises(KnowledgeValidationError, match="Corrupt JSON"):
         qualify_private_vault_readonly(
             transport=corrupt_t,
             credential=cred,
