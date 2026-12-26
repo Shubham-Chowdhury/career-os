@@ -31,6 +31,7 @@ from careeros.errors import (
 from careeros.git_oid import is_valid_git_oid
 from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.models.common import StrictBaseModel
+from careeros.vault.cas import RemoteTreeEntry, parse_remote_tree_entries
 from careeros.vault.github_store import GitHubVaultStorage
 from careeros.vault.models import (
     ALLOWED_VAULT_WRITE_PATHS,
@@ -45,9 +46,7 @@ from careeros.vault.store import (
 )
 
 _RUN_ID_RE: Final[re.Pattern[str]] = re.compile(r"^run_[a-zA-Z0-9_-]{3,64}$")
-_ALLOWED_TREE_TYPES: Final[frozenset[str]] = frozenset({"blob", "tree"})
 _ALLOWED_REGULAR_FILE_MODES: Final[frozenset[str]] = frozenset({"100644", "100755"})
-_ALLOWED_TREE_MODES: Final[frozenset[str]] = frozenset({"100644", "100755", "040000", "120000"})
 
 
 class VaultBootstrapReport(StrictBaseModel):
@@ -75,15 +74,6 @@ class RemoteVaultTargetPolicy(StrictBaseModel):
     require_exact_cas: StrictBool = True
     allow_simulated_rest_mutation: StrictBool = False
     for_production: StrictBool = True
-
-
-class RemoteTreeEntry(StrictBaseModel):
-    """Validated GitHub recursive tree entry used for exact preservation checks."""
-
-    path: NonEmptyStr = Field(max_length=512)
-    entry_type: Literal["blob", "tree"]
-    mode: NonEmptyStr = Field(max_length=16)
-    sha: NonEmptyStr = Field(max_length=64)
 
 
 class RemoteVaultPreflightResult(StrictBaseModel):
@@ -237,46 +227,6 @@ def _api_url(api_host: str, path: str, query: dict[str, str] | None = None) -> s
     return base
 
 
-def _is_safe_tree_path(path: str) -> bool:
-    if not path or path != path.strip():
-        return False
-    if "\x00" in path or "\\" in path or path.startswith("/") or "//" in path:
-        return False
-    return all(part not in {"", ".", ".."} for part in path.split("/"))
-
-
-def _parse_remote_tree_entries(raw_tree: list[object]) -> dict[str, RemoteTreeEntry]:
-    entries: dict[str, RemoteTreeEntry] = {}
-    for item in raw_tree:
-        if not isinstance(item, dict):
-            raise GitHubResponseError("Remote tree entry must be a JSON object.")
-        path = item.get("path")
-        entry_type = item.get("type")
-        mode = item.get("mode")
-        sha = item.get("sha")
-        if (
-            not isinstance(path, str)
-            or not _is_safe_tree_path(path)
-            or not isinstance(entry_type, str)
-            or entry_type not in _ALLOWED_TREE_TYPES
-            or not isinstance(mode, str)
-            or mode not in _ALLOWED_TREE_MODES
-            or not isinstance(sha, str)
-            or not is_valid_git_oid(sha)
-        ):
-            raise GitHubResponseError("Remote tree entry failed path/type/mode/OID validation.")
-        if path in entries:
-            raise StorageError(f"Duplicate path rejected in remote tree: '{path}'.")
-        validated_type: Literal["blob", "tree"] = "blob" if entry_type == "blob" else "tree"
-        entries[path] = RemoteTreeEntry(
-            path=path,
-            entry_type=validated_type,
-            mode=mode,
-            sha=sha,
-        )
-    return entries
-
-
 def verify_remote_vault_repository(
     client: RateLimitedGitHubClient,
     *,
@@ -349,7 +299,7 @@ def verify_remote_vault_repository(
     if tree_obj.get("truncated") is True:
         raise StorageError("Remote vault tree response was truncated; refusing unsafe write.")
 
-    entries = _parse_remote_tree_entries(tree_obj["tree"])
+    entries = parse_remote_tree_entries(tree_obj["tree"])
     managed_files: set[str] = set()
     unrelated: dict[str, RemoteTreeEntry] = {}
 
@@ -407,12 +357,7 @@ def bootstrap_remote_vault_guarded(
             "Production remote vault bootstrap is disabled until Phase 8 qualification.",
             code="PRODUCTION_VAULT_BOOTSTRAP_DISABLED",
         )
-    if policy.require_exact_cas:
-        raise StorageError(
-            "GitHubVaultStorage REST ref PATCH lacks exact beforeOid CAS; "
-            "require_exact_cas=True blocks live mutation until GraphQL updateRefs is integrated."
-        )
-    if not policy.allow_simulated_rest_mutation:
+    if not policy.require_exact_cas and not policy.allow_simulated_rest_mutation:
         raise StorageError(
             "Remote REST vault mutation is simulation-only and requires "
             "allow_simulated_rest_mutation=True."
@@ -432,6 +377,9 @@ def bootstrap_remote_vault_guarded(
         repo=policy.expected_repo,
         branch=policy.expected_branch,
         api_host=api_host,
+        exact_cas=policy.require_exact_cas,
+        expected_repo_node_id=policy.expected_repo_node_id,
+        for_production=False,
     )
     if preflight.vault_state == "initialized":
         existing_bundle, existing_handle = storage.load_bundle()

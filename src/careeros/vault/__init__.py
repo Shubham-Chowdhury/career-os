@@ -1,7 +1,6 @@
 """Career Vault storage contracts, GitHub adapter, SQLite index, and orchestrator."""
 
 from careeros.vault.bootstrap import (
-    RemoteTreeEntry,
     RemoteVaultPreflightResult,
     RemoteVaultTargetPolicy,
     VaultBootstrapReport,
@@ -9,6 +8,12 @@ from careeros.vault.bootstrap import (
     bootstrap_remote_vault_guarded,
     build_canonical_initial_bundle,
     verify_remote_vault_repository,
+)
+from careeros.vault.cas import (
+    GitHubExactCasMutationInput,
+    RemoteTreeEntry,
+    VaultAmbiguousWriteError,
+    execute_graphql_exact_cas_ref_update,
 )
 from careeros.vault.github_store import GitHubVaultStorage
 from careeros.vault.materializer import materialize_collection_into_knowledge
@@ -42,15 +47,18 @@ __all__ = [
     "EphemeralSQLiteIndex",
     "ExecutionStateRecord",
     "FileVaultStorage",
+    "GitHubExactCasMutationInput",
     "GitHubVaultStorage",
     "InMemoryVaultStorage",
     "RemoteTreeEntry",
     "RemoteVaultPreflightResult",
     "RemoteVaultTargetPolicy",
+    "VaultAmbiguousWriteError",
     "VaultBootstrapReport",
     "bootstrap_local_vault",
     "bootstrap_remote_vault_guarded",
     "build_canonical_initial_bundle",
+    "execute_graphql_exact_cas_ref_update",
     "materialize_collection_into_knowledge",
     "VAULT_CERTIFICATES_RAW_PREFIX",
     "VAULT_PATH_CHECKPOINT",
