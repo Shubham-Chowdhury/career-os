@@ -31,6 +31,7 @@ from careeros.automation.models import (
     PipelineMode,
     PipelineRequest,
 )
+from careeros.automation.pipeline import run_integrated_synthetic_pipeline
 from careeros.certificates.integration import process_certificate_file
 from careeros.certificates.models import (
     CertificateDocumentFormat,
@@ -254,6 +255,28 @@ def _build_parser() -> argparse.ArgumentParser:
         "demo",
         help="Run a synthetic end-to-end pipeline demo (zero live production writes).",
     )
+    auto_int = auto_sub.add_parser(
+        "integrated-demo",
+        help=(
+            "Run genuine synthetic vault reconciliation, CV/portfolio generation, "
+            "core QA, and release/rollback lifecycle (zero live production writes)."
+        ),
+    )
+    auto_int.add_argument(
+        "--run-id",
+        default=None,
+        help="Explicit unique run identifier (must match ^run_[a-zA-Z0-9_-]{3,64}$).",
+    )
+    auto_int.add_argument(
+        "--work-dir",
+        default=None,
+        help="Optional temporary directory for file-backed vault and rendered CV artifacts.",
+    )
+    auto_int.add_argument(
+        "--render-cv",
+        action="store_true",
+        help="Render genuine PDF and DOCX bytes using installed Typst/LibreOffice tools.",
+    )
     auto_eval = auto_sub.add_parser(
         "evaluate",
         help="Evaluate pipeline eligibility and permitted action without executing mutations.",
@@ -316,6 +339,17 @@ def _handle_automation(args: argparse.Namespace) -> tuple[str, int]:
     if args.automation_command == "demo":
         report = run_synthetic_pipeline_demo()
         return report.model_dump_json(indent=2), 0
+    if args.automation_command == "integrated-demo":
+        resolved_run_id = args.run_id if args.run_id is not None else "run_int_cli_001"
+        if not resolved_run_id.startswith("run_"):
+            raise InputValidationError("run_id must start with 'run_'.")
+        work_dir = Path(args.work_dir) if args.work_dir else None
+        report = run_integrated_synthetic_pipeline(
+            run_id=resolved_run_id,
+            work_dir=work_dir,
+            render_cv_artifacts=bool(args.render_cv),
+        )
+        return report.model_dump_json(indent=2), 0 if report.status == "completed" else 2
     if args.automation_command != "evaluate":
         raise InputValidationError("Unsupported automation subcommand.")
     try:

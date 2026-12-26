@@ -13,8 +13,14 @@ from careeros.automation.models import (
     PipelineRequest,
     build_github_run_id,
 )
+from careeros.automation.pipeline import (
+    IntegratedPipelineEvidence,
+    execute_coordinated_pipeline,
+    run_integrated_synthetic_pipeline,
+)
 
 __all__ = [
+    "IntegratedPipelineEvidence",
     "PipelineAction",
     "PipelineEligibility",
     "PipelineExecutionReport",
@@ -22,6 +28,8 @@ __all__ = [
     "PipelineRequest",
     "build_github_run_id",
     "evaluate_pipeline_eligibility",
+    "execute_coordinated_pipeline",
+    "run_integrated_synthetic_pipeline",
     "run_synthetic_pipeline_demo",
     "select_permitted_action",
 ]

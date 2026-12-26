@@ -392,6 +392,35 @@ jobs:
           assert ad["summary"]["live_production_modified"] is False, ad
           '
           rm -f /tmp/auto_eval.json /tmp/auto_demo.json
+          mkdir -p /tmp/auto_int_work
+          careeros automation integrated-demo \
+            --run-id "run_ci_int_smoke_001" \
+            --work-dir /tmp/auto_int_work \
+            --render-cv > /tmp/auto_int_demo.json
+          python -c '
+          import json
+          aid = json.load(open("/tmp/auto_int_demo.json", encoding="utf-8"))
+          assert aid["status"] == "completed", aid
+          assert aid["evidence_classification"] == "synthetic", aid
+          assert aid["production_publishing_enabled"] is False, aid
+          s = aid["summary"]
+          assert s["collection_executed"] is True, s
+          assert s["reconciliation_complete"] is True, s
+          assert s["checkpoint_advanced"] is True, s
+          assert s["candidate_generated"] is True, s
+          assert s["cv_rendered"] is True, s
+          assert s["core_qa_executed"] is True, s
+          assert s["core_qa_release_ready"] is False, s
+          assert s["browser_qa_executed"] is False, s
+          assert s["browser_qa_status"] == "not_run", s
+          assert s["approved_candidate_verified"] is True, s
+          assert s["synthetic_publication_completed"] is True, s
+          assert s["synthetic_rollback_verified"] is True, s
+          assert s["prior_verified_release_restored"] is True, s
+          assert s["distinct_forward_commit"] is True, s
+          assert s["live_production_modified"] is False, s
+          '
+          rm -rf /tmp/auto_int_work /tmp/auto_int_demo.json
           careeros check-due \
             --now "2026-12-17T02:00:00Z" \
             --last-reconciled "2026-12-07T02:00:00Z" \

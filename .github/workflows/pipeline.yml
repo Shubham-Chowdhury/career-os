@@ -137,29 +137,43 @@ jobs:
           python -m pip install --require-hashes --no-deps -r requirements-ci.lock
           python -m pip install --no-build-isolation --no-deps .
 
-      - name: Run synthetic demo only (does not execute live approve/publish/rollback)
+      - name: Run synthetic integrated pipeline verification (no live production writes)
         env:
           PIPELINE_MODE: ${{ needs.eligibility.outputs.mode }}
           PIPELINE_RUN_ID: ${{ needs.eligibility.outputs.run_id }}
         run: |
-          careeros automation demo > /tmp/pipeline_demo.json
+          mkdir -p /tmp/pipeline_int_work
+          careeros automation integrated-demo \
+            --run-id "${PIPELINE_RUN_ID}" \
+            --work-dir /tmp/pipeline_int_work > /tmp/pipeline_demo.json
           python -c '
           import json, os
           data = json.load(open("/tmp/pipeline_demo.json", encoding="utf-8"))
           assert data["status"] == "completed", data
+          assert data["run_id"] == os.environ["PIPELINE_RUN_ID"], data
           assert data["evidence_classification"] == "synthetic", data
           assert data["production_publishing_enabled"] is False, data
-          assert data["reconciliation_complete"] is False, data
-          assert data["summary"]["synthetic_demo"] is True, data
-          assert data["summary"]["qa_gates_actually_executed"] is False, data
-          assert data["summary"]["full_reconciliation_cycle_executed"] is False, data
-          assert data["summary"]["restored_state"] == "RESTORED", data
-          assert data["summary"]["distinct_forward_commit"] is True, data
-          assert data["summary"]["live_production_modified"] is False, data
+          assert data["reconciliation_complete"] is True, data
+          s = data["summary"]
+          assert s["collection_executed"] is True, s
+          assert s["checkpoint_advanced"] is True, s
+          assert s["candidate_generated"] is True, s
+          assert s["core_qa_executed"] is True, s
+          assert s["core_qa_release_ready"] is False, s
+          assert s["browser_qa_executed"] is False, s
+          assert s["browser_qa_status"] == "not_run", s
+          assert s["approved_candidate_verified"] is True, s
+          assert s["synthetic_publication_completed"] is True, s
+          assert s["synthetic_rollback_verified"] is True, s
+          assert s["prior_verified_release_restored"] is True, s
+          assert s["distinct_forward_commit"] is True, s
+          assert s["restored_state"] == "RESTORED", s
+          assert s["live_production_modified"] is False, s
           print(json.dumps({
-              "executed_mode": "synthetic_demo",
+              "executed_mode": "integrated_synthetic_demo",
               "selected_mode": os.environ["PIPELINE_MODE"],
               "pipeline_run_id": os.environ["PIPELINE_RUN_ID"],
               "report": data,
           }, indent=2))
           '
+          rm -rf /tmp/pipeline_int_work /tmp/pipeline_demo.json

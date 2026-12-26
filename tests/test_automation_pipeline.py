@@ -805,7 +805,10 @@ def test_pipeline_workflow_security_and_cost_controls() -> None:
         "needs.eligibility.outputs.status == 'eligible' && "
         "needs.eligibility.outputs.expensive == 'true'"
     ) in text
-    assert '"executed_mode": "synthetic_demo"' in text
-    assert 'assert data["reconciliation_complete"] is False' in text
+    assert '"executed_mode": "integrated_synthetic_demo"' in text
+    assert 'assert data["reconciliation_complete"] is True' in text
+    assert 'assert data["run_id"] == os.environ["PIPELINE_RUN_ID"]' in text
+    assert 'assert s["core_qa_release_ready"] is False' in text
+    assert 'assert s["browser_qa_status"] == "not_run"' in text
     # No untrusted direct interpolation of inputs.* into shell run blocks
     assert "run: |\n          ${{ inputs." not in text
