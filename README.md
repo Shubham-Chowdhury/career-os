@@ -67,6 +67,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full module boundaries and 
 | **Portfolio Integration** | Content-only discovery & patching with zero visual design drift | Content adapter contracts |
 | **QA Engine (`MOD-07`)** | Privacy/PII scan, hallucination grounding, artifact & Playwright checks | Pytest, Playwright (`browser_qa/`) |
 | **Release Orchestrator** | Atomic state machine, preview verification, authenticated publish & rollback | GitHub Actions, HTTP verifier |
+| **Pipeline Integration** | Authoritative vault -> CV render -> portfolio -> `CV_RELEASE` core QA handoff (`automation/candidate.py`) | Pending browser QA & `016-D` |
 
 ---
 
