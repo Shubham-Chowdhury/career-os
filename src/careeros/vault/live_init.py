@@ -10,10 +10,12 @@ Production live initialization remains disabled by default (`allow_live_executio
 
 from __future__ import annotations
 
+import json
 import os
 import urllib.parse
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Final, Literal
 
 from pydantic import Field, StrictBool, StrictInt
@@ -50,6 +52,7 @@ from careeros.vault.store import _manifest_digest
 
 LIVE_VAULT_INIT_CONFIRMATION: Final[str] = "CONFIRM_LIVE_CAREER_VAULT_INIT_PLAN"
 _ACTIVE_RUN_STATUSES: Final[frozenset[str]] = frozenset({"queued", "in_progress"})
+_MAX_GITHUB_EVENT_BYTES: Final[int] = 65_536
 
 
 class LiveVaultInitPolicy(StrictBaseModel):
@@ -58,6 +61,7 @@ class LiveVaultInitPolicy(StrictBaseModel):
     expected_owner: NonEmptyStr = Field(max_length=128)
     expected_owner_account_id: StrictInt = Field(gt=0)
     expected_repo: NonEmptyStr = Field(max_length=128)
+    expected_repo_id: StrictInt | None = Field(default=None, gt=0)
     expected_repo_node_id: NonEmptyStr = Field(max_length=128)
     expected_branch: NonEmptyStr = Field(default="main", max_length=128)
     expected_workflow_path: NonEmptyStr = Field(
@@ -71,6 +75,41 @@ class LiveVaultInitPolicy(StrictBaseModel):
     allow_live_execution: StrictBool = False
 
 
+class GitHubExecutionContext(StrictBaseModel):
+    """Typed execution context from the active GitHub-hosted workflow runner."""
+
+    github_actions: Literal[True] = True
+    runner_environment: Literal["github-hosted"] = "github-hosted"
+    event_name: Literal["workflow_dispatch"] = "workflow_dispatch"
+    event_path: NonEmptyStr = Field(max_length=512)
+    run_id: StrictInt = Field(gt=0)
+    run_attempt: Literal[1] = 1
+    actor: NonEmptyStr = Field(max_length=128)
+    actor_id: StrictInt = Field(gt=0)
+    triggering_actor: NonEmptyStr = Field(max_length=128)
+    repository: NonEmptyStr = Field(max_length=256)
+    repository_id: StrictInt = Field(gt=0)
+    repository_owner_id: StrictInt = Field(gt=0)
+    ref: NonEmptyStr = Field(max_length=256)
+    sha: NonEmptyStr = Field(max_length=64)
+    workflow_ref: NonEmptyStr = Field(max_length=512)
+    workflow_sha: NonEmptyStr = Field(max_length=64)
+
+
+class WorkflowDispatchEventInputs(StrictBaseModel):
+    """Validated manual workflow_dispatch inputs from the GitHub event payload."""
+
+    confirm_live_init: NonEmptyStr = Field(max_length=128)
+    approved_plan_digest: Sha256Digest
+    approved_base_head_sha: NonEmptyStr = Field(max_length=64)
+    fixed_init_timestamp: NonEmptyStr = Field(max_length=64)
+    fixed_init_run_id: NonEmptyStr = Field(max_length=128)
+    cost_recheck_attested: Literal["true", "false"]
+    approval_issued_at: NonEmptyStr = Field(max_length=64)
+    approval_expires_at: NonEmptyStr = Field(max_length=64)
+    expected_workflow_sha: NonEmptyStr = Field(max_length=64)
+
+
 class PlatformWorkflowRunEvidence(StrictBaseModel):
     """Authoritative GitHub Actions run & repository evidence (fetched read-only)."""
 
@@ -80,8 +119,11 @@ class PlatformWorkflowRunEvidence(StrictBaseModel):
     workflow_path: NonEmptyStr = Field(max_length=256)
     workflow_head_sha: NonEmptyStr = Field(max_length=64)
     actor_login: NonEmptyStr = Field(max_length=128)
+    actor_account_id: StrictInt = Field(gt=0)
     triggering_actor_login: NonEmptyStr = Field(max_length=128)
+    triggering_actor_account_id: StrictInt = Field(gt=0)
     owner_account_id: StrictInt = Field(gt=0)
+    repository_id: StrictInt = Field(gt=0)
     repo_node_id: NonEmptyStr = Field(max_length=128)
     target_branch: NonEmptyStr = Field(max_length=128)
     head_sha: NonEmptyStr = Field(max_length=64)
@@ -95,6 +137,9 @@ class OwnerLiveInitApproval(StrictBaseModel):
     approved_plan_digest: Sha256Digest
     approved_base_head_sha: NonEmptyStr = Field(max_length=64)
     approved_careeros_app_sha: NonEmptyStr = Field(max_length=64)
+    approved_run_id: StrictInt | None = Field(default=None, gt=0)
+    approved_run_attempt: Literal[1] | None = None
+    approved_workflow_sha: NonEmptyStr | None = Field(default=None, max_length=64)
     confirmation_token: NonEmptyStr = Field(max_length=128)
     cost_recheck_verified: StrictBool = False
     issued_at: UtcDatetime
@@ -149,6 +194,8 @@ def fetch_platform_workflow_run_evidence(
     if repo_obj.get("private") is not True:
         raise GitHubResponseError("GitHub repository payload must confirm private visibility.")
 
+    repo_id = repo_obj.get("id")
+    repo_name = repo_obj.get("name")
     owner_obj = repo_obj.get("owner")
     owner_id = owner_obj.get("id") if isinstance(owner_obj, dict) else None
     repo_owner_login = owner_obj.get("login") if isinstance(owner_obj, dict) else None
@@ -156,7 +203,9 @@ def fetch_platform_workflow_run_evidence(
     actor_obj = run_obj.get("actor")
     trig_obj = run_obj.get("triggering_actor")
     actor_login = actor_obj.get("login") if isinstance(actor_obj, dict) else None
+    actor_id = actor_obj.get("id") if isinstance(actor_obj, dict) else None
     trig_login = trig_obj.get("login") if isinstance(trig_obj, dict) else None
+    trig_id = trig_obj.get("id") if isinstance(trig_obj, dict) else None
 
     returned_run_id = run_obj.get("id")
     run_attempt = run_obj.get("run_attempt")
@@ -165,10 +214,21 @@ def fetch_platform_workflow_run_evidence(
     head_sha = run_obj.get("head_sha")
     head_branch = run_obj.get("head_branch")
     status = run_obj.get("status")
+    run_repo_obj = run_obj.get("repository")
+    if isinstance(run_repo_obj, dict):
+        run_repo_id = run_repo_obj.get("id")
+        if isinstance(run_repo_id, bool) or run_repo_id != repo_id:
+            raise GitHubResponseError("GitHub workflow-run repository ID mismatch.")
 
     if (
-        isinstance(owner_id, bool)
+        isinstance(repo_id, bool)
+        or not isinstance(repo_id, int)
+        or repo_id < 1
+        or not isinstance(repo_name, str)
+        or repo_name.lower() != repo.lower()
+        or isinstance(owner_id, bool)
         or not isinstance(owner_id, int)
+        or owner_id < 1
         or not isinstance(repo_owner_login, str)
         or repo_owner_login.lower() != owner.lower()
         or not isinstance(node_id, str)
@@ -181,7 +241,13 @@ def fetch_platform_workflow_run_evidence(
         or not isinstance(path, str)
         or not isinstance(head_sha, str)
         or not isinstance(actor_login, str)
+        or isinstance(actor_id, bool)
+        or not isinstance(actor_id, int)
+        or actor_id < 1
         or not isinstance(trig_login, str)
+        or isinstance(trig_id, bool)
+        or not isinstance(trig_id, int)
+        or trig_id < 1
         or not isinstance(head_branch, str)
         or not isinstance(status, str)
     ):
@@ -194,13 +260,186 @@ def fetch_platform_workflow_run_evidence(
         workflow_path=path,
         workflow_head_sha=head_sha,
         actor_login=actor_login,
+        actor_account_id=actor_id,
         triggering_actor_login=trig_login,
+        triggering_actor_account_id=trig_id,
         owner_account_id=owner_id,
+        repository_id=repo_id,
         repo_node_id=node_id,
         target_branch=head_branch,
         head_sha=head_sha,
         status=status,
     )
+
+
+def normalize_workflow_path_from_ref(workflow_ref: str, repository: str) -> str:
+    """Extract and validate exact workflow path from GITHUB_WORKFLOW_REF."""
+    prefix = f"{repository}/"
+    if not workflow_ref.startswith(prefix) or "@" not in workflow_ref:
+        raise ReleaseError(
+            "GITHUB_WORKFLOW_REF does not match active repository workflow path.",
+            code="WORKFLOW_PATH_MISMATCH",
+        )
+    remainder = workflow_ref[len(prefix) :]
+    wf_path, _ref_part = remainder.split("@", 1)
+    if not wf_path or wf_path.startswith("/") or ".." in wf_path.split("/"):
+        raise ReleaseError(
+            "GITHUB_WORKFLOW_REF contains invalid workflow path.",
+            code="WORKFLOW_PATH_MISMATCH",
+        )
+    return wf_path
+
+
+def extract_github_execution_context(environ: Mapping[str, str]) -> GitHubExecutionContext:
+    """Build and strictly validate GitHub Actions execution context from environment."""
+    if environ.get("GITHUB_ACTIONS", "").strip() != "true":
+        raise ReleaseError(
+            "Live vault initialization requires GitHub Actions execution context.",
+            code="INVALID_EXECUTION_CONTEXT",
+        )
+    if environ.get("RUNNER_ENVIRONMENT", "").strip() != "github-hosted":
+        raise ReleaseError(
+            "Live vault initialization requires github-hosted runner execution.",
+            code="NON_HOSTED_RUNNER_FORBIDDEN",
+        )
+    if environ.get("GITHUB_EVENT_NAME", "").strip() != "workflow_dispatch":
+        raise ReleaseError(
+            "Live vault initialization requires manual workflow_dispatch event.",
+            code="UNEXPECTED_TRIGGER_TYPE",
+        )
+    raw_attempt = environ.get("GITHUB_RUN_ATTEMPT", "").strip()
+    if raw_attempt != "1":
+        raise ReleaseError(
+            "Workflow re-run attempts are forbidden for live vault initialization.",
+            code="RERUN_NOT_ALLOWED",
+        )
+
+    def _pos_int(key: str, code: str) -> int:
+        raw = environ.get(key, "").strip()
+        if not raw.isdigit() or int(raw) < 1:
+            raise ReleaseError(f"Invalid or missing {key}.", code=code)
+        return int(raw)
+
+    run_id = _pos_int("GITHUB_RUN_ID", "INVALID_RUN_ID")
+    actor_id = _pos_int("GITHUB_ACTOR_ID", "OWNER_ACCOUNT_ID_MISMATCH")
+    repo_id = _pos_int("GITHUB_REPOSITORY_ID", "REPO_ID_MISMATCH")
+    owner_id = _pos_int("GITHUB_REPOSITORY_OWNER_ID", "OWNER_ACCOUNT_ID_MISMATCH")
+
+    sha = environ.get("GITHUB_SHA", "").strip()
+    wf_sha = environ.get("GITHUB_WORKFLOW_SHA", "").strip()
+    if not is_valid_git_oid(sha):
+        raise ReleaseError("GITHUB_SHA must be a 40-char Git OID.", code="PLATFORM_HEAD_MISMATCH")
+    if not is_valid_git_oid(wf_sha):
+        raise ReleaseError(
+            "GITHUB_WORKFLOW_SHA must be a 40-char Git OID.",
+            code="WORKFLOW_REVISION_MISMATCH",
+        )
+
+    event_path = environ.get("GITHUB_EVENT_PATH", "").strip()
+    actor = environ.get("GITHUB_ACTOR", "").strip()
+    trig_actor = environ.get("GITHUB_TRIGGERING_ACTOR", "").strip()
+    repository = environ.get("GITHUB_REPOSITORY", "").strip()
+    ref = environ.get("GITHUB_REF", "").strip()
+    workflow_ref = environ.get("GITHUB_WORKFLOW_REF", "").strip()
+    if not all((event_path, actor, trig_actor, repository, ref, workflow_ref)):
+        raise ReleaseError(
+            "Missing required GitHub execution context variables.",
+            code="INVALID_EXECUTION_CONTEXT",
+        )
+
+    return GitHubExecutionContext(
+        event_path=event_path,
+        run_id=run_id,
+        actor=actor,
+        actor_id=actor_id,
+        triggering_actor=trig_actor,
+        repository=repository,
+        repository_id=repo_id,
+        repository_owner_id=owner_id,
+        ref=ref,
+        sha=sha,
+        workflow_ref=workflow_ref,
+        workflow_sha=wf_sha,
+    )
+
+
+def read_workflow_dispatch_event_inputs(
+    event_path: str,
+    *,
+    expected_repo: str,
+    expected_repo_id: int,
+    expected_owner_id: int,
+    expected_sender_login: str,
+    expected_sender_id: int,
+) -> WorkflowDispatchEventInputs:
+    """Read and validate manual workflow_dispatch inputs from bounded GitHub event JSON."""
+    path = Path(event_path)
+    if not path.exists() or path.is_symlink() or not path.is_file():
+        raise ReleaseError(
+            "Missing or invalid GitHub workflow event payload path.",
+            code="INVALID_WORKFLOW_EVENT_PAYLOAD",
+        )
+    raw_bytes = path.read_bytes()
+    if len(raw_bytes) > _MAX_GITHUB_EVENT_BYTES:
+        raise ReleaseError(
+            "GitHub workflow event payload exceeds maximum permitted size.",
+            code="INVALID_WORKFLOW_EVENT_PAYLOAD",
+        )
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReleaseError(
+            "Corrupt GitHub workflow event JSON payload.",
+            code="INVALID_WORKFLOW_EVENT_PAYLOAD",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise ReleaseError(
+            "GitHub workflow event payload must be a JSON object.",
+            code="INVALID_WORKFLOW_EVENT_PAYLOAD",
+        )
+
+    repo_obj = payload.get("repository")
+    sender_obj = payload.get("sender")
+    inputs_obj = payload.get("inputs")
+    if (
+        not isinstance(repo_obj, dict)
+        or not isinstance(sender_obj, dict)
+        or not isinstance(inputs_obj, dict)
+    ):
+        raise ReleaseError(
+            "GitHub workflow event payload missing repository, sender, or inputs.",
+            code="INVALID_WORKFLOW_EVENT_PAYLOAD",
+        )
+    ev_repo_name = repo_obj.get("full_name")
+    ev_repo_id = repo_obj.get("id")
+    ev_owner = repo_obj.get("owner")
+    ev_owner_id = ev_owner.get("id") if isinstance(ev_owner, dict) else None
+    ev_sender_login = sender_obj.get("login")
+    ev_sender_id = sender_obj.get("id")
+    if (
+        not isinstance(ev_repo_name, str)
+        or ev_repo_name.lower() != expected_repo.lower()
+        or isinstance(ev_repo_id, bool)
+        or ev_repo_id != expected_repo_id
+        or isinstance(ev_owner_id, bool)
+        or ev_owner_id != expected_owner_id
+        or not isinstance(ev_sender_login, str)
+        or ev_sender_login.lower() != expected_sender_login.lower()
+        or isinstance(ev_sender_id, bool)
+        or ev_sender_id != expected_sender_id
+    ):
+        raise ReleaseError(
+            "GitHub workflow event repository or sender identity mismatch.",
+            code="DISPATCH_EVENT_IDENTITY_MISMATCH",
+        )
+
+    try:
+        return WorkflowDispatchEventInputs.model_validate(inputs_obj)
+    except Exception as exc:
+        raise ReleaseError(
+            "GitHub workflow_dispatch inputs failed strict schema validation.",
+            code="INVALID_WORKFLOW_EVENT_PAYLOAD",
+        ) from exc
 
 
 def verify_live_vault_init_authorization(
@@ -210,6 +449,7 @@ def verify_live_vault_init_authorization(
     approval: OwnerLiveInitApproval | None,
     platform_evidence: PlatformWorkflowRunEvidence | None,
     verified_now: datetime,
+    execution_context: GitHubExecutionContext | None = None,
     max_lifetime_seconds: int = MAX_VAULT_INIT_LIFETIME_SECONDS,
     max_clock_skew_seconds: int = DEFAULT_VAULT_INIT_CLOCK_SKEW_SECONDS,
 ) -> None:
@@ -337,10 +577,21 @@ def verify_live_vault_init_authorization(
             "Workflow actor does not match authorized repository owner.",
             code="UNAUTHORIZED_ACTOR",
         )
-    if platform_evidence.owner_account_id != policy.expected_owner_account_id:
+    if (
+        platform_evidence.owner_account_id != policy.expected_owner_account_id
+        or platform_evidence.actor_account_id != policy.expected_owner_account_id
+        or platform_evidence.triggering_actor_account_id != policy.expected_owner_account_id
+    ):
         raise ReleaseError(
-            "Repository owner account ID mismatch.",
+            "Repository owner, actor, or triggering actor account ID mismatch.",
             code="OWNER_ACCOUNT_ID_MISMATCH",
+        )
+    if policy.expected_repo_id is not None and (
+        platform_evidence.repository_id != policy.expected_repo_id
+    ):
+        raise ReleaseError(
+            "Repository numeric ID mismatch.",
+            code="REPO_ID_MISMATCH",
         )
     if platform_evidence.repo_node_id != policy.expected_repo_node_id:
         raise ReleaseError(
@@ -355,6 +606,89 @@ def verify_live_vault_init_authorization(
             "Platform branch or HEAD contradicts reviewed initialization plan.",
             code="PLATFORM_HEAD_MISMATCH",
         )
+    if (
+        approval.approved_run_id is not None
+        and approval.approved_run_id != platform_evidence.run_id
+    ):
+        raise ReleaseError(
+            "Owner approval is bound to a different workflow run ID.",
+            code="APPROVAL_RUN_MISMATCH",
+        )
+    if (
+        approval.approved_run_attempt is not None
+        and approval.approved_run_attempt != platform_evidence.run_attempt
+    ):
+        raise ReleaseError(
+            "Owner approval is bound to a different workflow run attempt.",
+            code="RERUN_NOT_ALLOWED",
+        )
+    if (
+        approval.approved_workflow_sha is not None
+        and approval.approved_workflow_sha != policy.expected_workflow_sha
+    ):
+        raise ReleaseError(
+            "Owner approval workflow SHA does not match trusted workflow revision.",
+            code="WORKFLOW_REVISION_MISMATCH",
+        )
+
+    if execution_context is not None:
+        if execution_context.run_id != platform_evidence.run_id:
+            raise ReleaseError(
+                "Active workflow run ID does not match fetched platform evidence.",
+                code="EXECUTION_CONTEXT_RUN_MISMATCH",
+            )
+        if execution_context.repository.lower() != (
+            f"{policy.expected_owner}/{policy.expected_repo}".lower()
+        ):
+            raise ReleaseError(
+                "Active workflow repository does not match expected target.",
+                code="UNAUTHORIZED_ACTOR",
+            )
+        if (
+            execution_context.actor.lower() != policy.expected_owner.lower()
+            or execution_context.triggering_actor.lower() != policy.expected_owner.lower()
+        ):
+            raise ReleaseError(
+                "Active workflow actor does not match authorized owner.",
+                code="UNAUTHORIZED_ACTOR",
+            )
+        if (
+            execution_context.actor_id != policy.expected_owner_account_id
+            or execution_context.repository_owner_id != policy.expected_owner_account_id
+        ):
+            raise ReleaseError(
+                "Active workflow actor or owner numeric ID mismatch.",
+                code="OWNER_ACCOUNT_ID_MISMATCH",
+            )
+        if execution_context.repository_id != platform_evidence.repository_id:
+            raise ReleaseError(
+                "Active workflow repository ID does not match platform repository ID.",
+                code="REPO_ID_MISMATCH",
+            )
+        if execution_context.ref != f"refs/heads/{policy.expected_branch}":
+            raise ReleaseError(
+                "Active workflow ref does not match expected target branch.",
+                code="PLATFORM_HEAD_MISMATCH",
+            )
+        if execution_context.sha != plan.expected_head_sha:
+            raise ReleaseError(
+                "Active workflow commit SHA does not match reviewed base HEAD.",
+                code="PLATFORM_HEAD_MISMATCH",
+            )
+        ctx_wf_path = normalize_workflow_path_from_ref(
+            execution_context.workflow_ref,
+            execution_context.repository,
+        )
+        if ctx_wf_path != policy.expected_workflow_path:
+            raise ReleaseError(
+                "Active workflow ref path does not match approved workflow path.",
+                code="WORKFLOW_PATH_MISMATCH",
+            )
+        if execution_context.workflow_sha != policy.expected_workflow_sha:
+            raise ReleaseError(
+                "Active workflow revision does not match trusted workflow SHA.",
+                code="WORKFLOW_REVISION_MISMATCH",
+            )
 
 
 def execute_live_vault_initialization(
@@ -366,6 +700,7 @@ def execute_live_vault_initialization(
     approval: OwnerLiveInitApproval | None,
     run_id: int,
     now_fn: Callable[[], datetime],
+    execution_context: GitHubExecutionContext | None = None,
     api_host: str = DEFAULT_GITHUB_API_HOST,
 ) -> LiveVaultInitializationResult:
     """Execute one-time live vault initialization (disabled by default until activation)."""
@@ -429,6 +764,7 @@ def execute_live_vault_initialization(
         approval=approval,
         platform_evidence=platform_evidence,
         verified_now=now_fn(),
+        execution_context=execution_context,
     )
 
     # STEP C & STEP D — Single-commit preparation + GraphQL exact-CAS updateRefs (zero retries)
@@ -686,12 +1022,21 @@ def run_live_init_execute_from_env(
             "EXPECTED_VAULT_OWNER_ACCOUNT_ID must be a positive integer.",
             code="OWNER_ACCOUNT_ID_MISMATCH",
         )
-    raw_run_id = env.get("GITHUB_RUN_ID_VAL", "").strip()
-    if not raw_run_id.isdigit() or int(raw_run_id) < 1:
-        raise ReleaseError("GITHUB_RUN_ID_VAL must be a positive integer.", code="INVALID_RUN_ID")
+    raw_repo_id = env.get("EXPECTED_VAULT_REPO_ID", "").strip()
+    if not raw_repo_id.isdigit() or int(raw_repo_id) < 1:
+        raise ReleaseError(
+            "EXPECTED_VAULT_REPO_ID must be a positive integer.",
+            code="REPO_ID_MISMATCH",
+        )
+    exec_ctx = extract_github_execution_context(env)
 
     app_sha = env.get("CAREEROS_APP_SHA", "").strip()
-    workflow_sha = env.get("EXPECTED_WORKFLOW_SHA", "").strip()
+    trusted_workflow_sha = env.get("TRUSTED_EXPECTED_WORKFLOW_SHA", "").strip()
+    if not is_valid_git_oid(trusted_workflow_sha):
+        raise ReleaseError(
+            "TRUSTED_EXPECTED_WORKFLOW_SHA must be a 40-char Git OID.",
+            code="INVALID_WORKFLOW_REVISION",
+        )
     workflow_path = (
         env.get("EXPECTED_WORKFLOW_PATH", ".github/workflows/vault-live-initialize.yml").strip()
         or ".github/workflows/vault-live-initialize.yml"
@@ -718,14 +1063,39 @@ def run_live_init_execute_from_env(
     if not token:
         raise ReleaseError("Missing GH_TOKEN.", code="MISSING_GITHUB_TOKEN")
 
+    event_inputs = read_workflow_dispatch_event_inputs(
+        exec_ctx.event_path,
+        expected_repo=f"{expected_owner}/{repo}",
+        expected_repo_id=int(raw_repo_id),
+        expected_owner_id=int(raw_owner_id),
+        expected_sender_login=expected_owner,
+        expected_sender_id=int(raw_owner_id),
+    )
+    if (
+        event_inputs.confirm_live_init != env.get("CONFIRM_LIVE_INIT", "").strip()
+        or event_inputs.approved_plan_digest != approved_plan_digest
+        or event_inputs.approved_base_head_sha != approved_head
+        or event_inputs.fixed_init_timestamp != env.get("FIXED_INIT_TIMESTAMP", "").strip()
+        or event_inputs.fixed_init_run_id != fixed_run_id
+        or event_inputs.cost_recheck_attested != env.get("COST_RECHECK_ATTESTED", "").strip()
+        or event_inputs.approval_issued_at != env.get("APPROVAL_ISSUED_AT", "").strip()
+        or event_inputs.approval_expires_at != env.get("APPROVAL_EXPIRES_AT", "").strip()
+        or event_inputs.expected_workflow_sha != trusted_workflow_sha
+    ):
+        raise ReleaseError(
+            "Workflow dispatch event inputs contradict execution environment parameters.",
+            code="DISPATCH_EVENT_INPUT_MISMATCH",
+        )
+
     policy = LiveVaultInitPolicy(
         expected_owner=expected_owner,
         expected_owner_account_id=int(raw_owner_id),
         expected_repo=repo,
+        expected_repo_id=int(raw_repo_id),
         expected_repo_node_id=node_id,
         expected_branch=env.get("EXPECTED_VAULT_BRANCH", "main").strip() or "main",
         expected_workflow_path=workflow_path,
-        expected_workflow_sha=workflow_sha,
+        expected_workflow_sha=trusted_workflow_sha,
         expected_careeros_app_sha=app_sha,
         allow_live_execution=True,
     )
@@ -743,12 +1113,15 @@ def run_live_init_execute_from_env(
         api_host=api_host,
     )
     approval = OwnerLiveInitApproval(
-        approval_id=env.get("APPROVAL_ID", f"appr_gh_run_{raw_run_id}").strip(),
-        approved_plan_digest=approved_plan_digest,
-        approved_base_head_sha=approved_head,
+        approval_id=env.get("APPROVAL_ID", f"appr_gh_run_{exec_ctx.run_id}").strip(),
+        approved_plan_digest=event_inputs.approved_plan_digest,
+        approved_base_head_sha=event_inputs.approved_base_head_sha,
         approved_careeros_app_sha=app_sha,
-        confirmation_token=env.get("CONFIRM_LIVE_INIT", "").strip(),
-        cost_recheck_verified=env.get("COST_RECHECK_ATTESTED", "").strip() == "true",
+        approved_run_id=exec_ctx.run_id,
+        approved_run_attempt=exec_ctx.run_attempt,
+        approved_workflow_sha=event_inputs.expected_workflow_sha,
+        confirmation_token=event_inputs.confirm_live_init,
+        cost_recheck_verified=event_inputs.cost_recheck_attested == "true",
         issued_at=issued_at,
         expires_at=expires_at,
         evidence_classification="production",
@@ -759,7 +1132,8 @@ def run_live_init_execute_from_env(
         policy=policy,
         plan=plan,
         approval=approval,
-        run_id=int(raw_run_id),
+        run_id=exec_ctx.run_id,
         now_fn=(lambda: datetime.now(UTC)) if now_fn is None else now_fn,
+        execution_context=exec_ctx,
         api_host=api_host,
     )

@@ -162,9 +162,10 @@ jobs:
       CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"
       EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}
       EXPECTED_VAULT_OWNER_ACCOUNT_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER_ACCOUNT_ID }}
+      EXPECTED_VAULT_REPO_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_REPO_ID }}
       EXPECTED_VAULT_NODE_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_NODE_ID }}
       EXPECTED_WORKFLOW_PATH: ".github/workflows/vault-live-initialize.yml"
-      EXPECTED_WORKFLOW_SHA: ${{ inputs.expected_workflow_sha }}
+      TRUSTED_EXPECTED_WORKFLOW_SHA: ${{ vars.CAREEROS_VAULT_EXPECTED_WORKFLOW_SHA }}
       CONFIRM_LIVE_INIT: ${{ inputs.confirm_live_init }}
       APPROVED_PLAN_DIGEST: ${{ inputs.approved_plan_digest }}
       APPROVED_BASE_HEAD_SHA: ${{ inputs.approved_base_head_sha }}
@@ -211,7 +212,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_REPO: ${{ github.repository }}
-          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
         run: |
           python - << 'PYEOF'
           from careeros.vault.live_init import run_live_init_execute_from_env

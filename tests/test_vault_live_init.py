@@ -34,11 +34,15 @@ from careeros.vault.bootstrap import (
 from careeros.vault.github_store import GitHubVaultStorage
 from careeros.vault.live_init import (
     LIVE_VAULT_INIT_CONFIRMATION,
+    GitHubExecutionContext,
     LiveVaultInitializationResult,
     LiveVaultInitPolicy,
     OwnerLiveInitApproval,
     execute_live_vault_initialization,
+    extract_github_execution_context,
     fetch_platform_workflow_run_evidence,
+    normalize_workflow_path_from_ref,
+    read_workflow_dispatch_event_inputs,
     reconstruct_and_verify_frozen_plan,
     run_live_init_execute_from_env,
     run_live_init_prepare_from_env,
@@ -75,6 +79,7 @@ class _MockLiveGitHubTransport:
         owner: str = "example-owner",
         owner_id: int = 4242,
         repo: str = "synth-private-vault",
+        repo_id: int = 9898,
         node_id: str = "R_live_vault_001",
         head_sha: str = _BASE_SHA,
         run_attempt: int = 1,
@@ -82,11 +87,15 @@ class _MockLiveGitHubTransport:
         workflow_path: str = ".github/workflows/vault-live-initialize.yml",
         workflow_head_sha: str = _WF_SHA,
         actor_login: str = "example-owner",
+        actor_id: int = 4242,
         trig_login: str = "example-owner",
+        trig_id: int = 4242,
         run_status: str = "in_progress",
         returned_run_id: int = 101,
         is_private: bool = True,
         omit_triggering_actor: bool = False,
+        bool_actor_id: bool = False,
+        bool_repo_id: bool = False,
         graphql_mode: str = "ok",
         readback_fail: bool = False,
         contradictory_readback: bool = False,
@@ -96,6 +105,7 @@ class _MockLiveGitHubTransport:
         self._owner = owner
         self._owner_id = owner_id
         self._repo = repo
+        self._repo_id = repo_id
         self._node_id = node_id
         self.head_sha = head_sha
         self._run_attempt = run_attempt
@@ -103,11 +113,15 @@ class _MockLiveGitHubTransport:
         self._workflow_path = workflow_path
         self._workflow_head_sha = workflow_head_sha
         self._actor_login = actor_login
+        self._actor_id = actor_id
         self._trig_login = trig_login
+        self._trig_id = trig_id
         self._run_status = run_status
         self._returned_run_id = returned_run_id
         self._is_private = is_private
         self._omit_triggering_actor = omit_triggering_actor
+        self._bool_actor_id = bool_actor_id
+        self._bool_repo_id = bool_repo_id
         self._graphql_mode = graphql_mode
         self._readback_fail = readback_fail
         self._contradictory_readback = contradictory_readback
@@ -155,10 +169,12 @@ class _MockLiveGitHubTransport:
             self.rest_patch_calls += 1
 
         if method == "GET" and url.endswith(f"/repos/{self._owner}/{self._repo}"):
+            repo_id_val: int | bool = True if self._bool_repo_id else self._repo_id
             return CollectorHttpResponse(
                 status_code=200,
                 body=json.dumps(
                     {
+                        "id": repo_id_val,
                         "name": self._repo,
                         "owner": {"login": self._owner, "id": self._owner_id},
                         "node_id": self._node_id,
@@ -172,6 +188,7 @@ class _MockLiveGitHubTransport:
                 return CollectorHttpResponse(status_code=200, body=b"[]")
             if self._bad_run_payload:
                 return CollectorHttpResponse(status_code=200, body=b"{}")
+            actor_id_val: int | bool = True if self._bool_actor_id else self._actor_id
             run_payload: dict[str, object] = {
                 "id": self._returned_run_id,
                 "run_attempt": self._run_attempt,
@@ -180,10 +197,14 @@ class _MockLiveGitHubTransport:
                 "head_sha": self._workflow_head_sha,
                 "head_branch": "main",
                 "status": self._run_status,
-                "actor": {"login": self._actor_login},
+                "repository": {"id": self._repo_id},
+                "actor": {"login": self._actor_login, "id": actor_id_val},
             }
             if not self._omit_triggering_actor:
-                run_payload["triggering_actor"] = {"login": self._trig_login}
+                run_payload["triggering_actor"] = {
+                    "login": self._trig_login,
+                    "id": self._trig_id,
+                }
             return CollectorHttpResponse(
                 status_code=200,
                 body=json.dumps(run_payload).encode("utf-8"),
@@ -279,6 +300,7 @@ def _live_policy(*, allow_live_execution: bool = False) -> LiveVaultInitPolicy:
         expected_owner="example-owner",
         expected_owner_account_id=4242,
         expected_repo="synth-private-vault",
+        expected_repo_id=9898,
         expected_repo_node_id="R_live_vault_001",
         expected_branch="main",
         expected_workflow_path=".github/workflows/vault-live-initialize.yml",
@@ -967,7 +989,49 @@ def test_group_h_4_platform_evidence_rejects_missing_triggering_actor_and_run_id
         )
 
 
-def _workflow_env(plan: VaultInitializationPlan) -> dict[str, str]:
+def _write_dispatch_event(
+    tmp_path: Path,
+    plan: VaultInitializationPlan,
+    *,
+    overrides: Mapping[str, str] | None = None,
+    repo_full_name: str = "example-owner/synth-private-vault",
+    repo_id: int = 9898,
+    owner_id: int = 4242,
+    sender_login: str = "example-owner",
+    sender_id: int = 4242,
+) -> Path:
+    inputs: dict[str, str] = {
+        "confirm_live_init": LIVE_VAULT_INIT_CONFIRMATION,
+        "approved_plan_digest": plan.plan_digest,
+        "approved_base_head_sha": plan.expected_head_sha,
+        "fixed_init_timestamp": plan.initialization_now.isoformat(),
+        "fixed_init_run_id": plan.initialization_run_id,
+        "cost_recheck_attested": "true",
+        "approval_issued_at": _T0.isoformat(),
+        "approval_expires_at": (_T0 + timedelta(minutes=15)).isoformat(),
+        "expected_workflow_sha": _WF_SHA,
+    }
+    if overrides:
+        inputs.update(overrides)
+    event_file = tmp_path / "dispatch_event.json"
+    event_file.write_text(
+        json.dumps(
+            {
+                "repository": {
+                    "full_name": repo_full_name,
+                    "id": repo_id,
+                    "owner": {"id": owner_id},
+                },
+                "sender": {"login": sender_login, "id": sender_id},
+                "inputs": inputs,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return event_file
+
+
+def _workflow_env(plan: VaultInitializationPlan, event_path: Path | None = None) -> dict[str, str]:
     return {
         "LIVE_VAULT_INIT_ENABLED": "true",
         "PRODUCTION_PUBLISHING_ENABLED": "false",
@@ -975,9 +1039,10 @@ def _workflow_env(plan: VaultInitializationPlan) -> dict[str, str]:
         "TARGET_REPO": "example-owner/synth-private-vault",
         "EXPECTED_VAULT_OWNER": "example-owner",
         "EXPECTED_VAULT_OWNER_ACCOUNT_ID": "4242",
+        "EXPECTED_VAULT_REPO_ID": "9898",
         "EXPECTED_VAULT_NODE_ID": "R_live_vault_001",
         "EXPECTED_WORKFLOW_PATH": ".github/workflows/vault-live-initialize.yml",
-        "EXPECTED_WORKFLOW_SHA": _WF_SHA,
+        "TRUSTED_EXPECTED_WORKFLOW_SHA": _WF_SHA,
         "CAREEROS_APP_SHA": _APP_SHA,
         "CONFIRM_LIVE_INIT": LIVE_VAULT_INIT_CONFIRMATION,
         "APPROVED_PLAN_DIGEST": plan.plan_digest,
@@ -987,8 +1052,26 @@ def _workflow_env(plan: VaultInitializationPlan) -> dict[str, str]:
         "COST_RECHECK_ATTESTED": "true",
         "APPROVAL_ISSUED_AT": _T0.isoformat(),
         "APPROVAL_EXPIRES_AT": (_T0 + timedelta(minutes=15)).isoformat(),
-        "GITHUB_RUN_ID_VAL": "101",
         "GH_TOKEN": _SECRET_CANARY,
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_EVENT_PATH": str(event_path) if event_path is not None else "",
+        "GITHUB_RUN_ID": "101",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_ACTOR": "example-owner",
+        "GITHUB_ACTOR_ID": "4242",
+        "GITHUB_TRIGGERING_ACTOR": "example-owner",
+        "GITHUB_REPOSITORY": "example-owner/synth-private-vault",
+        "GITHUB_REPOSITORY_ID": "9898",
+        "GITHUB_REPOSITORY_OWNER_ID": "4242",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_SHA": _BASE_SHA,
+        "GITHUB_WORKFLOW_REF": (
+            "example-owner/synth-private-vault/.github/workflows/vault-live-initialize.yml"
+            "@refs/heads/main"
+        ),
+        "GITHUB_WORKFLOW_SHA": _WF_SHA,
     }
 
 
@@ -1015,17 +1098,17 @@ def test_group_h_5_workflow_prepare_from_env() -> None:
     assert exc_owner.value.code == "UNAUTHORIZED_ACTOR"
 
 
-def test_group_h_6_workflow_execute_lockouts_and_cost_attestation() -> None:
+def test_group_h_6_workflow_execute_lockouts_and_cost_attestation(tmp_path: Path) -> None:
     """Group H (6): workflow execute entry point enforces lockouts & cost attestation."""
     t_ok = _MockLiveGitHubTransport()
     plan = _prepare_plan(t_ok)
-    base_env = _workflow_env(plan)
+    event_ok = _write_dispatch_event(tmp_path, plan)
+    base_env = _workflow_env(plan, event_ok)
 
     for key, val, expected_code in (
         ("LIVE_VAULT_INIT_ENABLED", "false", "PRODUCTION_LIVE_VAULT_INIT_DISABLED"),
         ("PRODUCTION_PUBLISHING_ENABLED", "true", "PRODUCTION_PUBLISHING_MUST_REMAIN_DISABLED"),
         ("PRODUCTION_SCHEDULING_ENABLED", "true", "PRODUCTION_SCHEDULING_MUST_REMAIN_DISABLED"),
-        ("COST_RECHECK_ATTESTED", "false", "COST_READINESS_UNVERIFIED"),
     ):
         env = dict(base_env)
         env[key] = val
@@ -1036,14 +1119,30 @@ def test_group_h_6_workflow_execute_lockouts_and_cost_attestation() -> None:
                 now_fn=lambda: _T0 + timedelta(minutes=1),
             )
         assert exc.value.code == expected_code
+
+    event_no_cost = _write_dispatch_event(
+        tmp_path,
+        plan,
+        overrides={"cost_recheck_attested": "false"},
+    )
+    env_no_cost = _workflow_env(plan, event_no_cost)
+    env_no_cost["COST_RECHECK_ATTESTED"] = "false"
+    with pytest.raises(ReleaseError) as exc_cost:
+        run_live_init_execute_from_env(
+            env_no_cost,
+            transport=t_ok,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+    assert exc_cost.value.code == "COST_READINESS_UNVERIFIED"
     assert t_ok.write_methods == []
 
 
-def test_group_h_7_workflow_execute_end_to_end_mocked() -> None:
+def test_group_h_7_workflow_execute_end_to_end_mocked(tmp_path: Path) -> None:
     """Group H (7): workflow execute entry point runs full engine with mocked transport."""
     t_ok = _MockLiveGitHubTransport()
     plan = _prepare_plan(t_ok)
-    env = _workflow_env(plan)
+    event_file = _write_dispatch_event(tmp_path, plan)
+    env = _workflow_env(plan, event_file)
 
     res = run_live_init_execute_from_env(
         env,
@@ -1062,15 +1161,17 @@ def test_group_h_7_workflow_execute_end_to_end_mocked() -> None:
     assert t_ok.rest_patch_calls == 0
 
 
-def test_group_h_8_workflow_execute_invalid_env_inputs() -> None:
+def test_group_h_8_workflow_execute_invalid_env_inputs(tmp_path: Path) -> None:
     """Group H (8): workflow execute entry point rejects malformed env IDs & timestamps."""
     t_ok = _MockLiveGitHubTransport()
     plan = _prepare_plan(t_ok)
-    base_env = _workflow_env(plan)
+    event_file = _write_dispatch_event(tmp_path, plan)
+    base_env = _workflow_env(plan, event_file)
 
     for key, val, expected_code in (
         ("EXPECTED_VAULT_OWNER_ACCOUNT_ID", "0", "OWNER_ACCOUNT_ID_MISMATCH"),
-        ("GITHUB_RUN_ID_VAL", "abc", "INVALID_RUN_ID"),
+        ("EXPECTED_VAULT_REPO_ID", "0", "REPO_ID_MISMATCH"),
+        ("GITHUB_RUN_ID", "abc", "INVALID_RUN_ID"),
         ("FIXED_INIT_TIMESTAMP", "2026-12-27T02:00:00", "INVALID_VAULT_INIT_TIMESTAMP"),
         ("APPROVAL_EXPIRES_AT", "not-a-timestamp", "INVALID_VERIFICATION_CLOCK"),
     ):
@@ -1083,4 +1184,193 @@ def test_group_h_8_workflow_execute_invalid_env_inputs() -> None:
                 now_fn=lambda: _T0 + timedelta(minutes=1),
             )
         assert exc.value.code == expected_code
+    assert t_ok.write_methods == []
+
+
+def test_group_i_1_immutable_actor_and_repo_id_verification() -> None:
+    """Group I (1): matching login with wrong numeric ID or bool IDs fail closed."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    appr = _approval(plan)
+    policy = _live_policy(allow_live_execution=True)
+
+    for bad_transport, expected_code in (
+        (_MockLiveGitHubTransport(actor_id=9999), "OWNER_ACCOUNT_ID_MISMATCH"),
+        (_MockLiveGitHubTransport(trig_id=9999), "OWNER_ACCOUNT_ID_MISMATCH"),
+        (_MockLiveGitHubTransport(repo_id=7777), "REPO_ID_MISMATCH"),
+    ):
+        plat = fetch_platform_workflow_run_evidence(
+            transport=bad_transport,
+            credential=_cred(),
+            owner="example-owner",
+            repo="synth-private-vault",
+            run_id=101,
+        )
+        with pytest.raises(ReleaseError) as exc:
+            verify_live_vault_init_authorization(
+                policy=policy,
+                plan=plan,
+                approval=appr,
+                platform_evidence=plat,
+                verified_now=_T0 + timedelta(minutes=1),
+            )
+        assert exc.value.code == expected_code
+
+    for malformed in (
+        _MockLiveGitHubTransport(bool_actor_id=True),
+        _MockLiveGitHubTransport(bool_repo_id=True),
+    ):
+        with pytest.raises(GitHubResponseError):
+            fetch_platform_workflow_run_evidence(
+                transport=malformed,
+                credential=_cred(),
+                owner="example-owner",
+                repo="synth-private-vault",
+                run_id=101,
+            )
+
+
+def test_group_i_2_execution_context_extraction_and_cross_checks(tmp_path: Path) -> None:
+    """Group I (2): GitHubExecutionContext rejects non-hosted, reruns, and mismatches."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    appr = _approval(plan)
+    policy = _live_policy(allow_live_execution=True)
+    plat = fetch_platform_workflow_run_evidence(
+        transport=t_ok,
+        credential=_cred(),
+        owner="example-owner",
+        repo="synth-private-vault",
+        run_id=101,
+    )
+    event_file = _write_dispatch_event(tmp_path, plan)
+    base_env = _workflow_env(plan, event_file)
+    ctx_ok = extract_github_execution_context(base_env)
+    assert isinstance(ctx_ok, GitHubExecutionContext)
+
+    verify_live_vault_init_authorization(
+        policy=policy,
+        plan=plan,
+        approval=appr,
+        platform_evidence=plat,
+        verified_now=_T0 + timedelta(minutes=1),
+        execution_context=ctx_ok,
+    )
+
+    for key, val, expected_code in (
+        ("GITHUB_ACTIONS", "false", "INVALID_EXECUTION_CONTEXT"),
+        ("RUNNER_ENVIRONMENT", "self-hosted", "NON_HOSTED_RUNNER_FORBIDDEN"),
+        ("GITHUB_EVENT_NAME", "push", "UNEXPECTED_TRIGGER_TYPE"),
+        ("GITHUB_RUN_ATTEMPT", "2", "RERUN_NOT_ALLOWED"),
+        ("GITHUB_SHA", "main", "PLATFORM_HEAD_MISMATCH"),
+        ("GITHUB_WORKFLOW_SHA", "bad", "WORKFLOW_REVISION_MISMATCH"),
+        ("GITHUB_EVENT_PATH", "", "INVALID_EXECUTION_CONTEXT"),
+    ):
+        bad_env = dict(base_env)
+        bad_env[key] = val
+        with pytest.raises(ReleaseError) as exc:
+            extract_github_execution_context(bad_env)
+        assert exc.value.code == expected_code
+
+    for update, expected_code in (
+        ({"run_id": 999}, "EXECUTION_CONTEXT_RUN_MISMATCH"),
+        ({"repository": "other/repo"}, "UNAUTHORIZED_ACTOR"),
+        ({"actor": "stranger"}, "UNAUTHORIZED_ACTOR"),
+        ({"actor_id": 9999}, "OWNER_ACCOUNT_ID_MISMATCH"),
+        ({"repository_id": 1111}, "REPO_ID_MISMATCH"),
+        ({"ref": "refs/heads/other"}, "PLATFORM_HEAD_MISMATCH"),
+        ({"sha": _CONCURRENT_SHA}, "PLATFORM_HEAD_MISMATCH"),
+        (
+            {"workflow_ref": "example-owner/synth-private-vault/other.yml@refs/heads/main"},
+            "WORKFLOW_PATH_MISMATCH",
+        ),
+        ({"workflow_sha": "8" * 40}, "WORKFLOW_REVISION_MISMATCH"),
+    ):
+        with pytest.raises(ReleaseError) as exc_auth:
+            verify_live_vault_init_authorization(
+                policy=policy,
+                plan=plan,
+                approval=appr,
+                platform_evidence=plat,
+                verified_now=_T0 + timedelta(minutes=1),
+                execution_context=ctx_ok.model_copy(update=update),
+            )
+        assert exc_auth.value.code == expected_code
+
+    with pytest.raises(ReleaseError) as exc_norm:
+        normalize_workflow_path_from_ref("other/repo/.github/w.yml@main", "example-owner/vault")
+    assert exc_norm.value.code == "WORKFLOW_PATH_MISMATCH"
+
+
+def test_group_i_3_dispatch_event_binding_and_replay_isolation(tmp_path: Path) -> None:
+    """Group I (3): event payload validation, contradiction detection, and run-bound replay."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+
+    missing_path = tmp_path / "missing.json"
+    with pytest.raises(ReleaseError) as exc_miss:
+        read_workflow_dispatch_event_inputs(
+            str(missing_path),
+            expected_repo="example-owner/synth-private-vault",
+            expected_repo_id=9898,
+            expected_owner_id=4242,
+            expected_sender_login="example-owner",
+            expected_sender_id=4242,
+        )
+    assert exc_miss.value.code == "INVALID_WORKFLOW_EVENT_PAYLOAD"
+
+    oversized = tmp_path / "big.json"
+    oversized.write_bytes(b"{" + b" " * 70_000 + b"}")
+    with pytest.raises(ReleaseError) as exc_big:
+        read_workflow_dispatch_event_inputs(
+            str(oversized),
+            expected_repo="example-owner/synth-private-vault",
+            expected_repo_id=9898,
+            expected_owner_id=4242,
+            expected_sender_login="example-owner",
+            expected_sender_id=4242,
+        )
+    assert exc_big.value.code == "INVALID_WORKFLOW_EVENT_PAYLOAD"
+
+    bad_sender = _write_dispatch_event(tmp_path, plan, sender_id=9999)
+    with pytest.raises(ReleaseError) as exc_sender:
+        read_workflow_dispatch_event_inputs(
+            str(bad_sender),
+            expected_repo="example-owner/synth-private-vault",
+            expected_repo_id=9898,
+            expected_owner_id=4242,
+            expected_sender_login="example-owner",
+            expected_sender_id=4242,
+        )
+    assert exc_sender.value.code == "DISPATCH_EVENT_IDENTITY_MISMATCH"
+
+    ev_mismatch = _write_dispatch_event(
+        tmp_path,
+        plan,
+        overrides={"expected_workflow_sha": "8" * 40},
+    )
+    with pytest.raises(ReleaseError) as exc_contra:
+        run_live_init_execute_from_env(
+            _workflow_env(plan, ev_mismatch),
+            transport=t_ok,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+    assert exc_contra.value.code == "DISPATCH_EVENT_INPUT_MISMATCH"
+
+    plat = fetch_platform_workflow_run_evidence(
+        transport=t_ok,
+        credential=_cred(),
+        owner="example-owner",
+        repo="synth-private-vault",
+        run_id=101,
+    )
+    with pytest.raises(ReleaseError) as exc_run_bind:
+        verify_live_vault_init_authorization(
+            policy=_live_policy(allow_live_execution=True),
+            plan=plan,
+            approval=_approval(plan).model_copy(update={"approved_run_id": 999}),
+            platform_evidence=plat,
+            verified_now=_T0 + timedelta(minutes=1),
+        )
+    assert exc_run_bind.value.code == "APPROVAL_RUN_MISMATCH"
     assert t_ok.write_methods == []
