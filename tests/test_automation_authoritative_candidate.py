@@ -25,8 +25,9 @@ from careeros.cv.models import (
     CVAudience,
     CVGenerationRequest,
     CVGenerationResult,
+    CVValidationReport,
 )
-from careeros.cv.render_models import CVRenderResult
+from careeros.cv.render_models import CVRenderResult, RenderFormat
 from careeros.errors import ReleaseError
 from careeros.knowledge.enums import PublicationDestination
 from careeros.portfolio.models import (
@@ -34,6 +35,7 @@ from careeros.portfolio.models import (
     AdapterConfig,
     AdapterManifest,
     AdapterStatus,
+    CandidatePatchPlan,
     ChangePlan,
     PortfolioCompositionResult,
     PortfolioContent,
@@ -41,12 +43,23 @@ from careeros.portfolio.models import (
 from careeros.qa.models import (
     REQUIRED_BROWSER_GATE_IDS,
     REQUIRED_CORE_GATE_IDS,
+    QAGateResult,
     QAGateStatus,
+    QAReport,
     QAStatus,
+    compute_qa_report_digest,
     verify_trusted_qa_report,
 )
+from careeros.qa.portfolio import (
+    InventoryCompletenessProof,
+    InventoryFreshnessPolicy,
+    TrustedPortfolioContext,
+    run_inventory_completeness_gate,
+)
+from careeros.qa.privacy import derive_authorized_contacts
+from careeros.qa.service import QACandidateInput
 from careeros.vault.models import VaultStateBundle
-from careeros.vault.store import FileVaultStorage, InMemoryVaultStorage
+from careeros.vault.store import FileVaultStorage, InMemoryVaultStorage, VaultStorage
 
 _T0 = datetime(2026, 12, 26, 2, 0, tzinfo=UTC)
 _HEAD_SHA = "a" * 40
@@ -195,7 +208,7 @@ def test_group_e_incomplete_reconciliation_blocks_candidate(tmp_path: Path) -> N
     assert res.handoff is None
 
 
-def test_group_f_cv_generation_and_render_failures_blocked(
+def test_group_f_cv_generation_failure_blocked(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -208,6 +221,10 @@ def test_group_f_cv_generation_and_render_failures_blocked(
             status="blocked",
             audience=CVAudience.PUBLIC,
             destination=PublicationDestination.PUBLIC_CV,
+            validation=CVValidationReport(
+                valid=False,
+                errors=["forced_cv_gen_block"],
+            ),
             blockers=["forced_cv_gen_block"],
         )
 
@@ -224,7 +241,14 @@ def test_group_f_cv_generation_and_render_failures_blocked(
     assert res_gen.status == "blocked"
     assert "forced_cv_gen_block" in res_gen.blockers
 
-    monkeypatch.undo()
+
+def test_group_f_cv_render_failure_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import careeros.automation.candidate as cand_mod
+
+    storage, repo_dir = _setup_vault_and_repo(tmp_path)
 
     def _bad_render(*_args: object, **_kwargs: object) -> CVRenderResult:
         return CVRenderResult(
@@ -250,6 +274,87 @@ def test_group_f_cv_generation_and_render_failures_blocked(
     )
     assert res_rnd.status == "blocked"
     assert "forced_render_fail" in res_rnd.blockers
+
+
+def test_group_f_missing_report_and_byte_size_mismatch_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import careeros.automation.candidate as cand_mod
+
+    storage, repo_dir = _setup_vault_and_repo(tmp_path)
+    orig_render = cand_mod._render_pdf_and_docx
+
+    def _missing_docx_report(
+        *,
+        snapshot: VaultStateBundle,
+        cv_req: CVGenerationRequest,
+        cv_res_obj: object,
+        owner_contact_policy: ContactDisclosurePolicy,
+        eval_time: datetime,
+        out_dir: Path,
+    ) -> tuple[CVRenderResult, bytes | None, bytes | None]:
+        res, pdf, docx = orig_render(
+            snapshot=snapshot,
+            cv_req=cv_req,
+            cv_res_obj=cv_res_obj,
+            owner_contact_policy=owner_contact_policy,
+            eval_time=eval_time,
+            out_dir=out_dir,
+        )
+        pdf_only = [a for a in res.artifacts if a.format == RenderFormat.PDF]
+        return res.model_copy(update={"artifacts": pdf_only}), pdf, docx
+
+    monkeypatch.setattr(cand_mod, "_render_pdf_and_docx", _missing_docx_report)
+    res_rep = prepare_authoritative_candidate(
+        run_id="run_cand_f_rep",
+        vault_storage=storage,
+        collector=build_synthetic_authoritative_collector(_HEAD_SHA),
+        portfolio_repo_root=repo_dir,
+        owner_contact_policy=_POLICY,
+        now=_T0,
+        for_production=False,
+    )
+    assert res_rep.status == "blocked"
+    assert "cv_artifact_report_missing" in res_rep.blockers
+
+    def _bad_byte_size(
+        *,
+        snapshot: VaultStateBundle,
+        cv_req: CVGenerationRequest,
+        cv_res_obj: object,
+        owner_contact_policy: ContactDisclosurePolicy,
+        eval_time: datetime,
+        out_dir: Path,
+    ) -> tuple[CVRenderResult, bytes | None, bytes | None]:
+        res, pdf, docx = orig_render(
+            snapshot=snapshot,
+            cv_req=cv_req,
+            cv_res_obj=cv_res_obj,
+            owner_contact_policy=owner_contact_policy,
+            eval_time=eval_time,
+            out_dir=out_dir,
+        )
+        altered = [
+            a.model_copy(update={"byte_size": a.byte_size + 1})
+            if a.format == RenderFormat.PDF
+            else a
+            for a in res.artifacts
+        ]
+        return res.model_copy(update={"artifacts": altered}), pdf, docx
+
+    monkeypatch.setattr(cand_mod, "_render_pdf_and_docx", _bad_byte_size)
+    res_sz = prepare_authoritative_candidate(
+        run_id="run_cand_f_sz",
+        vault_storage=storage,
+        collector=build_synthetic_authoritative_collector(_HEAD_SHA),
+        portfolio_repo_root=repo_dir,
+        owner_contact_policy=_POLICY,
+        now=_T0,
+        for_production=False,
+    )
+    assert res_sz.status == "blocked"
+    assert "cv_artifact_byte_size_mismatch" in res_sz.blockers
 
 
 def test_group_f_missing_or_tampered_artifact_bytes_blocked(
@@ -401,6 +506,226 @@ def test_group_g_portfolio_composition_and_adapter_failures_blocked(
     )
     assert res_cp.status == "blocked"
     assert "forced_change_conflict" in res_cp.blockers
+
+    monkeypatch.undo()
+
+    def _bad_patch_plan(*_args: object, **_kwargs: object) -> CandidatePatchPlan:
+        sha = f"sha256:{'2' * 64}"
+        return CandidatePatchPlan(
+            status="blocked",
+            adapter_id=AdapterConfig().adapter_id,
+            source_revision=_PORTFOLIO_REV,
+            baseline_digest=sha,
+            ownership_policy_digest=sha,
+            plan_digest=sha,
+            candidate_id="cand_blk_01",
+            operations=[],
+            blockers=["forced_patch_block"],
+        )
+
+    monkeypatch.setattr(cand_mod, "plan_content_patch", _bad_patch_plan)
+    res_pp = prepare_authoritative_candidate(
+        run_id="run_cand_g_pp",
+        vault_storage=storage,
+        collector=build_synthetic_authoritative_collector(_HEAD_SHA),
+        portfolio_repo_root=repo_dir,
+        owner_contact_policy=_POLICY,
+        now=_T0,
+        for_production=False,
+    )
+    assert res_pp.status == "blocked"
+    assert "forced_patch_block" in res_pp.blockers
+
+
+def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import careeros.automation.candidate as cand_mod
+
+    storage, repo_dir = _setup_vault_and_repo(tmp_path)
+    orig_qa = cand_mod.run_core_qa
+
+    def _fail_qa(
+        candidate: QACandidateInput,
+        *,
+        owner_contact_policy: ContactDisclosurePolicy | None = None,
+        authoritative_storage: VaultStorage | None = None,
+        freshness_policy: InventoryFreshnessPolicy | None = None,
+        trusted_portfolio_context: TrustedPortfolioContext | None = None,
+        evaluated_at: datetime | None = None,
+    ) -> QAReport:
+        rep = orig_qa(
+            candidate,
+            owner_contact_policy=owner_contact_policy,
+            authoritative_storage=authoritative_storage,
+            freshness_policy=freshness_policy,
+            trusted_portfolio_context=trusted_portfolio_context,
+            evaluated_at=evaluated_at,
+        )
+        gates = [
+            QAGateResult(
+                gate_id=g.gate_id,
+                status=QAGateStatus.FAIL if g.gate_id == "qa_privacy_secret_scan" else g.status,
+                finding_codes=["forced_qa_fail"]
+                if g.gate_id == "qa_privacy_secret_scan"
+                else list(g.finding_codes),
+            )
+            for g in rep.gates
+        ]
+        dig = compute_qa_report_digest(
+            schema_version=rep.schema_version,
+            status=QAStatus.FAILED,
+            core_qa_passed=False,
+            release_ready=False,
+            evidence_classification=rep.evidence_classification,
+            bindings=rep.bindings,
+            gates=gates,
+        )
+        return rep.model_copy(
+            update={
+                "status": QAStatus.FAILED,
+                "core_qa_passed": False,
+                "gates": gates,
+                "report_digest": dig,
+            }
+        )
+
+    monkeypatch.setattr(cand_mod, "run_core_qa", _fail_qa)
+    res_fail = prepare_authoritative_candidate(
+        run_id="run_cand_h_fail",
+        vault_storage=storage,
+        collector=build_synthetic_authoritative_collector(_HEAD_SHA),
+        portfolio_repo_root=repo_dir,
+        owner_contact_policy=_POLICY,
+        now=_T0,
+        for_production=False,
+    )
+    assert res_fail.status == "blocked"
+    assert any("qa_privacy_secret_scan" in b for b in res_fail.blockers)
+
+    def _contradictory_ready(
+        candidate: QACandidateInput,
+        *,
+        owner_contact_policy: ContactDisclosurePolicy | None = None,
+        authoritative_storage: VaultStorage | None = None,
+        freshness_policy: InventoryFreshnessPolicy | None = None,
+        trusted_portfolio_context: TrustedPortfolioContext | None = None,
+        evaluated_at: datetime | None = None,
+    ) -> QAReport:
+        rep = orig_qa(
+            candidate,
+            owner_contact_policy=owner_contact_policy,
+            authoritative_storage=authoritative_storage,
+            freshness_policy=freshness_policy,
+            trusted_portfolio_context=trusted_portfolio_context,
+            evaluated_at=evaluated_at,
+        )
+        dig = compute_qa_report_digest(
+            schema_version=rep.schema_version,
+            status=rep.status,
+            core_qa_passed=rep.core_qa_passed,
+            release_ready=True,
+            evidence_classification=rep.evidence_classification,
+            bindings=rep.bindings,
+            gates=rep.gates,
+        )
+        return rep.model_copy(update={"release_ready": True, "report_digest": dig})
+
+    monkeypatch.setattr(cand_mod, "run_core_qa", _contradictory_ready)
+    res_rdy = prepare_authoritative_candidate(
+        run_id="run_cand_h_rdy",
+        vault_storage=storage,
+        collector=build_synthetic_authoritative_collector(_HEAD_SHA),
+        portfolio_repo_root=repo_dir,
+        owner_contact_policy=_POLICY,
+        now=_T0,
+        for_production=False,
+    )
+    assert res_rdy.status == "blocked"
+    assert "unexpected_core_qa_release_ready_state" in res_rdy.blockers
+
+    def _mismatched_binding(
+        candidate: QACandidateInput,
+        *,
+        owner_contact_policy: ContactDisclosurePolicy | None = None,
+        authoritative_storage: VaultStorage | None = None,
+        freshness_policy: InventoryFreshnessPolicy | None = None,
+        trusted_portfolio_context: TrustedPortfolioContext | None = None,
+        evaluated_at: datetime | None = None,
+    ) -> QAReport:
+        rep = orig_qa(
+            candidate,
+            owner_contact_policy=owner_contact_policy,
+            authoritative_storage=authoritative_storage,
+            freshness_policy=freshness_policy,
+            trusted_portfolio_context=trusted_portfolio_context,
+            evaluated_at=evaluated_at,
+        )
+        bad_bindings = rep.bindings.model_copy(update={"source_revision": "wrong_rev"})
+        dig = compute_qa_report_digest(
+            schema_version=rep.schema_version,
+            status=rep.status,
+            core_qa_passed=rep.core_qa_passed,
+            release_ready=rep.release_ready,
+            evidence_classification=rep.evidence_classification,
+            bindings=bad_bindings,
+            gates=rep.gates,
+        )
+        return rep.model_copy(update={"bindings": bad_bindings, "report_digest": dig})
+
+    monkeypatch.setattr(cand_mod, "run_core_qa", _mismatched_binding)
+    res_bnd = prepare_authoritative_candidate(
+        run_id="run_cand_h_bnd",
+        vault_storage=storage,
+        collector=build_synthetic_authoritative_collector(_HEAD_SHA),
+        portfolio_repo_root=repo_dir,
+        owner_contact_policy=_POLICY,
+        now=_T0,
+        for_production=False,
+    )
+    assert res_bnd.status == "blocked"
+    assert "handoff_binding_mismatch" in res_bnd.blockers
+
+
+def test_fix001_and_fix003_contact_phone_and_inventory_proof_controls() -> None:
+    initial = build_synthetic_initial_vault_bundle(now=_T0, run_id="run_ctrl_01")
+    snap = initial.knowledge
+
+    # FIX-001: phone disabled vs explicitly authorized phone with caller narrowing None
+    _, phones_off = derive_authorized_contacts(
+        snap,
+        destination=PublicationDestination.PUBLIC_CV,
+        owner_contact_policy=ContactDisclosurePolicy(include_phone=False),
+        caller_phones=None,
+    )
+    assert phones_off == set()
+    _, phones_on = derive_authorized_contacts(
+        snap,
+        destination=PublicationDestination.PUBLIC_CV,
+        owner_contact_policy=ContactDisclosurePolicy(include_phone=True),
+        caller_phones=None,
+    )
+    assert phones_on == {"+1-555-0199-CANARY"}
+
+    # FIX-003: missing proof and contradictory proof fail closed
+    miss = run_inventory_completeness_gate(None, expected_source_revision=_PORTFOLIO_REV)
+    assert miss.status == QAGateStatus.FAIL
+    assert "inventory_completeness_proof_missing" in miss.finding_codes
+
+    bad = run_inventory_completeness_gate(
+        InventoryCompletenessProof(
+            source_revision="wrong_rev",
+            complete=False,
+            status="partial",
+            collection_digest=None,
+        ),
+        expected_source_revision=_PORTFOLIO_REV,
+    )
+    assert bad.status == QAGateStatus.FAIL
+    assert "inventory_incomplete_partial" in bad.finding_codes
+    assert "inventory_collection_digest_missing" in bad.finding_codes
+    assert "inventory_source_revision_mismatch" in bad.finding_codes
 
 
 def test_group_i_j_fixture_demo_distinction_and_production_disabled(tmp_path: Path) -> None:

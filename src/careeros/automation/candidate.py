@@ -69,6 +69,7 @@ from careeros.qa.models import (
 )
 from careeros.qa.portfolio import (
     AuthoritativeInventoryEvidence,
+    InventoryCompletenessProof,
     InventoryFreshnessPolicy,
     PublicCVProvenance,
     TrustedPortfolioContext,
@@ -512,6 +513,16 @@ def prepare_authoritative_candidate(
     merged_bytes_sha = _sha256_bytes(merged_bytes)
 
     # 6. Execute real CV_RELEASE core QA with trusted orchestration contexts
+    inv_proof = InventoryCompletenessProof(
+        source_revision=portfolio_source_revision,
+        complete=summary.complete_inventory,
+        status=(
+            "complete"
+            if summary.complete_inventory and summary.status == "completed"
+            else "partial"
+        ),
+        collection_digest=rev_handle.manifest_digest,
+    )
     inv_evidence = AuthoritativeInventoryEvidence(
         bundle=bundle,
         revision_handle=rev_handle,
@@ -550,10 +561,11 @@ def prepare_authoritative_candidate(
         portfolio_current_content=current_content,
         public_cv_pdf_bytes=pdf_bytes,
         public_cv_provenance=pub_prov,
+        inventory_proof=inv_proof,
         inventory_evidence=inv_evidence,
         expected_vault_revision=rev_handle.revision_id,
         allowed_public_emails=set(owner_contact_policy.include_public_emails),
-        allowed_public_phones=set(owner_contact_policy.include_public_phones),
+        allowed_public_phones=None,
     )
     trusted_port_ctx = TrustedPortfolioContext(
         current_content=current_content,
