@@ -57,7 +57,7 @@ from careeros.qa.portfolio import (
     run_inventory_completeness_gate,
 )
 from careeros.qa.privacy import derive_authorized_contacts
-from careeros.qa.service import QACandidateInput
+from careeros.qa.service import QACandidateInput, run_core_qa
 from careeros.vault.models import VaultStateBundle
 from careeros.vault.store import FileVaultStorage, InMemoryVaultStorage, VaultStorage
 
@@ -537,14 +537,32 @@ def test_group_g_portfolio_composition_and_adapter_failures_blocked(
     assert "forced_patch_block" in res_pp.blockers
 
 
-def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatch(
+def _run_real_qa(
+    candidate: QACandidateInput,
+    *,
+    owner_contact_policy: ContactDisclosurePolicy | None = None,
+    authoritative_storage: VaultStorage | None = None,
+    freshness_policy: InventoryFreshnessPolicy | None = None,
+    trusted_portfolio_context: TrustedPortfolioContext | None = None,
+    evaluated_at: datetime | None = None,
+) -> QAReport:
+    return run_core_qa(
+        candidate,
+        owner_contact_policy=owner_contact_policy,
+        authoritative_storage=authoritative_storage,
+        freshness_policy=freshness_policy,
+        trusted_portfolio_context=trusted_portfolio_context,
+        evaluated_at=evaluated_at,
+    )
+
+
+def test_group_h_a_valid_core_qa_failure_returns_gate_diagnostic(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import careeros.automation.candidate as cand_mod
 
     storage, repo_dir = _setup_vault_and_repo(tmp_path)
-    orig_qa = cand_mod.run_core_qa
 
     def _fail_qa(
         candidate: QACandidateInput,
@@ -555,7 +573,7 @@ def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatc
         trusted_portfolio_context: TrustedPortfolioContext | None = None,
         evaluated_at: datetime | None = None,
     ) -> QAReport:
-        rep = orig_qa(
+        rep = _run_real_qa(
             candidate,
             owner_contact_policy=owner_contact_policy,
             authoritative_storage=authoritative_storage,
@@ -582,18 +600,21 @@ def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatc
             bindings=rep.bindings,
             gates=gates,
         )
-        return rep.model_copy(
-            update={
-                "status": QAStatus.FAILED,
-                "core_qa_passed": False,
-                "gates": gates,
-                "report_digest": dig,
-            }
+        return QAReport(
+            schema_version=rep.schema_version,
+            status=QAStatus.FAILED,
+            core_qa_passed=False,
+            release_ready=False,
+            evidence_classification=rep.evidence_classification,
+            bindings=rep.bindings,
+            gates=gates,
+            report_digest=dig,
+            evaluated_at=rep.evaluated_at,
         )
 
     monkeypatch.setattr(cand_mod, "run_core_qa", _fail_qa)
     res_fail = prepare_authoritative_candidate(
-        run_id="run_cand_h_fail",
+        run_id="run_cand_h_a",
         vault_storage=storage,
         collector=build_synthetic_authoritative_collector(_HEAD_SHA),
         portfolio_repo_root=repo_dir,
@@ -602,9 +623,20 @@ def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatc
         for_production=False,
     )
     assert res_fail.status == "blocked"
+    assert res_fail.handoff is None
+    assert res_fail.qa_report is not None
     assert any("qa_privacy_secret_scan" in b for b in res_fail.blockers)
 
-    def _contradictory_ready(
+
+def test_group_h_b_schema_invalid_release_ready_report_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import careeros.automation.candidate as cand_mod
+
+    storage, repo_dir = _setup_vault_and_repo(tmp_path)
+
+    def _schema_invalid_ready(
         candidate: QACandidateInput,
         *,
         owner_contact_policy: ContactDisclosurePolicy | None = None,
@@ -613,7 +645,7 @@ def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatc
         trusted_portfolio_context: TrustedPortfolioContext | None = None,
         evaluated_at: datetime | None = None,
     ) -> QAReport:
-        rep = orig_qa(
+        rep = _run_real_qa(
             candidate,
             owner_contact_policy=owner_contact_policy,
             authoritative_storage=authoritative_storage,
@@ -632,9 +664,79 @@ def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatc
         )
         return rep.model_copy(update={"release_ready": True, "report_digest": dig})
 
-    monkeypatch.setattr(cand_mod, "run_core_qa", _contradictory_ready)
+    monkeypatch.setattr(cand_mod, "run_core_qa", _schema_invalid_ready)
+    res_inv = prepare_authoritative_candidate(
+        run_id="run_cand_h_b",
+        vault_storage=storage,
+        collector=build_synthetic_authoritative_collector(_HEAD_SHA),
+        portfolio_repo_root=repo_dir,
+        owner_contact_policy=_POLICY,
+        now=_T0,
+        for_production=False,
+    )
+    assert res_inv.status == "blocked"
+    assert res_inv.blockers == ("core_qa_report_invalid",)
+    assert res_inv.qa_report is None
+    assert res_inv.handoff is None
+
+
+def test_group_h_c_valid_premature_browser_completed_report_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import careeros.automation.candidate as cand_mod
+
+    storage, repo_dir = _setup_vault_and_repo(tmp_path)
+
+    def _premature_browser_pass(
+        candidate: QACandidateInput,
+        *,
+        owner_contact_policy: ContactDisclosurePolicy | None = None,
+        authoritative_storage: VaultStorage | None = None,
+        freshness_policy: InventoryFreshnessPolicy | None = None,
+        trusted_portfolio_context: TrustedPortfolioContext | None = None,
+        evaluated_at: datetime | None = None,
+    ) -> QAReport:
+        rep = _run_real_qa(
+            candidate,
+            owner_contact_policy=owner_contact_policy,
+            authoritative_storage=authoritative_storage,
+            freshness_policy=freshness_policy,
+            trusted_portfolio_context=trusted_portfolio_context,
+            evaluated_at=evaluated_at,
+        )
+        gates = [
+            QAGateResult(
+                gate_id=g.gate_id,
+                status=QAGateStatus.PASS if g.gate_id in REQUIRED_BROWSER_GATE_IDS else g.status,
+                finding_codes=list(g.finding_codes),
+            )
+            for g in rep.gates
+        ]
+        dig = compute_qa_report_digest(
+            schema_version=rep.schema_version,
+            status=QAStatus.RELEASE_READY,
+            core_qa_passed=True,
+            release_ready=True,
+            evidence_classification=rep.evidence_classification,
+            bindings=rep.bindings,
+            gates=gates,
+        )
+        return QAReport(
+            schema_version=rep.schema_version,
+            status=QAStatus.RELEASE_READY,
+            core_qa_passed=True,
+            release_ready=True,
+            evidence_classification=rep.evidence_classification,
+            bindings=rep.bindings,
+            gates=gates,
+            report_digest=dig,
+            evaluated_at=rep.evaluated_at,
+        )
+
+    monkeypatch.setattr(cand_mod, "run_core_qa", _premature_browser_pass)
     res_rdy = prepare_authoritative_candidate(
-        run_id="run_cand_h_rdy",
+        run_id="run_cand_h_c",
         vault_storage=storage,
         collector=build_synthetic_authoritative_collector(_HEAD_SHA),
         portfolio_repo_root=repo_dir,
@@ -644,6 +746,16 @@ def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatc
     )
     assert res_rdy.status == "blocked"
     assert "unexpected_core_qa_release_ready_state" in res_rdy.blockers
+    assert res_rdy.handoff is None
+
+
+def test_group_h_d_valid_report_mismatched_source_revision_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import careeros.automation.candidate as cand_mod
+
+    storage, repo_dir = _setup_vault_and_repo(tmp_path)
 
     def _mismatched_binding(
         candidate: QACandidateInput,
@@ -654,7 +766,7 @@ def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatc
         trusted_portfolio_context: TrustedPortfolioContext | None = None,
         evaluated_at: datetime | None = None,
     ) -> QAReport:
-        rep = orig_qa(
+        rep = _run_real_qa(
             candidate,
             owner_contact_policy=owner_contact_policy,
             authoritative_storage=authoritative_storage,
@@ -672,11 +784,21 @@ def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatc
             bindings=bad_bindings,
             gates=rep.gates,
         )
-        return rep.model_copy(update={"bindings": bad_bindings, "report_digest": dig})
+        return QAReport(
+            schema_version=rep.schema_version,
+            status=rep.status,
+            core_qa_passed=rep.core_qa_passed,
+            release_ready=rep.release_ready,
+            evidence_classification=rep.evidence_classification,
+            bindings=bad_bindings,
+            gates=rep.gates,
+            report_digest=dig,
+            evaluated_at=rep.evaluated_at,
+        )
 
     monkeypatch.setattr(cand_mod, "run_core_qa", _mismatched_binding)
     res_bnd = prepare_authoritative_candidate(
-        run_id="run_cand_h_bnd",
+        run_id="run_cand_h_d",
         vault_storage=storage,
         collector=build_synthetic_authoritative_collector(_HEAD_SHA),
         portfolio_repo_root=repo_dir,
@@ -686,6 +808,50 @@ def test_group_h_core_qa_failure_contradictory_release_ready_and_binding_mismatc
     )
     assert res_bnd.status == "blocked"
     assert "handoff_binding_mismatch" in res_bnd.blockers
+    assert res_bnd.handoff is None
+
+
+def test_group_h_e_tampered_report_digest_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import careeros.automation.candidate as cand_mod
+
+    storage, repo_dir = _setup_vault_and_repo(tmp_path)
+
+    def _tampered_digest(
+        candidate: QACandidateInput,
+        *,
+        owner_contact_policy: ContactDisclosurePolicy | None = None,
+        authoritative_storage: VaultStorage | None = None,
+        freshness_policy: InventoryFreshnessPolicy | None = None,
+        trusted_portfolio_context: TrustedPortfolioContext | None = None,
+        evaluated_at: datetime | None = None,
+    ) -> QAReport:
+        rep = _run_real_qa(
+            candidate,
+            owner_contact_policy=owner_contact_policy,
+            authoritative_storage=authoritative_storage,
+            freshness_policy=freshness_policy,
+            trusted_portfolio_context=trusted_portfolio_context,
+            evaluated_at=evaluated_at,
+        )
+        return rep.model_copy(update={"report_digest": f"sha256:{'f' * 64}"})
+
+    monkeypatch.setattr(cand_mod, "run_core_qa", _tampered_digest)
+    res_tamp = prepare_authoritative_candidate(
+        run_id="run_cand_h_e",
+        vault_storage=storage,
+        collector=build_synthetic_authoritative_collector(_HEAD_SHA),
+        portfolio_repo_root=repo_dir,
+        owner_contact_policy=_POLICY,
+        now=_T0,
+        for_production=False,
+    )
+    assert res_tamp.status == "blocked"
+    assert res_tamp.blockers == ("core_qa_report_invalid",)
+    assert res_tamp.qa_report is None
+    assert res_tamp.handoff is None
 
 
 def test_fix001_and_fix003_contact_phone_and_inventory_proof_controls() -> None:

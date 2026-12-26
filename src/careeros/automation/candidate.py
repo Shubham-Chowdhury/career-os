@@ -20,7 +20,8 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import StrictBool, StrictStr
+from pydantic import StrictBool, StrictStr, ValidationError
+from pydantic_core import PydanticSerializationError
 
 from careeros.collectors.github import GitHubCollector
 from careeros.collectors.models import DiscoveryPolicy, GitHubTokenCredential, TokenScheme
@@ -577,7 +578,7 @@ def prepare_authoritative_candidate(
         evaluation_time=eval_time,
         max_age_hours=max_inventory_age_hours,
     )
-    qa_report = run_core_qa(
+    raw_qa_report = run_core_qa(
         qa_cand,
         owner_contact_policy=owner_contact_policy,
         authoritative_storage=vault_storage,
@@ -585,6 +586,12 @@ def prepare_authoritative_candidate(
         trusted_portfolio_context=trusted_port_ctx,
         evaluated_at=eval_time,
     )
+    try:
+        qa_report = QAReport.model_validate(
+            raw_qa_report.model_dump(mode="python", warnings="error")
+        )
+    except (ValidationError, PydanticSerializationError):
+        return _blocked(run_id, ["core_qa_report_invalid"])
 
     gate_map = {g.gate_id: g for g in qa_report.gates}
     all_core_pass = all(
