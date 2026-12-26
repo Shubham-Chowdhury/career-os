@@ -2,12 +2,12 @@
 # (NOT an active public workflow; NOT an active runtime mutation workflow).
 # Intended destination: private `career-vault/.github/workflows/vault-live-initialize.yml`
 # ONLY after:
-# 1. Foundation CI #141 verifies Prompt 017-C5 on `main`.
+# 1. Foundation CI verifies Prompt 017-C6 on `main`.
 # 2. Fresh owner-side zero-cost billing and Actions allowance recheck (`OQ-08`).
 # 3. Replacing `CAREEROS_APP_SHA` in the private copy with the CI-verified 40-hex commit SHA.
 # 4. Separate reviewed activation of the disabled mutation job (`if: false` removed,
-#    `LIVE_VAULT_INIT_ENABLED: "true"`, scoped repository write permission, and
-#    re-preparing the canonical plan against the post-workflow-install HEAD).
+#    `LIVE_VAULT_INIT_ENABLED: "true"`, minimum scoped `contents: write` permission ONLY
+#    on `live_initialize`, and running `prepare_plan` against post-workflow-install HEAD).
 
 name: CareerVault One-Time Live Initialization (Template - Disabled)
 
@@ -27,6 +27,36 @@ on:
       approved_base_head_sha:
         description: "Exact 40-char lowercase hex HEAD SHA of private career-vault"
         required: true
+        type: string
+        default: ""
+      fixed_init_timestamp:
+        description: "Fixed ISO-8601 UTC timestamp for deterministic canonical plan (e.g. 2026-12-27T00:00:00+00:00)"
+        required: true
+        type: string
+        default: ""
+      fixed_init_run_id:
+        description: "Fixed initialization run identifier (e.g. run_vault_init_001)"
+        required: true
+        type: string
+        default: ""
+      cost_recheck_attested:
+        description: "Type 'true' ONLY after fresh owner-side $0 billing recheck (OQ-08)"
+        required: true
+        type: string
+        default: "false"
+      approval_issued_at:
+        description: "Bounded owner approval issued_at ISO-8601 UTC timestamp"
+        required: false
+        type: string
+        default: ""
+      approval_expires_at:
+        description: "Bounded owner approval expires_at ISO-8601 UTC timestamp"
+        required: false
+        type: string
+        default: ""
+      expected_workflow_sha:
+        description: "Exact 40-char lowercase hex commit SHA of this private workflow revision"
+        required: false
         type: string
         default: ""
 
@@ -49,6 +79,8 @@ jobs:
       EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}
       EXPECTED_VAULT_NODE_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_NODE_ID }}
       APPROVED_BASE_HEAD_SHA: ${{ inputs.approved_base_head_sha }}
+      FIXED_INIT_TIMESTAMP: ${{ inputs.fixed_init_timestamp }}
+      FIXED_INIT_RUN_ID: ${{ inputs.fixed_init_run_id }}
       PRODUCTION_PUBLISHING_ENABLED: "false"
       PRODUCTION_SCHEDULING_ENABLED: "false"
     steps:
@@ -93,54 +125,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_REPO: ${{ github.repository }}
-          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
         run: |
           python - << 'PYEOF'
           import json
-          import os
-          import sys
-          from datetime import UTC, datetime
+          from careeros.vault.live_init import run_live_init_prepare_from_env
 
-          from careeros.collectors.models import GitHubTokenCredential
-          from careeros.collectors.transport import UrllibGitHubTransport
-          from careeros.vault.bootstrap import (
-              RemoteVaultTargetPolicy,
-              prepare_vault_initialization_readonly,
-          )
-
-          target_repo = os.environ["TARGET_REPO"]
-          if "/" not in target_repo:
-              print("ERROR: Invalid repository format.", file=sys.stderr)
-              sys.exit(1)
-          owner, repo = target_repo.split("/", 1)
-          expected_owner = os.environ["EXPECTED_VAULT_OWNER"].strip()
-          if owner.lower() != expected_owner.lower():
-              print("ERROR: Repository owner mismatch.", file=sys.stderr)
-              sys.exit(1)
-
-          plan = prepare_vault_initialization_readonly(
-              transport=UrllibGitHubTransport(),
-              credential=GitHubTokenCredential(token=os.environ["GH_TOKEN"]),
-              policy=RemoteVaultTargetPolicy(
-                  expected_owner=expected_owner,
-                  expected_repo=repo,
-                  expected_branch="main",
-                  expected_repo_node_id=os.environ["EXPECTED_VAULT_NODE_ID"].strip(),
-                  require_private=True,
-                  require_exact_cas=True,
-                  allow_simulated_rest_mutation=False,
-                  for_production=True,
-              ),
-              careeros_app_sha=os.environ["CAREEROS_APP_SHA"].strip(),
-              now=datetime.now(UTC),
-              run_id=f"run_gh_plan_{os.environ['GITHUB_RUN_ID_VAL']}",
-          )
+          plan = run_live_init_prepare_from_env()
           print(
               json.dumps(
                   {
                       "operation_purpose": plan.operation_purpose,
                       "canonical_bundle_revision": plan.canonical_bundle_revision,
                       "canonical_file_count": len(plan.canonical_file_paths),
+                      "plan_digest": plan.plan_digest,
+                      "expected_head_sha": plan.expected_head_sha,
+                      "base_tree_sha": plan.base_tree_sha,
+                      "unrelated_entries_digest": plan.unrelated_entries_digest,
                       "read_only_prepared": plan.read_only_prepared,
                       "authorized_for_execution": plan.authorized_for_execution,
                       "mutated": plan.mutated,
@@ -160,9 +160,19 @@ jobs:
     env:
       LIVE_VAULT_INIT_ENABLED: "false"
       CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"
+      EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}
+      EXPECTED_VAULT_OWNER_ACCOUNT_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER_ACCOUNT_ID }}
+      EXPECTED_VAULT_NODE_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_NODE_ID }}
+      EXPECTED_WORKFLOW_PATH: ".github/workflows/vault-live-initialize.yml"
+      EXPECTED_WORKFLOW_SHA: ${{ inputs.expected_workflow_sha }}
       CONFIRM_LIVE_INIT: ${{ inputs.confirm_live_init }}
       APPROVED_PLAN_DIGEST: ${{ inputs.approved_plan_digest }}
       APPROVED_BASE_HEAD_SHA: ${{ inputs.approved_base_head_sha }}
+      FIXED_INIT_TIMESTAMP: ${{ inputs.fixed_init_timestamp }}
+      FIXED_INIT_RUN_ID: ${{ inputs.fixed_init_run_id }}
+      COST_RECHECK_ATTESTED: ${{ inputs.cost_recheck_attested }}
+      APPROVAL_ISSUED_AT: ${{ inputs.approval_issued_at }}
+      APPROVAL_EXPIRES_AT: ${{ inputs.approval_expires_at }}
       PRODUCTION_PUBLISHING_ENABLED: "false"
       PRODUCTION_SCHEDULING_ENABLED: "false"
     steps:
@@ -176,3 +186,36 @@ jobs:
             echo "ERROR: Live initialization confirmation mismatch."
             exit 1
           fi
+
+      - name: Check out pinned CareerOS application revision (immutable SHA)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: Shubham-Chowdhury/career-os
+          ref: ${{ env.CAREEROS_APP_SHA }}
+          path: career-os
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-verified CareerOS dependencies (no cache, no private artifacts)
+        run: |
+          cd career-os
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-cache-dir --no-build-isolation --no-deps .
+
+      - name: Execute controlled live vault initialization
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+        run: |
+          python - << 'PYEOF'
+          from careeros.vault.live_init import run_live_init_execute_from_env
+
+          result = run_live_init_execute_from_env()
+          print(result.model_dump_json())
+          PYEOF

@@ -10,8 +10,9 @@ Production live initialization remains disabled by default (`allow_live_executio
 
 from __future__ import annotations
 
+import os
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Final, Literal
 
@@ -22,6 +23,7 @@ from careeros.collectors.transport import (
     DEFAULT_GITHUB_API_HOST,
     HttpTransport,
     RateLimitedGitHubClient,
+    UrllibGitHubTransport,
 )
 from careeros.errors import GitHubResponseError, ReleaseError, StaleRevisionError, StorageError
 from careeros.git_oid import is_valid_git_oid
@@ -38,6 +40,7 @@ from careeros.vault.bootstrap import (
     _canonical_file_digests,
     _unrelated_entries_digest,
     build_canonical_initial_bundle,
+    prepare_vault_initialization_readonly,
     validate_vault_initialization_plan,
     verify_remote_vault_repository,
 )
@@ -113,6 +116,7 @@ class LiveVaultInitializationResult(StrictBaseModel):
     unrelated_files_count: StrictInt = Field(ge=0)
     mutated: Literal[True] = True
     readback_verified: Literal[True] = True
+    cost_verification_source: Literal["owner_attestation_only"] = "owner_attestation_only"
     production_publishing_enabled: Literal[False] = False
     production_scheduling_enabled: Literal[False] = False
 
@@ -142,15 +146,19 @@ def fetch_platform_workflow_run_evidence(
     )
     if not isinstance(repo_obj, dict) or not isinstance(run_obj, dict):
         raise GitHubResponseError("GitHub repository or workflow-run response must be JSON object.")
+    if repo_obj.get("private") is not True:
+        raise GitHubResponseError("GitHub repository payload must confirm private visibility.")
 
     owner_obj = repo_obj.get("owner")
     owner_id = owner_obj.get("id") if isinstance(owner_obj, dict) else None
+    repo_owner_login = owner_obj.get("login") if isinstance(owner_obj, dict) else None
     node_id = repo_obj.get("node_id")
     actor_obj = run_obj.get("actor")
     trig_obj = run_obj.get("triggering_actor")
     actor_login = actor_obj.get("login") if isinstance(actor_obj, dict) else None
-    trig_login = trig_obj.get("login") if isinstance(trig_obj, dict) else actor_login
+    trig_login = trig_obj.get("login") if isinstance(trig_obj, dict) else None
 
+    returned_run_id = run_obj.get("id")
     run_attempt = run_obj.get("run_attempt")
     event = run_obj.get("event")
     path = run_obj.get("path")
@@ -159,8 +167,15 @@ def fetch_platform_workflow_run_evidence(
     status = run_obj.get("status")
 
     if (
-        not isinstance(owner_id, int)
+        isinstance(owner_id, bool)
+        or not isinstance(owner_id, int)
+        or not isinstance(repo_owner_login, str)
+        or repo_owner_login.lower() != owner.lower()
         or not isinstance(node_id, str)
+        or isinstance(returned_run_id, bool)
+        or not isinstance(returned_run_id, int)
+        or returned_run_id != run_id
+        or isinstance(run_attempt, bool)
         or not isinstance(run_attempt, int)
         or not isinstance(event, str)
         or not isinstance(path, str)
@@ -170,7 +185,7 @@ def fetch_platform_workflow_run_evidence(
         or not isinstance(head_branch, str)
         or not isinstance(status, str)
     ):
-        raise GitHubResponseError("GitHub workflow-run payload missing required fields.")
+        raise GitHubResponseError("GitHub workflow-run payload missing or invalid required fields.")
 
     return PlatformWorkflowRunEvidence(
         run_id=run_id,
@@ -227,7 +242,7 @@ def verify_live_vault_init_authorization(
         require_private=True,
         require_exact_cas=True,
         allow_simulated_rest_mutation=False,
-        for_production=False,
+        for_production=True,
     )
     validate_vault_initialization_plan(
         plan,
@@ -368,7 +383,7 @@ def execute_live_vault_initialization(
         require_private=True,
         require_exact_cas=True,
         allow_simulated_rest_mutation=False,
-        for_production=False,
+        for_production=True,
     )
 
     # STEP A — Read-only authoritative preflight
@@ -454,7 +469,7 @@ def execute_live_vault_initialization(
         api_host=api_host,
         exact_cas=True,
         expected_repo_node_id=policy.expected_repo_node_id,
-        for_production=False,
+        for_production=True,
     )
     post_bundle, post_handle = storage_ro.load_bundle()
     k = post_bundle.knowledge
@@ -486,4 +501,265 @@ def execute_live_vault_initialization(
         plan_digest=plan.plan_digest,
         unrelated_entries_digest=plan.unrelated_entries_digest,
         unrelated_files_count=post_preflight.unrelated_files_count,
+    )
+
+
+def reconstruct_and_verify_frozen_plan(
+    *,
+    transport: HttpTransport,
+    credential: GitHubTokenCredential,
+    policy: LiveVaultInitPolicy,
+    careeros_app_sha: str,
+    fixed_now: datetime,
+    fixed_run_id: str,
+    approved_plan_digest: str,
+    approved_base_head_sha: str,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+) -> VaultInitializationPlan:
+    """Reconstruct frozen initialization plan and require exact digest/HEAD equality."""
+    if fixed_now.tzinfo is None or fixed_now.utcoffset() is None:
+        raise ReleaseError(
+            "Frozen plan reconstruction requires timezone-aware UTC timestamp.",
+            code="INVALID_VAULT_INIT_TIMESTAMP",
+        )
+    if not fixed_run_id.strip():
+        raise ReleaseError(
+            "Frozen plan reconstruction requires non-empty fixed_run_id.",
+            code="INVALID_VAULT_INIT_RUN_ID",
+        )
+    if (
+        not is_valid_git_oid(careeros_app_sha)
+        or careeros_app_sha != policy.expected_careeros_app_sha
+    ):
+        raise ReleaseError(
+            "Frozen plan careeros_app_sha must match approved policy OID.",
+            code="VAULT_INIT_PLAN_MISMATCH",
+        )
+    if not is_valid_git_oid(approved_base_head_sha):
+        raise ReleaseError(
+            "Approved base HEAD SHA must be a valid 40-char Git OID.",
+            code="VAULT_INIT_PLAN_MISMATCH",
+        )
+
+    plan = prepare_vault_initialization_readonly(
+        transport=transport,
+        credential=credential,
+        policy=RemoteVaultTargetPolicy(
+            expected_owner=policy.expected_owner,
+            expected_repo=policy.expected_repo,
+            expected_branch=policy.expected_branch,
+            expected_repo_node_id=policy.expected_repo_node_id,
+            require_private=True,
+            require_exact_cas=True,
+            allow_simulated_rest_mutation=False,
+            for_production=True,
+        ),
+        careeros_app_sha=careeros_app_sha,
+        now=fixed_now.astimezone(UTC),
+        run_id=fixed_run_id.strip(),
+        api_host=api_host,
+    )
+    if plan.expected_head_sha != approved_base_head_sha or plan.plan_digest != approved_plan_digest:
+        raise ReleaseError(
+            "Reconstructed plan does not match owner-reviewed plan digest or HEAD.",
+            code="VAULT_INIT_PLAN_MISMATCH",
+        )
+    return plan
+
+
+def _parse_utc_iso_env(raw: str | None, *, field_name: str, code: str) -> datetime:
+    if not raw or not raw.strip():
+        raise ReleaseError(f"Missing required timestamp '{field_name}'.", code=code)
+    try:
+        parsed = datetime.fromisoformat(raw.strip())
+    except ValueError as exc:
+        raise ReleaseError(f"Invalid ISO-8601 timestamp '{field_name}'.", code=code) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ReleaseError(
+            f"Timestamp '{field_name}' must be timezone-aware.",
+            code=code,
+        )
+    return parsed.astimezone(UTC)
+
+
+def _parse_repo_env(environ: Mapping[str, str]) -> tuple[str, str, str]:
+    target_repo = environ.get("TARGET_REPO", "").strip()
+    if "/" not in target_repo:
+        raise ReleaseError("TARGET_REPO must be 'owner/repo'.", code="INVALID_TARGET_REPO")
+    owner, repo = target_repo.split("/", 1)
+    expected_owner = environ.get("EXPECTED_VAULT_OWNER", "").strip()
+    if not expected_owner or owner.lower() != expected_owner.lower():
+        raise ReleaseError("Repository owner mismatch.", code="UNAUTHORIZED_ACTOR")
+    node_id = environ.get("EXPECTED_VAULT_NODE_ID", "").strip()
+    if not node_id:
+        raise ReleaseError("Missing EXPECTED_VAULT_NODE_ID.", code="REPO_NODE_ID_MISMATCH")
+    return expected_owner, repo, node_id
+
+
+def run_live_init_prepare_from_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    transport: HttpTransport | None = None,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+) -> VaultInitializationPlan:
+    """Entry point for read-only frozen plan preparation from workflow environment."""
+    env = os.environ if environ is None else environ
+    expected_owner, repo, node_id = _parse_repo_env(env)
+    app_sha = env.get("CAREEROS_APP_SHA", "").strip()
+    approved_head = env.get("APPROVED_BASE_HEAD_SHA", "").strip()
+    fixed_now = _parse_utc_iso_env(
+        env.get("FIXED_INIT_TIMESTAMP"),
+        field_name="FIXED_INIT_TIMESTAMP",
+        code="INVALID_VAULT_INIT_TIMESTAMP",
+    )
+    fixed_run_id = env.get("FIXED_INIT_RUN_ID", "").strip()
+    if not fixed_run_id:
+        raise ReleaseError("Missing FIXED_INIT_RUN_ID.", code="INVALID_VAULT_INIT_RUN_ID")
+    if not is_valid_git_oid(app_sha):
+        raise ReleaseError(
+            "CAREEROS_APP_SHA must be a 40-char Git OID.", code="VAULT_INIT_PLAN_MISMATCH"
+        )
+    if not is_valid_git_oid(approved_head):
+        raise ReleaseError(
+            "APPROVED_BASE_HEAD_SHA must be a 40-char Git OID.",
+            code="VAULT_INIT_PLAN_MISMATCH",
+        )
+    token = env.get("GH_TOKEN", "").strip()
+    if not token:
+        raise ReleaseError("Missing GH_TOKEN.", code="MISSING_GITHUB_TOKEN")
+
+    plan = prepare_vault_initialization_readonly(
+        transport=UrllibGitHubTransport() if transport is None else transport,
+        credential=GitHubTokenCredential(token=token),
+        policy=RemoteVaultTargetPolicy(
+            expected_owner=expected_owner,
+            expected_repo=repo,
+            expected_branch=env.get("EXPECTED_VAULT_BRANCH", "main").strip() or "main",
+            expected_repo_node_id=node_id,
+            require_private=True,
+            require_exact_cas=True,
+            allow_simulated_rest_mutation=False,
+            for_production=True,
+        ),
+        careeros_app_sha=app_sha,
+        now=fixed_now,
+        run_id=fixed_run_id,
+        api_host=api_host,
+    )
+    if plan.expected_head_sha != approved_head:
+        raise ReleaseError(
+            "Remote HEAD does not match APPROVED_BASE_HEAD_SHA.",
+            code="VAULT_INIT_PLAN_MISMATCH",
+        )
+    return plan
+
+
+def run_live_init_execute_from_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    transport: HttpTransport | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+) -> LiveVaultInitializationResult:
+    """Entry point for controlled live vault initialization from workflow environment."""
+    env = os.environ if environ is None else environ
+    if env.get("LIVE_VAULT_INIT_ENABLED", "false").strip() != "true":
+        raise ReleaseError(
+            "Live private vault initialization is disabled until reviewed activation.",
+            code="PRODUCTION_LIVE_VAULT_INIT_DISABLED",
+        )
+    if env.get("PRODUCTION_PUBLISHING_ENABLED", "false").strip() != "false":
+        raise ReleaseError(
+            "Production publishing must remain disabled during live vault init.",
+            code="PRODUCTION_PUBLISHING_MUST_REMAIN_DISABLED",
+        )
+    if env.get("PRODUCTION_SCHEDULING_ENABLED", "false").strip() != "false":
+        raise ReleaseError(
+            "Production scheduling must remain disabled during live vault init.",
+            code="PRODUCTION_SCHEDULING_MUST_REMAIN_DISABLED",
+        )
+
+    expected_owner, repo, node_id = _parse_repo_env(env)
+    raw_owner_id = env.get("EXPECTED_VAULT_OWNER_ACCOUNT_ID", "").strip()
+    if not raw_owner_id.isdigit() or int(raw_owner_id) < 1:
+        raise ReleaseError(
+            "EXPECTED_VAULT_OWNER_ACCOUNT_ID must be a positive integer.",
+            code="OWNER_ACCOUNT_ID_MISMATCH",
+        )
+    raw_run_id = env.get("GITHUB_RUN_ID_VAL", "").strip()
+    if not raw_run_id.isdigit() or int(raw_run_id) < 1:
+        raise ReleaseError("GITHUB_RUN_ID_VAL must be a positive integer.", code="INVALID_RUN_ID")
+
+    app_sha = env.get("CAREEROS_APP_SHA", "").strip()
+    workflow_sha = env.get("EXPECTED_WORKFLOW_SHA", "").strip()
+    workflow_path = (
+        env.get("EXPECTED_WORKFLOW_PATH", ".github/workflows/vault-live-initialize.yml").strip()
+        or ".github/workflows/vault-live-initialize.yml"
+    )
+    approved_plan_digest = env.get("APPROVED_PLAN_DIGEST", "").strip()
+    approved_head = env.get("APPROVED_BASE_HEAD_SHA", "").strip()
+    fixed_now = _parse_utc_iso_env(
+        env.get("FIXED_INIT_TIMESTAMP"),
+        field_name="FIXED_INIT_TIMESTAMP",
+        code="INVALID_VAULT_INIT_TIMESTAMP",
+    )
+    fixed_run_id = env.get("FIXED_INIT_RUN_ID", "").strip()
+    issued_at = _parse_utc_iso_env(
+        env.get("APPROVAL_ISSUED_AT"),
+        field_name="APPROVAL_ISSUED_AT",
+        code="INVALID_VERIFICATION_CLOCK",
+    )
+    expires_at = _parse_utc_iso_env(
+        env.get("APPROVAL_EXPIRES_AT"),
+        field_name="APPROVAL_EXPIRES_AT",
+        code="INVALID_VERIFICATION_CLOCK",
+    )
+    token = env.get("GH_TOKEN", "").strip()
+    if not token:
+        raise ReleaseError("Missing GH_TOKEN.", code="MISSING_GITHUB_TOKEN")
+
+    policy = LiveVaultInitPolicy(
+        expected_owner=expected_owner,
+        expected_owner_account_id=int(raw_owner_id),
+        expected_repo=repo,
+        expected_repo_node_id=node_id,
+        expected_branch=env.get("EXPECTED_VAULT_BRANCH", "main").strip() or "main",
+        expected_workflow_path=workflow_path,
+        expected_workflow_sha=workflow_sha,
+        expected_careeros_app_sha=app_sha,
+        allow_live_execution=True,
+    )
+    active_transport = UrllibGitHubTransport() if transport is None else transport
+    cred = GitHubTokenCredential(token=token)
+    plan = reconstruct_and_verify_frozen_plan(
+        transport=active_transport,
+        credential=cred,
+        policy=policy,
+        careeros_app_sha=app_sha,
+        fixed_now=fixed_now,
+        fixed_run_id=fixed_run_id,
+        approved_plan_digest=approved_plan_digest,
+        approved_base_head_sha=approved_head,
+        api_host=api_host,
+    )
+    approval = OwnerLiveInitApproval(
+        approval_id=env.get("APPROVAL_ID", f"appr_gh_run_{raw_run_id}").strip(),
+        approved_plan_digest=approved_plan_digest,
+        approved_base_head_sha=approved_head,
+        approved_careeros_app_sha=app_sha,
+        confirmation_token=env.get("CONFIRM_LIVE_INIT", "").strip(),
+        cost_recheck_verified=env.get("COST_RECHECK_ATTESTED", "").strip() == "true",
+        issued_at=issued_at,
+        expires_at=expires_at,
+        evidence_classification="production",
+    )
+    return execute_live_vault_initialization(
+        transport=active_transport,
+        credential=cred,
+        policy=policy,
+        plan=plan,
+        approval=approval,
+        run_id=int(raw_run_id),
+        now_fn=(lambda: datetime.now(UTC)) if now_fn is None else now_fn,
+        api_host=api_host,
     )

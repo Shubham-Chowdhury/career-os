@@ -39,6 +39,9 @@ from careeros.vault.live_init import (
     OwnerLiveInitApproval,
     execute_live_vault_initialization,
     fetch_platform_workflow_run_evidence,
+    reconstruct_and_verify_frozen_plan,
+    run_live_init_execute_from_env,
+    run_live_init_prepare_from_env,
     verify_live_vault_init_authorization,
 )
 from careeros.vault.models import VAULT_PATH_MANIFEST, VaultRevisionHandle
@@ -80,6 +83,9 @@ class _MockLiveGitHubTransport:
         actor_login: str = "example-owner",
         trig_login: str = "example-owner",
         run_status: str = "in_progress",
+        returned_run_id: int = 101,
+        is_private: bool = True,
+        omit_triggering_actor: bool = False,
         graphql_mode: str = "ok",
         readback_fail: bool = False,
         contradictory_readback: bool = False,
@@ -98,6 +104,9 @@ class _MockLiveGitHubTransport:
         self._actor_login = actor_login
         self._trig_login = trig_login
         self._run_status = run_status
+        self._returned_run_id = returned_run_id
+        self._is_private = is_private
+        self._omit_triggering_actor = omit_triggering_actor
         self._graphql_mode = graphql_mode
         self._readback_fail = readback_fail
         self._contradictory_readback = contradictory_readback
@@ -152,8 +161,8 @@ class _MockLiveGitHubTransport:
                         "name": self._repo,
                         "owner": {"login": self._owner, "id": self._owner_id},
                         "node_id": self._node_id,
-                        "private": True,
-                        "visibility": "private",
+                        "private": self._is_private,
+                        "visibility": "private" if self._is_private else "public",
                     }
                 ).encode("utf-8"),
             )
@@ -162,20 +171,21 @@ class _MockLiveGitHubTransport:
                 return CollectorHttpResponse(status_code=200, body=b"[]")
             if self._bad_run_payload:
                 return CollectorHttpResponse(status_code=200, body=b"{}")
+            run_payload: dict[str, object] = {
+                "id": self._returned_run_id,
+                "run_attempt": self._run_attempt,
+                "event": self._event,
+                "path": self._workflow_path,
+                "head_sha": self._workflow_head_sha,
+                "head_branch": "main",
+                "status": self._run_status,
+                "actor": {"login": self._actor_login},
+            }
+            if not self._omit_triggering_actor:
+                run_payload["triggering_actor"] = {"login": self._trig_login}
             return CollectorHttpResponse(
                 status_code=200,
-                body=json.dumps(
-                    {
-                        "run_attempt": self._run_attempt,
-                        "event": self._event,
-                        "path": self._workflow_path,
-                        "head_sha": self._workflow_head_sha,
-                        "head_branch": "main",
-                        "status": self._run_status,
-                        "actor": {"login": self._actor_login},
-                        "triggering_actor": {"login": self._trig_login},
-                    }
-                ).encode("utf-8"),
+                body=json.dumps(run_payload).encode("utf-8"),
             )
         if method == "GET" and "/git/ref/heads/" in url:
             if self._ambiguous_fired and self._readback_fail:
@@ -817,8 +827,9 @@ def test_group_f_g_live_template_pins_isolation_and_privacy() -> None:
     assert 'PRODUCTION_SCHEDULING_ENABLED: "false"' in tpl
 
     heredocs = re.findall(r"python3?\s+-\s+<<\s+'PYEOF'\r?\n(.*?)\r?\n\s*PYEOF", tpl, flags=re.S)
-    assert len(heredocs) == 1
-    ast.parse(textwrap.dedent(heredocs[0]))
+    assert len(heredocs) == 2
+    for block in heredocs:
+        ast.parse(textwrap.dedent(block))
 
     t_ok = _MockLiveGitHubTransport()
     plan = _prepare_plan(t_ok)
@@ -831,8 +842,241 @@ def test_group_f_g_live_template_pins_isolation_and_privacy() -> None:
         run_id=101,
         now_fn=lambda: _T0 + timedelta(minutes=1),
     )
+    assert res.cost_verification_source == "owner_attestation_only"
     for text in (res.model_dump_json(), repr(res)):
         assert _SECRET_CANARY not in text
         assert "example-owner" not in text
         assert "synth-private-vault" not in text
         assert "R_live_vault_001" not in text
+
+
+# ---------------------------------------------------------------------------
+# Group H — Deterministic frozen plan, hardened platform checks & workflow entry
+# ---------------------------------------------------------------------------
+
+
+def test_group_h_1_frozen_plan_reconstruction_succeeds() -> None:
+    """Group H (1): reconstruct_and_verify_frozen_plan matches reviewed digest exactly."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    rebuilt = reconstruct_and_verify_frozen_plan(
+        transport=t_ok,
+        credential=_cred(),
+        policy=_live_policy(allow_live_execution=True),
+        careeros_app_sha=_APP_SHA,
+        fixed_now=_T0,
+        fixed_run_id="run_live_prep_001",
+        approved_plan_digest=plan.plan_digest,
+        approved_base_head_sha=_BASE_SHA,
+    )
+    assert rebuilt.plan_digest == plan.plan_digest
+    assert rebuilt.expected_head_sha == _BASE_SHA
+    assert t_ok.write_methods == []
+
+
+def test_group_h_2_frozen_plan_rejects_drift() -> None:
+    """Group H (2): changed timestamp, run_id, app_sha, HEAD, or plan digest fails closed."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    policy = _live_policy(allow_live_execution=True)
+
+    drift_cases: tuple[tuple[datetime, str, str, str, str], ...] = (
+        (_T0 + timedelta(seconds=1), "run_live_prep_001", _APP_SHA, _BASE_SHA, plan.plan_digest),
+        (_T0, "run_live_prep_999", _APP_SHA, _BASE_SHA, plan.plan_digest),
+        (_T0, "run_live_prep_001", "9" * 40, _BASE_SHA, plan.plan_digest),
+        (_T0, "run_live_prep_001", _APP_SHA, _CONCURRENT_SHA, plan.plan_digest),
+        (_T0, "run_live_prep_001", _APP_SHA, _BASE_SHA, f"sha256:{'0' * 64}"),
+    )
+    for fixed_now, fixed_run_id, app_sha, base_head, plan_digest in drift_cases:
+        with pytest.raises(ReleaseError) as exc:
+            reconstruct_and_verify_frozen_plan(
+                transport=t_ok,
+                credential=_cred(),
+                policy=policy,
+                careeros_app_sha=app_sha,
+                fixed_now=fixed_now,
+                fixed_run_id=fixed_run_id,
+                approved_plan_digest=plan_digest,
+                approved_base_head_sha=base_head,
+            )
+        assert exc.value.code == "VAULT_INIT_PLAN_MISMATCH"
+
+
+def test_group_h_3_frozen_plan_rejects_invalid_inputs() -> None:
+    """Group H (3): naive timestamp or empty fixed_run_id fails closed."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    policy = _live_policy(allow_live_execution=True)
+
+    with pytest.raises(ReleaseError) as exc_ts:
+        reconstruct_and_verify_frozen_plan(
+            transport=t_ok,
+            credential=_cred(),
+            policy=policy,
+            careeros_app_sha=_APP_SHA,
+            fixed_now=datetime(2026, 12, 27, 2, 0),
+            fixed_run_id="run_live_prep_001",
+            approved_plan_digest=plan.plan_digest,
+            approved_base_head_sha=_BASE_SHA,
+        )
+    assert exc_ts.value.code == "INVALID_VAULT_INIT_TIMESTAMP"
+
+    with pytest.raises(ReleaseError) as exc_rid:
+        reconstruct_and_verify_frozen_plan(
+            transport=t_ok,
+            credential=_cred(),
+            policy=policy,
+            careeros_app_sha=_APP_SHA,
+            fixed_now=_T0,
+            fixed_run_id="   ",
+            approved_plan_digest=plan.plan_digest,
+            approved_base_head_sha=_BASE_SHA,
+        )
+    assert exc_rid.value.code == "INVALID_VAULT_INIT_RUN_ID"
+
+
+def test_group_h_4_platform_evidence_rejects_missing_triggering_actor_and_run_id_mismatch() -> None:
+    """Group H (4): missing triggering_actor, run_id mismatch, and non-private repo fail."""
+    with pytest.raises(GitHubResponseError):
+        fetch_platform_workflow_run_evidence(
+            transport=_MockLiveGitHubTransport(omit_triggering_actor=True),
+            credential=_cred(),
+            owner="example-owner",
+            repo="synth-private-vault",
+            run_id=101,
+        )
+    with pytest.raises(GitHubResponseError):
+        fetch_platform_workflow_run_evidence(
+            transport=_MockLiveGitHubTransport(returned_run_id=999),
+            credential=_cred(),
+            owner="example-owner",
+            repo="synth-private-vault",
+            run_id=101,
+        )
+    with pytest.raises(GitHubResponseError):
+        fetch_platform_workflow_run_evidence(
+            transport=_MockLiveGitHubTransport(is_private=False),
+            credential=_cred(),
+            owner="example-owner",
+            repo="synth-private-vault",
+            run_id=101,
+        )
+
+
+def _workflow_env(plan: VaultInitializationPlan) -> dict[str, str]:
+    return {
+        "LIVE_VAULT_INIT_ENABLED": "true",
+        "PRODUCTION_PUBLISHING_ENABLED": "false",
+        "PRODUCTION_SCHEDULING_ENABLED": "false",
+        "TARGET_REPO": "example-owner/synth-private-vault",
+        "EXPECTED_VAULT_OWNER": "example-owner",
+        "EXPECTED_VAULT_OWNER_ACCOUNT_ID": "4242",
+        "EXPECTED_VAULT_NODE_ID": "R_live_vault_001",
+        "EXPECTED_WORKFLOW_PATH": ".github/workflows/vault-live-initialize.yml",
+        "EXPECTED_WORKFLOW_SHA": _WF_SHA,
+        "CAREEROS_APP_SHA": _APP_SHA,
+        "CONFIRM_LIVE_INIT": LIVE_VAULT_INIT_CONFIRMATION,
+        "APPROVED_PLAN_DIGEST": plan.plan_digest,
+        "APPROVED_BASE_HEAD_SHA": _BASE_SHA,
+        "FIXED_INIT_TIMESTAMP": _T0.isoformat(),
+        "FIXED_INIT_RUN_ID": "run_live_prep_001",
+        "COST_RECHECK_ATTESTED": "true",
+        "APPROVAL_ISSUED_AT": _T0.isoformat(),
+        "APPROVAL_EXPIRES_AT": (_T0 + timedelta(minutes=15)).isoformat(),
+        "GITHUB_RUN_ID_VAL": "101",
+        "GH_TOKEN": _SECRET_CANARY,
+    }
+
+
+def test_group_h_5_workflow_prepare_from_env() -> None:
+    """Group H (5): workflow prepare entry point builds frozen plan and rejects drift."""
+    t_ok = _MockLiveGitHubTransport()
+    expected_plan = _prepare_plan(t_ok)
+    env = _workflow_env(expected_plan)
+
+    prepared = run_live_init_prepare_from_env(env, transport=t_ok)
+    assert prepared.plan_digest == expected_plan.plan_digest
+    assert t_ok.write_methods == []
+
+    bad_head = dict(env)
+    bad_head["APPROVED_BASE_HEAD_SHA"] = _CONCURRENT_SHA
+    with pytest.raises(ReleaseError) as exc_head:
+        run_live_init_prepare_from_env(bad_head, transport=t_ok)
+    assert exc_head.value.code == "VAULT_INIT_PLAN_MISMATCH"
+
+    bad_owner = dict(env)
+    bad_owner["EXPECTED_VAULT_OWNER"] = "other-owner"
+    with pytest.raises(ReleaseError) as exc_owner:
+        run_live_init_prepare_from_env(bad_owner, transport=t_ok)
+    assert exc_owner.value.code == "UNAUTHORIZED_ACTOR"
+
+
+def test_group_h_6_workflow_execute_lockouts_and_cost_attestation() -> None:
+    """Group H (6): workflow execute entry point enforces lockouts & cost attestation."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    base_env = _workflow_env(plan)
+
+    for key, val, expected_code in (
+        ("LIVE_VAULT_INIT_ENABLED", "false", "PRODUCTION_LIVE_VAULT_INIT_DISABLED"),
+        ("PRODUCTION_PUBLISHING_ENABLED", "true", "PRODUCTION_PUBLISHING_MUST_REMAIN_DISABLED"),
+        ("PRODUCTION_SCHEDULING_ENABLED", "true", "PRODUCTION_SCHEDULING_MUST_REMAIN_DISABLED"),
+        ("COST_RECHECK_ATTESTED", "false", "COST_READINESS_UNVERIFIED"),
+    ):
+        env = dict(base_env)
+        env[key] = val
+        with pytest.raises(ReleaseError) as exc:
+            run_live_init_execute_from_env(
+                env,
+                transport=t_ok,
+                now_fn=lambda: _T0 + timedelta(minutes=1),
+            )
+        assert exc.value.code == expected_code
+    assert t_ok.write_methods == []
+
+
+def test_group_h_7_workflow_execute_end_to_end_mocked() -> None:
+    """Group H (7): workflow execute entry point runs full engine with mocked transport."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    env = _workflow_env(plan)
+
+    res = run_live_init_execute_from_env(
+        env,
+        transport=t_ok,
+        now_fn=lambda: _T0 + timedelta(minutes=1),
+    )
+    assert res.status == "initialized"
+    assert res.revision == 0
+    assert res.revision_id == _NEW_COMMIT_SHA
+    assert res.plan_digest == plan.plan_digest
+    assert res.readback_verified is True
+    assert res.cost_verification_source == "owner_attestation_only"
+    assert res.production_publishing_enabled is False
+    assert res.production_scheduling_enabled is False
+    assert t_ok.graphql_calls == 1
+    assert t_ok.rest_patch_calls == 0
+
+
+def test_group_h_8_workflow_execute_invalid_env_inputs() -> None:
+    """Group H (8): workflow execute entry point rejects malformed env IDs & timestamps."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    base_env = _workflow_env(plan)
+
+    for key, val, expected_code in (
+        ("EXPECTED_VAULT_OWNER_ACCOUNT_ID", "0", "OWNER_ACCOUNT_ID_MISMATCH"),
+        ("GITHUB_RUN_ID_VAL", "abc", "INVALID_RUN_ID"),
+        ("FIXED_INIT_TIMESTAMP", "2026-12-27T02:00:00", "INVALID_VAULT_INIT_TIMESTAMP"),
+        ("APPROVAL_EXPIRES_AT", "not-a-timestamp", "INVALID_VERIFICATION_CLOCK"),
+    ):
+        env = dict(base_env)
+        env[key] = val
+        with pytest.raises(ReleaseError) as exc:
+            run_live_init_execute_from_env(
+                env,
+                transport=t_ok,
+                now_fn=lambda: _T0 + timedelta(minutes=1),
+            )
+        assert exc.value.code == expected_code
+    assert t_ok.write_methods == []
