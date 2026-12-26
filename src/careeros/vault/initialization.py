@@ -282,7 +282,7 @@ class VaultInitHmacAuthority:
 class VaultInitializationExecutionResult(StrictBaseModel):
     """Sanitized result of controlled synthetic vault initialization and post-write readback."""
 
-    status: Literal["initialized", "replayed_verified"]
+    status: Literal["initialized"] = "initialized"
     schema_version: Literal["1.0.0"] = "1.0.0"
     revision: Literal[0] = 0
     revision_id: Annotated[NonEmptyStr, Field(max_length=64)]
@@ -343,25 +343,10 @@ def execute_authorized_vault_initialization(
     )
 
     if preflight.vault_state == "initialized":
-        loaded, loaded_handle = storage_ro.load_bundle()
-        if (
-            preflight.head_commit_sha != plan.expected_head_sha
-            and _canonical_bundle_digest(loaded) == plan.canonical_bundle_digest
-            and loaded.manifest.revision == 0
-            and preflight.unrelated_files_count == plan.unrelated_files_count
-        ):
-            return VaultInitializationExecutionResult(
-                status="replayed_verified",
-                revision_id=loaded_handle.revision_id,
-                manifest_digest=loaded_handle.manifest_digest,
-                canonical_bundle_digest=plan.canonical_bundle_digest,
-                plan_digest=plan.plan_digest,
-                unrelated_files_count=preflight.unrelated_files_count,
-                mutated=False,
-            )
+        storage_ro.load_bundle()
         raise StorageError(
-            "Cannot initialize vault: remote repository is already initialized "
-            "or replay is uncertain."
+            "Cannot initialize vault: remote repository is already initialized and "
+            "authoritative durable replay provenance is unavailable."
         )
 
     if preflight.head_commit_sha != plan.expected_head_sha:

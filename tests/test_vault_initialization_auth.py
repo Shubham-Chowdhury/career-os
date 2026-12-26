@@ -23,6 +23,7 @@ from careeros.errors import (
 )
 from careeros.vault.bootstrap import (
     RemoteVaultTargetPolicy,
+    VaultBootstrapReport,
     build_canonical_initial_bundle,
     prepare_vault_initialization_readonly,
     validate_vault_initialization_plan,
@@ -30,6 +31,8 @@ from careeros.vault.bootstrap import (
 )
 from careeros.vault.github_store import GitHubVaultStorage
 from careeros.vault.initialization import (
+    MAX_VAULT_INIT_CLOCK_SKEW_SECONDS,
+    MAX_VAULT_INIT_LIFETIME_SECONDS,
     VaultInitHmacAuthority,
     VaultInitializationExecutionResult,
     VaultInitSigningKeyPolicy,
@@ -603,21 +606,257 @@ def test_group_d_controlled_execution_and_pre_write_guards() -> None:
     assert transport.graphql_calls == 1
     assert transport.rest_patch_calls == 0
 
-    # Replay of identical authorization causes no second write and returns replayed_verified
+    # Replay without durable operation provenance fails closed with zero additional writes
     writes_before_replay = len(transport.write_methods)
-    replay = execute_authorized_vault_initialization(
+    with pytest.raises(StorageError, match="durable replay provenance is unavailable"):
+        execute_authorized_vault_initialization(
+            transport=transport,
+            credential=_cred(),
+            policy=_policy(for_production=False),
+            plan=plan,
+            authorization=auth,
+            verifier=auth_issuer,
+            expected_careeros_app_sha=_APP_SHA,
+            now_fn=lambda: _T0 + timedelta(minutes=2),
+        )
+    assert len(transport.write_methods) == writes_before_replay
+
+
+def test_group_c2_authority_constructor_bounds() -> None:
+    """Group C2: VaultInitHmacAuthority rejects out-of-bounds lifetime/skew and accepts limits."""
+    policies = {
+        "key_init_1": VaultInitSigningKeyPolicy(
+            key_id="key_init_1",
+            authorized_issuers=frozenset({"owner-ci-authority"}),
+            authorized_purposes=frozenset({"runtime_vault_initialization"}),
+        )
+    }
+    for bad_life in (0, MAX_VAULT_INIT_LIFETIME_SECONDS + 1):
+        with pytest.raises(ValueError, match="max_lifetime_seconds"):
+            VaultInitHmacAuthority(
+                {"key_init_1": _HMAC_KEY_CANARY},
+                key_policies=policies,
+                max_lifetime_seconds=bad_life,
+            )
+    for bad_skew in (-1, MAX_VAULT_INIT_CLOCK_SKEW_SECONDS + 1):
+        with pytest.raises(ValueError, match="max_clock_skew_seconds"):
+            VaultInitHmacAuthority(
+                {"key_init_1": _HMAC_KEY_CANARY},
+                key_policies=policies,
+                max_clock_skew_seconds=bad_skew,
+            )
+    auth_min = VaultInitHmacAuthority(
+        {"key_init_1": _HMAC_KEY_CANARY},
+        key_policies=policies,
+        max_lifetime_seconds=1,
+        max_clock_skew_seconds=0,
+    )
+    auth_max = VaultInitHmacAuthority(
+        {"key_init_1": _HMAC_KEY_CANARY},
+        key_policies=policies,
+        max_lifetime_seconds=MAX_VAULT_INIT_LIFETIME_SECONDS,
+        max_clock_skew_seconds=MAX_VAULT_INIT_CLOCK_SKEW_SECONDS,
+    )
+    assert "redacted" in repr(auth_min) and "redacted" in repr(auth_max)
+
+
+def test_group_c3_signing_key_policy_rejections() -> None:
+    """Group C3: missing/malformed/mismatched/purpose/window/not-yet-valid policies fail."""
+    transport = _ExactCasC3Transport()
+    plan = prepare_vault_initialization_readonly(
         transport=transport,
         credential=_cred(),
-        policy=_policy(for_production=False),
-        plan=plan,
-        authorization=auth,
-        verifier=auth_issuer,
-        expected_careeros_app_sha=_APP_SHA,
-        now_fn=lambda: _T0 + timedelta(minutes=2),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_c3_policy",
     )
-    assert replay.status == "replayed_verified"
-    assert replay.mutated is False
-    assert len(transport.write_methods) == writes_before_replay
+    valid_policy = VaultInitSigningKeyPolicy(
+        key_id="key_init_1",
+        authorized_issuers=frozenset({"owner-ci-authority"}),
+        authorized_purposes=frozenset({"runtime_vault_initialization"}),
+    )
+
+    no_policy_auth = VaultInitHmacAuthority({"key_init_1": _HMAC_KEY_CANARY}, key_policies={})
+    with pytest.raises(ReleaseError) as exc_unauth:
+        no_policy_auth.issue_authorization(
+            plan=plan,
+            authorization_id="auth_p1",
+            issuer_id="owner-ci-authority",
+            key_id="key_init_1",
+            issued_at=_T0,
+            expires_at=_T0 + timedelta(minutes=10),
+        )
+    assert exc_unauth.value.code == "VAULT_INIT_KEY_UNAUTHORIZED"
+
+    malformed_policy_auth = VaultInitHmacAuthority(
+        {"key_init_1": _HMAC_KEY_CANARY},
+        key_policies={"key_init_1": valid_policy.model_copy(update={"key_id": ""})},
+    )
+    with pytest.raises(ReleaseError) as exc_invalid:
+        malformed_policy_auth.issue_authorization(
+            plan=plan,
+            authorization_id="auth_p2",
+            issuer_id="owner-ci-authority",
+            key_id="key_init_1",
+            issued_at=_T0,
+            expires_at=_T0 + timedelta(minutes=10),
+        )
+    assert exc_invalid.value.code == "VAULT_INIT_KEY_POLICY_INVALID"
+
+    mismatch_auth = VaultInitHmacAuthority(
+        {"key_init_1": _HMAC_KEY_CANARY},
+        key_policies={"key_init_1": valid_policy.model_copy(update={"key_id": "other_key"})},
+    )
+    with pytest.raises(ReleaseError) as exc_mismatch:
+        mismatch_auth.issue_authorization(
+            plan=plan,
+            authorization_id="auth_p3",
+            issuer_id="owner-ci-authority",
+            key_id="key_init_1",
+            issued_at=_T0,
+            expires_at=_T0 + timedelta(minutes=10),
+        )
+    assert exc_mismatch.value.code == "VAULT_INIT_KEY_POLICY_MISMATCH"
+
+    purpose_auth = VaultInitHmacAuthority(
+        {"key_init_1": _HMAC_KEY_CANARY},
+        key_policies={
+            "key_init_1": valid_policy.model_copy(update={"authorized_purposes": frozenset()})
+        },
+    )
+    with pytest.raises(ReleaseError) as exc_purpose:
+        purpose_auth.issue_authorization(
+            plan=plan,
+            authorization_id="auth_p4",
+            issuer_id="owner-ci-authority",
+            key_id="key_init_1",
+            issued_at=_T0,
+            expires_at=_T0 + timedelta(minutes=10),
+        )
+    assert exc_purpose.value.code == "VAULT_INIT_PURPOSE_UNAUTHORIZED"
+
+    window_auth = VaultInitHmacAuthority(
+        {"key_init_1": _HMAC_KEY_CANARY},
+        key_policies={
+            "key_init_1": VaultInitSigningKeyPolicy(
+                key_id="key_init_1",
+                authorized_issuers=frozenset({"owner-ci-authority"}),
+                authorized_purposes=frozenset({"runtime_vault_initialization"}),
+                not_before=_T0 + timedelta(minutes=10),
+                not_after=_T0,
+            )
+        },
+    )
+    with pytest.raises(ReleaseError) as exc_window:
+        window_auth.issue_authorization(
+            plan=plan,
+            authorization_id="auth_p5",
+            issuer_id="owner-ci-authority",
+            key_id="key_init_1",
+            issued_at=_T0,
+            expires_at=_T0 + timedelta(minutes=10),
+        )
+    assert exc_window.value.code == "VAULT_INIT_KEY_WINDOW_INVALID"
+
+    not_yet_auth = VaultInitHmacAuthority(
+        {"key_init_1": _HMAC_KEY_CANARY},
+        key_policies={
+            "key_init_1": VaultInitSigningKeyPolicy(
+                key_id="key_init_1",
+                authorized_issuers=frozenset({"owner-ci-authority"}),
+                authorized_purposes=frozenset({"runtime_vault_initialization"}),
+                not_before=_T0 + timedelta(minutes=5),
+                not_after=_T0 + timedelta(minutes=30),
+            )
+        },
+    )
+    with pytest.raises(ReleaseError) as exc_nyv:
+        not_yet_auth.issue_authorization(
+            plan=plan,
+            authorization_id="auth_p6",
+            issuer_id="owner-ci-authority",
+            key_id="key_init_1",
+            issued_at=_T0,
+            expires_at=_T0 + timedelta(minutes=10),
+        )
+    assert exc_nyv.value.code == "VAULT_INIT_KEY_NOT_YET_VALID"
+
+
+def test_group_c4_authorization_issuance_timestamps() -> None:
+    """Group C4: naive timestamps and expires_at <= issued_at fail issuance."""
+    transport = _ExactCasC3Transport()
+    plan = prepare_vault_initialization_readonly(
+        transport=transport,
+        credential=_cred(),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_c4_ts",
+    )
+    auth_issuer = _authority()
+    naive = datetime(2026, 12, 26, 18, 0)
+    for bad_issued, bad_expires in ((naive, _T0 + timedelta(minutes=5)), (_T0, naive)):
+        with pytest.raises(ReleaseError) as exc_ts:
+            auth_issuer.issue_authorization(
+                plan=plan,
+                authorization_id="auth_ts",
+                issuer_id="owner-ci-authority",
+                key_id="key_init_1",
+                issued_at=bad_issued,
+                expires_at=bad_expires,
+            )
+        assert exc_ts.value.code == "INVALID_VAULT_INIT_TIMESTAMPS"
+
+    for bad_exp in (_T0, _T0 - timedelta(minutes=1)):
+        with pytest.raises(ReleaseError) as exc_exp:
+            auth_issuer.issue_authorization(
+                plan=plan,
+                authorization_id="auth_exp",
+                issuer_id="owner-ci-authority",
+                key_id="key_init_1",
+                issued_at=_T0,
+                expires_at=bad_exp,
+            )
+        assert exc_exp.value.code == "EXPIRED_VAULT_INIT_AUTHORIZATION"
+
+
+def test_group_c5_verify_authorization_direct_false_paths() -> None:
+    """Group C5: blank issuer/key, wrong plan_digest, bad sig len, or bad purpose -> False."""
+    transport = _ExactCasC3Transport()
+    plan = prepare_vault_initialization_readonly(
+        transport=transport,
+        credential=_cred(),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_c5_direct",
+    )
+    auth_issuer = _authority()
+    auth = auth_issuer.issue_authorization(
+        plan=plan,
+        authorization_id="auth_c5",
+        issuer_id="owner-ci-authority",
+        key_id="key_init_1",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(minutes=10),
+    )
+    assert auth_issuer.verify_initialization_authorization(auth, plan=plan, now=_T0) is True
+    for update in (
+        {"issuer_id": "   "},
+        {"key_id": "   "},
+        {"plan_digest": f"sha256:{'0' * 64}"},
+        {"signature": "abcd"},
+        {"operation_purpose": "release_approval"},
+    ):
+        assert (
+            auth_issuer.verify_initialization_authorization(
+                auth.model_copy(update=update),
+                plan=plan,
+                now=_T0,
+            )
+            is False
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -707,7 +946,7 @@ def test_group_e_recovery_replay_conflicts_and_post_write_verification() -> None
     # Different bundle already initialized refuses uncertain replay
     t_diff = _ExactCasC3Transport(head_sha=_CONCURRENT_SHA)
     t_diff.seed_initialized(now=_T0 + timedelta(seconds=10), run_id="run_other_init")
-    with pytest.raises(StorageError, match="replay is uncertain"):
+    with pytest.raises(StorageError, match="durable replay provenance is unavailable"):
         execute_authorized_vault_initialization(
             transport=t_diff,
             credential=_cred(),
@@ -718,6 +957,7 @@ def test_group_e_recovery_replay_conflicts_and_post_write_verification() -> None
             expected_careeros_app_sha=_APP_SHA,
             now_fn=lambda: _T0 + timedelta(minutes=1),
         )
+    assert t_diff.write_methods == []
 
     # Contradictory readback and altered unrelated files fail closed
     t_contra = _ExactCasC3Transport(contradictory_readback=True)
@@ -745,6 +985,175 @@ def test_group_e_recovery_replay_conflicts_and_post_write_verification() -> None
             expected_careeros_app_sha=_APP_SHA,
             now_fn=lambda: _T0 + timedelta(minutes=1),
         )
+
+
+def test_group_e2_post_write_invalid_or_non_advancing_revision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Group E2: post-write invalid or non-advancing revision SHA fails closed."""
+    import careeros.vault.initialization as init_mod
+
+    transport = _ExactCasC3Transport()
+    plan = prepare_vault_initialization_readonly(
+        transport=transport,
+        credential=_cred(),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_e2_sha",
+    )
+    auth_issuer = _authority()
+    auth = auth_issuer.issue_authorization(
+        plan=plan,
+        authorization_id="auth_e2_sha",
+        issuer_id="owner-ci-authority",
+        key_id="key_init_1",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(minutes=15),
+    )
+
+    for bad_rev_id in ("not-a-git-oid", _BASE_SHA):
+
+        def _bad_guarded(rev_id: str = bad_rev_id, **kwargs: object) -> VaultBootstrapReport:
+            del kwargs
+            return VaultBootstrapReport(
+                status="initialized",
+                revision=0,
+                revision_id=rev_id,
+                manifest_digest=plan.canonical_manifest_digest,
+                file_paths=plan.canonical_file_paths,
+                mutated=True,
+            )
+
+        monkeypatch.setattr(init_mod, "bootstrap_remote_vault_guarded", _bad_guarded)
+        with pytest.raises(StorageError, match="invalid or non-advancing SHA"):
+            execute_authorized_vault_initialization(
+                transport=transport,
+                credential=_cred(),
+                policy=_policy(for_production=False),
+                plan=plan,
+                authorization=auth,
+                verifier=auth_issuer,
+                expected_careeros_app_sha=_APP_SHA,
+                now_fn=lambda: _T0 + timedelta(minutes=1),
+            )
+
+
+def test_group_e3_post_write_verification_contradicts_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Group E3: post-write HEAD mismatch after guarded write fails closed."""
+    import careeros.vault.initialization as init_mod
+
+    t_fresh = _ExactCasC3Transport()
+    plan = prepare_vault_initialization_readonly(
+        transport=t_fresh,
+        credential=_cred(),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_e3_contra",
+    )
+    auth_issuer = _authority()
+    auth = auth_issuer.issue_authorization(
+        plan=plan,
+        authorization_id="auth_e3_contra",
+        issuer_id="owner-ci-authority",
+        key_id="key_init_1",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(minutes=15),
+    )
+
+    bundle = build_canonical_initial_bundle(now=_T0, run_id="run_e3_contra")
+    t_fresh._trees[_NEW_TREE_SHA] = _unrel_entries() + [
+        {"path": "state", "type": "tree", "mode": "040000", "sha": _UNREL_SHA},
+        *[
+            {"path": p, "type": "blob", "mode": "100644", "sha": _UNREL_SHA}
+            for p in sorted(bundle.all_files())
+        ],
+    ]
+    t_fresh._commits[_NEW_COMMIT_SHA] = _NEW_TREE_SHA
+    t_fresh._blobs[_NEW_COMMIT_SHA] = dict(bundle.all_files())
+
+    def _fake_guarded(**kwargs: object) -> VaultBootstrapReport:
+        del kwargs
+        t_fresh.head_sha = _NEW_COMMIT_SHA
+        return VaultBootstrapReport(
+            status="initialized",
+            revision=0,
+            revision_id=_CONCURRENT_SHA,
+            manifest_digest=plan.canonical_manifest_digest,
+            file_paths=plan.canonical_file_paths,
+            mutated=True,
+        )
+
+    monkeypatch.setattr(init_mod, "bootstrap_remote_vault_guarded", _fake_guarded)
+    with pytest.raises(StorageError, match="Independent post-write vault verification failed"):
+        execute_authorized_vault_initialization(
+            transport=t_fresh,
+            credential=_cred(),
+            policy=_policy(for_production=False),
+            plan=plan,
+            authorization=auth,
+            verifier=auth_issuer,
+            expected_careeros_app_sha=_APP_SHA,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+
+
+def test_group_e4_fail_closed_replay_without_durable_provenance() -> None:
+    """Group E4: matching bundle or unrelated count without durable provenance fails closed."""
+    t_base = _ExactCasC3Transport()
+    plan = prepare_vault_initialization_readonly(
+        transport=t_base,
+        credential=_cred(),
+        policy=_policy(for_production=True),
+        careeros_app_sha=_APP_SHA,
+        now=_T0,
+        run_id="run_e4_replay",
+    )
+    auth_issuer = _authority()
+    auth = auth_issuer.issue_authorization(
+        plan=plan,
+        authorization_id="auth_e4_replay",
+        issuer_id="owner-ci-authority",
+        key_id="key_init_1",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(minutes=15),
+    )
+
+    # Matching canonical bundle at new HEAD without durable provenance -> rejected, zero writes
+    t_match = _ExactCasC3Transport(head_sha=_NEW_COMMIT_SHA)
+    t_match.seed_initialized(now=_T0, run_id="run_e4_replay")
+    with pytest.raises(StorageError, match="durable replay provenance is unavailable"):
+        execute_authorized_vault_initialization(
+            transport=t_match,
+            credential=_cred(),
+            policy=_policy(for_production=False),
+            plan=plan,
+            authorization=auth,
+            verifier=auth_issuer,
+            expected_careeros_app_sha=_APP_SHA,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+    assert t_match.write_methods == []
+
+    # Same unrelated-file count (2) but different unrelated-file identities -> rejected, zero writes
+    t_swapped = _ExactCasC3Transport(head_sha=_NEW_COMMIT_SHA)
+    t_swapped.seed_initialized(now=_T0, run_id="run_e4_replay")
+    t_swapped._trees[_BASE_TREE_SHA][1]["path"] = "OTHER_FILE.md"
+    with pytest.raises(StorageError, match="durable replay provenance is unavailable"):
+        execute_authorized_vault_initialization(
+            transport=t_swapped,
+            credential=_cred(),
+            policy=_policy(for_production=False),
+            plan=plan,
+            authorization=auth,
+            verifier=auth_issuer,
+            expected_careeros_app_sha=_APP_SHA,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+        )
+    assert t_swapped.write_methods == []
 
 
 # ---------------------------------------------------------------------------
