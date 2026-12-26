@@ -538,6 +538,7 @@ def authorize_deployment_transition(
     event_digest: Sha256Digest | None = None,
     expected_approval_payload_digest: Sha256Digest | None = None,
     expected_content_bytes: bytes | None = None,
+    native_preparation_digest: Sha256Digest | None = None,
     ttl_minutes: int = 15,
     for_production: bool = True,
 ) -> tuple[AuthenticatedTransitionToken | None, list[str]]:
@@ -648,6 +649,7 @@ def authorize_deployment_transition(
         deployment_identifier=deployment_identifier,
         event_digest=event_digest,
         policy_version=auth_context.policy_version,
+        native_preparation_digest=native_preparation_digest,
     )
     payload_digest = compute_authorization_payload_digest(op_ctx)
     envelope = authority.issue_receipt(

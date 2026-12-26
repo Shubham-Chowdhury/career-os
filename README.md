@@ -19,7 +19,7 @@
 
 ---
 
-> **Current Status:** Phases 2–5, `T-601` Parts 1 & 2 (`CI #59`), `T-602` (`CI #66`), `T-701` Parts 1 & 2 (`CI #85`), `T-702` (`CI #108` at `e4ee6f5`: `467 passed`, `95.68%` agg), and `Prompt 016-C` (`CI #117` at `f0fff18`: `499 passed`, `96%` overall, `95.84%` agg, `candidate.py` `98.48%`, `pipeline.py` `97.15%`) are **Hosted Synthetic CI-Verified (not production-qualified)**. `Prompt 016-D1` (`automation/browser_stage.py`, candidate-bound `browser-qa.yml`) is **implemented and awaiting hosted `CI #118` & candidate-bound Browser QA**. `Prompt 016-D2`, `CP-6`, `CP-7`, manual accessibility review, and `Phase 8` remain **PENDING**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production scheduling & publishing are DISABLED.** Zero modifications have been made to `Portfolio`.
+> **Current Status:** Phases 2–5, `T-601` Parts 1 & 2 (`CI #59`), `T-602` (`CI #66`), `T-701` Parts 1 & 2 (`CI #85`), `T-702` (`CI #108` at `e4ee6f5`: `467 passed`, `95.68%` agg), `Prompt 016-C` (`CI #117` at `f0fff18`: `499 passed`, `95.84%` agg), and `Prompt 016-D1a1` (`CI #120` at `938f118`: `504 passed`, `96%` overall, `95.90%` agg, `browser_stage.py` `98.52%`; `Browser QA #2` `runs/51941929438` `SUCCESS` in `candidate_bound` mode) are **Hosted Synthetic CI-Verified (not production-qualified)**. `Prompt 016-D2` (`automation/release_stage.py`, `candidate_release_integration` workflow mode) is **implemented and awaiting hosted `CI #121` & hosted integration verification**. `CP-6`, `CP-7`, manual accessibility review, and `Phase 8` remain **PENDING / NOT STARTED**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production scheduling & publishing are DISABLED.** Zero modifications have been made to `Portfolio`.
 
 ---
 

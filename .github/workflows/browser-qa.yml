@@ -10,6 +10,7 @@ on:
         default: candidate_bound
         options:
           - candidate_bound
+          - candidate_release_integration
           - legacy_fixture
 
 permissions:
@@ -55,8 +56,8 @@ jobs:
           npm ci --ignore-scripts
           npx playwright install --with-deps chromium
 
-      - name: Install system PDF, font, and DOCX tools (candidate_bound only)
-        if: ${{ (inputs.mode || 'candidate_bound') == 'candidate_bound' }}
+      - name: Install system PDF, font, and DOCX tools (candidate modes)
+        if: ${{ (inputs.mode || 'candidate_bound') == 'candidate_bound' || inputs.mode == 'candidate_release_integration' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -67,8 +68,8 @@ jobs:
           pdftoppm -v
           libreoffice --version
 
-      - name: Install pinned Typst v0.14.2 binary (candidate_bound only, SHA-256 & size verified)
-        if: ${{ (inputs.mode || 'candidate_bound') == 'candidate_bound' }}
+      - name: Install pinned Typst v0.14.2 binary (candidate modes, SHA-256 & size verified)
+        if: ${{ (inputs.mode || 'candidate_bound') == 'candidate_bound' || inputs.mode == 'candidate_release_integration' }}
         run: |
           TYPST_VERSION="0.14.2"
           TYPST_ARCHIVE="typst-x86_64-unknown-linux-musl.tar.xz"
@@ -290,6 +291,337 @@ jobs:
                   encoding="utf-8",
               )
               print("Candidate-bound hosted Playwright QA verified (synthetic only).")
+          '
+
+      - name: Run full two-candidate authenticated release and rollback integration (synthetic)
+        if: ${{ inputs.mode == 'candidate_release_integration' }}
+        run: |
+          python -c '
+          import json, os, subprocess, sys, tempfile
+          from datetime import UTC, datetime, timedelta
+          from pathlib import Path
+          from careeros.automation import (
+              SyntheticReleaseAuthorities,
+              build_candidate_release_binding,
+              build_synthetic_authoritative_collector,
+              build_synthetic_initial_vault_bundle,
+              create_synthetic_portfolio_repo,
+              execute_authenticated_candidate_release,
+              execute_authenticated_candidate_rollback,
+              prepare_authoritative_candidate,
+              start_candidate_browser_fixture_server,
+              verify_candidate_for_browser_qa,
+          )
+          from careeros.cv.models import ContactDisclosurePolicy
+          from careeros.knowledge.entities import ApprovalRecord
+          from careeros.knowledge.enums import ProvenanceSource, PublicationDestination
+          from careeros.knowledge.privacy import record_content_digest
+          from careeros.portfolio.models import (
+              DEFAULT_CONTENT_PATH,
+              DEFAULT_PUBLIC_CV_PATH,
+              PortfolioContent,
+          )
+          from careeros.release.deployment import DeploymentTargetConfig
+          from careeros.release.persistence import AuthenticatedReleasePersistence
+          from careeros.release.provider import MockGitHubNativeTransport
+          from careeros.release.store import FileReleaseStorage, build_release_store_snapshot
+          from careeros.vault.store import FileVaultStorage
+
+          def run_playwright(prep, storage, port_rev, shot_dir):
+              cid, errs = verify_candidate_for_browser_qa(
+                  prep, vault_storage=storage, expected_portfolio_source_revision=port_rev
+              )
+              if errs or cid is None:
+                  print("Candidate verification failed:", errs, file=sys.stderr)
+                  sys.exit(1)
+              assert prep.portfolio_content is not None and prep.pdf_bytes is not None
+              assert prep.portfolio_content.public_cv is not None
+              shot_dir.mkdir(parents=True, exist_ok=True)
+              server, thread, url, exp = start_candidate_browser_fixture_server(
+                  content=prep.portfolio_content,
+                  pdf_bytes=prep.pdf_bytes,
+                  candidate_id=cid,
+                  cv_download_path=prep.portfolio_content.public_cv.download_path,
+              )
+              try:
+                  full_env = {
+                      **os.environ,
+                      "CAREEROS_FIXTURE_URL": url,
+                      "CAREEROS_BROWSER_QA_OUT": str(shot_dir),
+                      "CAREEROS_FIXTURE_ID": "cand_preview_v1",
+                      "CAREEROS_CANDIDATE_ID": cid,
+                      "CAREEROS_CV_URL_PATH": exp["cv_url_path"],
+                      "CAREEROS_CONTENT_URL_PATH": exp["content_url_path"],
+                      "CAREEROS_EXPECTED_CV_SHA256": exp["pdf_digest"],
+                      "CAREEROS_EXPECTED_HTML_SHA256": exp["html_digest"],
+                      "CAREEROS_EXPECTED_CONTENT_SHA256": exp["content_bytes_digest"],
+                  }
+                  res = subprocess.run(
+                      ["node", "browser_qa/run_playwright_qa.mjs"],
+                      env=full_env,
+                      timeout=300,
+                      check=False,
+                  )
+                  if res.returncode != 0:
+                      sys.exit(res.returncode)
+              finally:
+                  server.shutdown()
+                  server.server_close()
+                  thread.join(timeout=5)
+              report = json.loads((shot_dir / "browser_qa_report.json").read_text(encoding="utf-8"))
+              return cid, report, exp
+
+          now = datetime.now(UTC)
+          out_dir = Path("browser_qa_artifacts")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          gh_sha = os.environ.get("GITHUB_SHA", "a" * 40)
+          base_oid = (gh_sha.lower() if len(gh_sha) == 40 else "a" * 40)
+          repo_name = "example-synth/portfolio-v2"
+          branch = "main"
+          policy = ContactDisclosurePolicy(include_public_emails=["public@example.dev"])
+          preserved = ("index.html", "src/App.tsx", "src/index.css")
+          target_cfg = DeploymentTargetConfig(
+              repository=repo_name,
+              branch=branch,
+              deployment_target="synthetic_pages",
+              allowed_content_paths=frozenset({DEFAULT_CONTENT_PATH, DEFAULT_PUBLIC_CV_PATH}),
+          )
+
+          with tempfile.TemporaryDirectory(prefix="careeros_rel_e2e_") as tmp:
+              tmp_root = Path(tmp)
+              vault = FileVaultStorage(tmp_root / "vault")
+              init_bundle = build_synthetic_initial_vault_bundle(now=now, run_id="run_e2e_init")
+              vault.commit_bundle(init_bundle, expected_revision="0")
+
+              init_content = PortfolioContent()
+              repo_dir = create_synthetic_portfolio_repo(tmp_root / "portfolio", init_content)
+              initial_files = {
+                  DEFAULT_CONTENT_PATH: init_content.canonical_json().encode("utf-8"),
+                  "index.html": (repo_dir / "index.html").read_bytes(),
+                  "src/App.tsx": (repo_dir / "src" / "App.tsx").read_bytes(),
+                  "src/index.css": (repo_dir / "src" / "index.css").read_bytes(),
+              }
+              transport = MockGitHubNativeTransport(
+                  repository=repo_name,
+                  branch=branch,
+                  initial_commit_sha=base_oid,
+                  initial_files=initial_files,
+              )
+              authorities = SyntheticReleaseAuthorities()
+              rel_storage = FileReleaseStorage(tmp_root / "release_store")
+              rel_storage.commit_snapshot(
+                  build_release_store_snapshot(revision=0, updated_at=now),
+                  expected_revision=0,
+              )
+              persistence = AuthenticatedReleasePersistence(
+                  rel_storage,
+                  receipt_authority=authorities.release_authority,
+                  expected_issuer_id="synth_release_issuer",
+                  allow_synthetic=True,
+              )
+
+              # Candidate 1: prepare -> Playwright -> release -> deploy -> HTTP verify -> PUBLISHED
+              prep1 = prepare_authoritative_candidate(
+                  run_id="run_e2e_cand_001",
+                  vault_storage=vault,
+                  collector=build_synthetic_authoritative_collector("b" * 40),
+                  portfolio_repo_root=repo_dir,
+                  owner_contact_policy=policy,
+                  now=now,
+                  portfolio_source_revision=base_oid,
+                  render_output_dir=tmp_root / "render_c1",
+                  for_production=False,
+              )
+              assert prep1.status == "ready_for_browser_qa", prep1.blockers
+              shot1 = out_dir / "cand1"
+              cid1, rep1, exp1 = run_playwright(prep1, vault, base_oid, shot1)
+              h1, h1_errs = build_candidate_release_binding(
+                  prep1,
+                  vault_storage=vault,
+                  expected_portfolio_source_revision=base_oid,
+                  browser_report=rep1,
+                  expected_html_digest=exp1["html_digest"],
+                  expected_content_bytes_digest=exp1["content_bytes_digest"],
+                  screenshot_dir=shot1,
+                  evaluation_time=now,
+                  expected_browser_candidate_id=cid1,
+                  for_production=False,
+              )
+              assert h1 is not None and not h1_errs, h1_errs
+              out1 = execute_authenticated_candidate_release(
+                  handoff=h1,
+                  persistence=persistence,
+                  transport=transport,
+                  target_config=target_cfg,
+                  authorities=authorities,
+                  evaluation_time=now,
+                  deployment_identifier="dep_e2e_001",
+                  event_prefix="e1",
+                  for_production=False,
+              )
+              assert out1.status == "published", out1.model_dump()
+              assert out1.target_commit_sha is not None
+              c1_commit = out1.target_commit_sha
+              c1_rel_id = h1.identity.release_id
+
+              # Candidate 2: controlled authorized source change on top of Candidate 1 HEAD
+              t2 = now + timedelta(minutes=5)
+              cur_b, cur_rev = vault.load_bundle()
+              upd_claims = []
+              new_approvals = list(cur_b.knowledge.approvals)
+              for clm in cur_b.knowledge.claims:
+                  if clm.entity_id == "proj_cvpub01":
+                      c2 = clm.model_copy(
+                          update={"text": f"{clm.text} Verified v2 update.", "updated_at": t2}
+                      )
+                      upd_claims.append(c2)
+                      new_approvals.append(
+                          ApprovalRecord(
+                              id="appr_e2e_c2_clm",
+                              target_id=c2.id,
+                              target_digest=record_content_digest(c2),
+                              destination=PublicationDestination.PUBLIC_PORTFOLIO,
+                              decision="approved",
+                              approved_at=t2,
+                              approver="owner",
+                              provenance=ProvenanceSource.OWNER_MANUAL,
+                              created_at=t2,
+                              updated_at=t2,
+                          )
+                      )
+                  else:
+                      upd_claims.append(clm)
+              snap2 = cur_b.knowledge.model_copy(
+                  update={"claims": upd_claims, "approvals": new_approvals}
+              )
+              vault.commit_bundle(
+                  cur_b.model_copy(
+                      update={
+                          "knowledge": snap2,
+                          "revision": cur_b.revision + 1,
+                          "updated_at": t2,
+                      }
+                  ),
+                  expected_revision=cur_rev.revision_id,
+              )
+              c1_content_raw = transport.read_file(c1_commit, DEFAULT_CONTENT_PATH)
+              assert c1_content_raw is not None
+              (repo_dir / DEFAULT_CONTENT_PATH).write_bytes(c1_content_raw)
+              prep2 = prepare_authoritative_candidate(
+                  run_id="run_e2e_cand_002",
+                  vault_storage=vault,
+                  collector=build_synthetic_authoritative_collector("c" * 40),
+                  portfolio_repo_root=repo_dir,
+                  owner_contact_policy=policy,
+                  now=t2,
+                  portfolio_source_revision=c1_commit,
+                  render_output_dir=tmp_root / "render_c2",
+                  for_production=False,
+              )
+              assert prep2.status == "ready_for_browser_qa", prep2.blockers
+              shot2 = out_dir / "cand2"
+              cid2, rep2, exp2 = run_playwright(prep2, vault, c1_commit, shot2)
+              h2, h2_errs = build_candidate_release_binding(
+                  prep2,
+                  vault_storage=vault,
+                  expected_portfolio_source_revision=c1_commit,
+                  browser_report=rep2,
+                  expected_html_digest=exp2["html_digest"],
+                  expected_content_bytes_digest=exp2["content_bytes_digest"],
+                  screenshot_dir=shot2,
+                  evaluation_time=t2,
+                  previous_release_id=c1_rel_id,
+                  expected_browser_candidate_id=cid2,
+                  for_production=False,
+              )
+              assert h2 is not None and not h2_errs, h2_errs
+              out2 = execute_authenticated_candidate_release(
+                  handoff=h2,
+                  persistence=persistence,
+                  transport=transport,
+                  target_config=target_cfg,
+                  authorities=authorities,
+                  evaluation_time=t2,
+                  deployment_identifier="dep_e2e_002",
+                  event_prefix="e2",
+                  http_fail_cv_status=503,
+                  for_production=False,
+              )
+              assert out2.status == "verification_failed", out2.model_dump()
+              assert out2.last_verified_release_id == c1_rel_id
+              rb2 = execute_authenticated_candidate_rollback(
+                  persistence=persistence,
+                  transport=transport,
+                  target_config=target_cfg,
+                  authorities=authorities,
+                  failing_release_id=h2.identity.release_id,
+                  incident_reference="inc_e2e_002",
+                  content_repo_path=DEFAULT_CONTENT_PATH,
+                  cv_repo_path=DEFAULT_PUBLIC_CV_PATH,
+                  cv_url_path=h2.cv_url_path,
+                  preserved_presentation_paths=preserved,
+                  evaluation_time=t2,
+                  for_production=False,
+              )
+              assert rb2.status == "restored", rb2.model_dump()
+              assert rb2.rollback_commit_sha not in {c1_commit, out2.target_commit_sha}
+              assert rb2.last_verified_release_id == c1_rel_id
+              assert rb2.unrelated_presentation_preserved is True
+
+              report_out = {
+                  "mode": "candidate_release_integration",
+                  "candidate_1": {
+                      "candidate_id": cid1,
+                      "release_id": c1_rel_id,
+                      "original_core_qa_report_digest": h1.identity.original_core_qa_report_digest,
+                      "final_qa_report_digest": h1.identity.final_qa_report_digest,
+                      "qa_execution_receipt_id": out1.qa_execution_receipt_id,
+                      "approval_receipt_id": out1.approval_receipt_id,
+                      "deployment_authorization_receipt_id": out1.deployment_authorization_receipt_id,
+                      "verification_receipt_id": out1.verification_receipt_id,
+                      "base_commit_sha": out1.base_commit_sha,
+                      "target_commit_sha": out1.target_commit_sha,
+                      "http_verified": out1.http_verified,
+                      "persisted_state": out1.persisted_state.value if out1.persisted_state else None,
+                  },
+                  "candidate_2": {
+                      "candidate_id": cid2,
+                      "release_id": h2.identity.release_id,
+                      "original_core_qa_report_digest": h2.identity.original_core_qa_report_digest,
+                      "final_qa_report_digest": h2.identity.final_qa_report_digest,
+                      "qa_execution_receipt_id": out2.qa_execution_receipt_id,
+                      "approval_receipt_id": out2.approval_receipt_id,
+                      "deployment_authorization_receipt_id": out2.deployment_authorization_receipt_id,
+                      "base_commit_sha": out2.base_commit_sha,
+                      "target_commit_sha": out2.target_commit_sha,
+                      "http_verified": out2.http_verified,
+                      "http_errors": list(out2.http_errors),
+                      "persisted_state_before_rollback": (
+                          out2.persisted_state.value if out2.persisted_state else None
+                      ),
+                  },
+                  "rollback": {
+                      "status": rb2.status,
+                      "prior_release_id": rb2.prior_release_id,
+                      "original_prior_commit_sha": rb2.original_prior_commit_sha,
+                      "failing_commit_sha": rb2.failing_commit_sha,
+                      "rollback_commit_sha": rb2.rollback_commit_sha,
+                      "rollback_tree_sha": rb2.rollback_tree_sha,
+                      "rollback_authorization_receipt_id": rb2.rollback_authorization_receipt_id,
+                      "recovery_receipt_id": rb2.recovery_receipt_id,
+                      "persisted_state": rb2.persisted_state.value if rb2.persisted_state else None,
+                      "unrelated_presentation_preserved": rb2.unrelated_presentation_preserved,
+                  },
+                  "last_verified_release_id": rb2.last_verified_release_id,
+                  "production_mutation_performed": False,
+                  "production_publishing_enabled": False,
+                  "manual_a11y_review_required": True,
+              }
+              (out_dir / "candidate_release_integration_report.json").write_text(
+                  json.dumps(report_out, indent=2),
+                  encoding="utf-8",
+              )
+              print("Hosted two-candidate authenticated release & rollback integration PASSED (synthetic).")
           '
 
       - name: Upload sanitized browser QA report and screenshots
