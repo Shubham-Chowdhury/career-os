@@ -9,7 +9,7 @@
 [![scikit-learn](https://img.shields.io/badge/scikit--learn-CPU_ML-F7931E?style=for-the-badge&logo=scikit-learn&logoColor=white)](https://scikit-learn.org/)
 [![Playwright](https://img.shields.io/badge/Playwright-Visual_QA-2EAD33?style=for-the-badge&logo=playwright&logoColor=white)](https://playwright.dev/)
 [![Ruff & Mypy](https://img.shields.io/badge/Ruff_+_Mypy-Strict-000000?style=for-the-badge&logo=ruff&logoColor=white)](pyproject.toml)
-[![CI Tests](https://img.shields.io/badge/Pytest-451%20Passed%20·%2096%25%20Cov-22C55E?style=for-the-badge)](tests)
+[![CI Tests](https://img.shields.io/badge/Pytest-509%20Passed%20·%2096%25%20Cov-22C55E?style=for-the-badge)](tests)
 
 *Automates GitHub project discovery, certificate OCR ingestion, 9-dimensional project ranking, ATS-friendly PDF/DOCX CV generation, and design-preserving portfolio updates at **$0 recurring operating cost**.*
 
@@ -19,7 +19,7 @@
 
 ---
 
-> **Current Status:** Phases 2–5, `T-601` Parts 1 & 2 (`CI #59`), `T-602` (`CI #66`), `T-701` Parts 1 & 2 (`CI #85`), `T-702` (`CI #108` at `e4ee6f5`: `467 passed`, `95.68%` agg), `Prompt 016-C` (`CI #117` at `f0fff18`: `499 passed`, `95.84%` agg), and `Prompt 016-D1a1` (`CI #120` at `938f118`: `504 passed`, `96%` overall, `95.90%` agg, `browser_stage.py` `98.52%`; `Browser QA #2` `runs/51941929438` `SUCCESS` in `candidate_bound` mode) are **Hosted Synthetic CI-Verified (not production-qualified)**. `Prompt 016-D2` (`automation/release_stage.py`, `candidate_release_integration` workflow mode) is **implemented and awaiting hosted `CI #121` & hosted integration verification**. `CP-6`, `CP-7`, manual accessibility review, and `Phase 8` remain **PENDING / NOT STARTED**; `OQ-05` and `OQ-07` remain open (manual approval default). **Production scheduling & publishing are DISABLED.** Zero modifications have been made to `Portfolio`.
+> **Current Status:** Phases 2–5, `T-601` (`CI #59`), `T-602` (`CI #66`), `T-701` (`CI #85`), `T-702` (`CI #108`: `467 passed`), and `T-703` (`CI #122` at `fb88e1f`: `509 passed`, `96%` overall, `95.83%` agg, `release_stage.py` `92.33%`, `persistence.py` `90.99%`; `Browser QA #4` `runs/51949334171` `SUCCESS` in `candidate_release_integration` mode) are **Hosted Synthetic CI-Verified (not production-qualified)**. Owner decisions (`career-os` PUBLIC, `career-vault` PRIVATE, mandatory manual approval, $0 cloud-only, 240h manual cadence) are confirmed in private `career-vault/OWNER_INPUTS.md` (planning only). `CP-6`, `CP-7`, interactive manual accessibility review, and `Phase 8` (`T-801`, `T-802`) remain **PENDING / NOT STARTED**. **Production scheduling & publishing are DISABLED.** Zero modifications have been made to the live Portfolio.
 
 ---
 
@@ -47,7 +47,7 @@ flowchart LR
     QA --> REL["Release State Machine<br/>(Preview · Approve · Rollback)"]
 ```
 
-1. **`career-os`** *(Private)*: Application source code (`src/careeros/`), Pydantic v2 schemas, Typst templates, QA suites, and workflows.
+1. **`career-os`** *(Public)*: Application source code (`src/careeros/`), Pydantic v2 schemas, Typst templates, QA suites, and workflows (no personal records or secrets; originally assumed private in Phase 1, confirmed public by owner).
 2. **`career-vault`** *(Private)*: Canonical JSON career knowledge base, certificates, preferences, and release history.
 3. **Existing Portfolio** *(Owner's repo)*: Existing website implementation + content-only adapter + downloadable public CV.
 
@@ -67,7 +67,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full module boundaries and 
 | **Portfolio Integration** | Content-only discovery & patching with zero visual design drift | Content adapter contracts |
 | **QA Engine (`MOD-07`)** | Privacy/PII scan, hallucination grounding, artifact & Playwright checks | Pytest, Playwright (`browser_qa/`) |
 | **Release Orchestrator** | Atomic state machine, preview verification, authenticated publish & rollback | GitHub Actions, HTTP verifier |
-| **Pipeline Integration** | Authoritative vault -> CV render -> portfolio -> `CV_RELEASE` core QA -> candidate-bound browser QA (`automation/candidate.py`, `browser_stage.py`) | Pending `CI #118` & `016-D2` |
+| **Pipeline Integration** | Authoritative vault -> CV render -> portfolio -> `CV_RELEASE` core QA -> candidate-bound browser QA -> release & rollback (`automation/candidate.py`, `browser_stage.py`, `release_stage.py`) | `CI #122` & `Browser QA #4` Synthetic-Verified; Phase 8 Pending |
 
 ---
 

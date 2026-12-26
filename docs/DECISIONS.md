@@ -16,7 +16,7 @@
 ### `ADR-002` — Three-Repository Separation (`career-os`, `career-vault`, `portfolio`)
 * **Context:** Application logic, private personal data/certificates, and public website code have different security and lifecycle boundaries.
 * **Alternatives Considered:** Single monorepo vs. three logical repositories.
-* **Selected Approach:** `career-os` (private app), `career-vault` (private data), and existing portfolio repo (public/private website).
+* **Selected Approach:** `career-os` (confirmed **Public** by owner; originally assumed private in Phase 1), `career-vault` (**Private** personal data), and existing portfolio repo (website). Public `career-os` must never contain personal records, private repo IDs, credentials, or raw private CI artifacts.
 * **Technical Justification:** Prevents accidental leakage of private certificates/PII into public website history or application code.
 * **Consequences:** Requires cross-repo GitHub App / fine-grained PAT permissions in CI.
 * **Reconsideration:** Never merge `career-vault` into a public repository.
