@@ -47,6 +47,7 @@ from careeros.vault.live_init import (
 from careeros.vault.models import VAULT_PATH_MANIFEST, VaultRevisionHandle
 
 _T0 = datetime(2026, 12, 27, 2, 0, tzinfo=UTC)
+_FIXED_INIT_RUN_ID = "run_live_plan_001"
 _APP_SHA = "a11b015898fbcb66fb5f0815168aedd4dacfa6e3"
 _BASE_SHA = "1" * 40
 _WF_SHA = _BASE_SHA
@@ -303,7 +304,7 @@ def _prepare_plan(transport: _MockLiveGitHubTransport) -> VaultInitializationPla
         ),
         careeros_app_sha=_APP_SHA,
         now=_T0,
-        run_id="run_live_plan_001",
+        run_id=_FIXED_INIT_RUN_ID,
     )
 
 
@@ -863,14 +864,16 @@ def test_group_h_1_frozen_plan_reconstruction_succeeds() -> None:
         transport=t_ok,
         credential=_cred(),
         policy=_live_policy(allow_live_execution=True),
-        careeros_app_sha=_APP_SHA,
-        fixed_now=_T0,
-        fixed_run_id="run_live_prep_001",
+        careeros_app_sha=plan.careeros_app_sha,
+        fixed_now=plan.initialization_now,
+        fixed_run_id=plan.initialization_run_id,
         approved_plan_digest=plan.plan_digest,
-        approved_base_head_sha=_BASE_SHA,
+        approved_base_head_sha=plan.expected_head_sha,
     )
     assert rebuilt.plan_digest == plan.plan_digest
     assert rebuilt.expected_head_sha == _BASE_SHA
+    assert rebuilt.initialization_now == _T0
+    assert rebuilt.initialization_run_id == _FIXED_INIT_RUN_ID
     assert t_ok.write_methods == []
 
 
@@ -881,11 +884,11 @@ def test_group_h_2_frozen_plan_rejects_drift() -> None:
     policy = _live_policy(allow_live_execution=True)
 
     drift_cases: tuple[tuple[datetime, str, str, str, str], ...] = (
-        (_T0 + timedelta(seconds=1), "run_live_prep_001", _APP_SHA, _BASE_SHA, plan.plan_digest),
+        (_T0 + timedelta(seconds=1), _FIXED_INIT_RUN_ID, _APP_SHA, _BASE_SHA, plan.plan_digest),
         (_T0, "run_live_prep_999", _APP_SHA, _BASE_SHA, plan.plan_digest),
-        (_T0, "run_live_prep_001", "9" * 40, _BASE_SHA, plan.plan_digest),
-        (_T0, "run_live_prep_001", _APP_SHA, _CONCURRENT_SHA, plan.plan_digest),
-        (_T0, "run_live_prep_001", _APP_SHA, _BASE_SHA, f"sha256:{'0' * 64}"),
+        (_T0, _FIXED_INIT_RUN_ID, "9" * 40, _BASE_SHA, plan.plan_digest),
+        (_T0, _FIXED_INIT_RUN_ID, _APP_SHA, _CONCURRENT_SHA, plan.plan_digest),
+        (_T0, _FIXED_INIT_RUN_ID, _APP_SHA, _BASE_SHA, f"sha256:{'0' * 64}"),
     )
     for fixed_now, fixed_run_id, app_sha, base_head, plan_digest in drift_cases:
         with pytest.raises(ReleaseError) as exc:
@@ -900,6 +903,7 @@ def test_group_h_2_frozen_plan_rejects_drift() -> None:
                 approved_base_head_sha=base_head,
             )
         assert exc.value.code == "VAULT_INIT_PLAN_MISMATCH"
+    assert t_ok.write_methods == []
 
 
 def test_group_h_3_frozen_plan_rejects_invalid_inputs() -> None:
@@ -915,7 +919,7 @@ def test_group_h_3_frozen_plan_rejects_invalid_inputs() -> None:
             policy=policy,
             careeros_app_sha=_APP_SHA,
             fixed_now=datetime(2026, 12, 27, 2, 0),
-            fixed_run_id="run_live_prep_001",
+            fixed_run_id=_FIXED_INIT_RUN_ID,
             approved_plan_digest=plan.plan_digest,
             approved_base_head_sha=_BASE_SHA,
         )
@@ -977,9 +981,9 @@ def _workflow_env(plan: VaultInitializationPlan) -> dict[str, str]:
         "CAREEROS_APP_SHA": _APP_SHA,
         "CONFIRM_LIVE_INIT": LIVE_VAULT_INIT_CONFIRMATION,
         "APPROVED_PLAN_DIGEST": plan.plan_digest,
-        "APPROVED_BASE_HEAD_SHA": _BASE_SHA,
-        "FIXED_INIT_TIMESTAMP": _T0.isoformat(),
-        "FIXED_INIT_RUN_ID": "run_live_prep_001",
+        "APPROVED_BASE_HEAD_SHA": plan.expected_head_sha,
+        "FIXED_INIT_TIMESTAMP": plan.initialization_now.isoformat(),
+        "FIXED_INIT_RUN_ID": plan.initialization_run_id,
         "COST_RECHECK_ATTESTED": "true",
         "APPROVAL_ISSUED_AT": _T0.isoformat(),
         "APPROVAL_EXPIRES_AT": (_T0 + timedelta(minutes=15)).isoformat(),

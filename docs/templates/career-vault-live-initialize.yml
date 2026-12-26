@@ -6,8 +6,8 @@
 # 2. Fresh owner-side zero-cost billing and Actions allowance recheck (`OQ-08`).
 # 3. Replacing `CAREEROS_APP_SHA` in the private copy with the CI-verified 40-hex commit SHA.
 # 4. Separate reviewed activation of the disabled mutation job (`if: false` removed,
-#    `LIVE_VAULT_INIT_ENABLED: "true"`, minimum scoped `contents: write` permission ONLY
-#    on `live_initialize`, and running `prepare_plan` against post-workflow-install HEAD).
+#    `LIVE_VAULT_INIT_ENABLED: "true"`, minimum scoped repository-content write permission
+#    ONLY on `live_initialize`, and running `prepare_plan` against post-workflow-install HEAD).
 
 name: CareerVault One-Time Live Initialization (Template - Disabled)
 
