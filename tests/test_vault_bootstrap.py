@@ -225,9 +225,13 @@ class _MockRemoteVaultTransport:
                         "sha": _UNREL_SHA_1,
                     }
                 elif self._post_write_mode == "equal_count_modify_sha":
-                    base_entries[0] = {**base_entries[0], "sha": _UNREL_SHA_2}
+                    first_entry = base_entries[0]
+                    assert isinstance(first_entry, dict)
+                    base_entries[0] = {**first_entry, "sha": _UNREL_SHA_2}
                 elif self._post_write_mode == "modify_mode":
-                    base_entries[0] = {**base_entries[0], "mode": "100755"}
+                    first_entry = base_entries[0]
+                    assert isinstance(first_entry, dict)
+                    base_entries[0] = {**first_entry, "mode": "100755"}
                 self._tree_entries = [*base_entries, *state_entries]
             return CollectorHttpResponse(
                 status_code=self._patch_status,
