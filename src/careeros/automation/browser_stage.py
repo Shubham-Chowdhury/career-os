@@ -420,6 +420,8 @@ def finalize_candidate_browser_qa(
     handoff = prep_result.handoff
     core_qa = prep_result.qa_report
     content = prep_result.portfolio_content
+    public_cv = content.public_cv
+    assert public_cv is not None
     errors: list[str] = []
 
     # FIX-003: Independently reconstruct canonical HTML & portfolio JSON digests.
@@ -428,7 +430,7 @@ def finalize_candidate_browser_qa(
         render_candidate_preview_html(
             content,
             candidate_id=candidate_id,
-            cv_download_path=content.public_cv.download_path,
+            cv_download_path=public_cv.download_path,
         ).encode("utf-8")
     )
     canonical_content_bytes_digest = _sha256_bytes(content.canonical_json().encode("utf-8"))
