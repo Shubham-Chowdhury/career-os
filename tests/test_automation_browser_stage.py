@@ -35,9 +35,17 @@ from careeros.qa.browser import REQUIRED_NEGATIVE_CONTROLS, VIEWPORT_MATRIX
 from careeros.qa.models import (
     REQUIRED_BROWSER_GATE_IDS,
     REQUIRED_CORE_GATE_IDS,
+    QAGateResult,
     QAGateStatus,
     QAStatus,
+    TrustedExecutionReceipt,
+    compute_qa_report_digest,
     verify_trusted_qa_report,
+)
+from careeros.release.receipts import (
+    HmacReceiptAuthority,
+    HmacReceiptVerifierAdapter,
+    SigningKeyPolicy,
 )
 from careeros.vault.store import FileVaultStorage
 
@@ -197,11 +205,83 @@ def test_group_a_d_i_j_k_full_candidate_browser_qa_and_final_report(tmp_path: Pa
         assert gmap[gid].details["candidate_id"] == cid
         assert gmap[gid].details["observed_html_digest"] == exp["html_digest"]
 
-    # Group K: synthetic report remains unauthorized for production publication
-    ok_prod, prod_errs = verify_trusted_qa_report(
+    # Group K (FIX-001 Case A): missing execution receipt rejected
+    ok_no_rcpt, no_rcpt_errs = verify_trusted_qa_report(
         final,
         expected_bindings=final.bindings,
         expected_candidate_id=cid,
+        allow_synthetic=False,
+    )
+    assert not ok_no_rcpt
+    assert "missing_trusted_execution_receipt" in no_rcpt_errs
+
+    # Group K (FIX-001 Case B): authenticated synthetic QA execution receipt
+    issuer_id = "synth_qa_d1a_issuer"
+    # AuthenticatedReceiptEnvelope.release_id requires the ^rel_ prefix, and
+    # HmacReceiptVerifierAdapter checks receipt.candidate_id == expected_release_id.
+    receipt_release_id = f"rel_{cid}"
+    auth = HmacReceiptAuthority(
+        {"k1": b"synthetic-32-byte-signing-key-d1a-001"},
+        key_policies={
+            "k1": SigningKeyPolicy(
+                key_id="k1",
+                authorized_issuers=frozenset({issuer_id}),
+                authorized_purposes=frozenset({"qa_execution"}),
+            )
+        },
+    )
+    env = auth.issue_receipt(
+        receipt_id="rcpt_qa_d1a_001",
+        purpose="qa_execution",
+        issuer_id=issuer_id,
+        key_id="k1",
+        release_id=receipt_release_id,
+        payload_digest=final.report_digest,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=2),
+    )
+    exec_receipt = TrustedExecutionReceipt(
+        execution_id="exec_d1a_001",
+        report_digest=final.report_digest,
+        snapshot_digest=final.bindings.snapshot_digest,
+        candidate_id=receipt_release_id,
+        evidence_classification="synthetic",
+        verifier_kind="independent_reexecution",
+        verified_at=_T0,
+    )
+    verifier = HmacReceiptVerifierAdapter(
+        authority=auth,
+        envelope=env,
+        expected_issuer_id=issuer_id,
+        expected_release_id=receipt_release_id,
+        evaluation_time=_T0,
+        allow_synthetic=True,
+    )
+    ok_synth, synth_errs = verify_trusted_qa_report(
+        final,
+        expected_bindings=final.bindings,
+        execution_receipt=exec_receipt,
+        receipt_verifier=verifier,
+        expected_candidate_id=receipt_release_id,
+        allow_synthetic=True,
+    )
+    assert ok_synth and synth_errs == []
+
+    verifier_prod = HmacReceiptVerifierAdapter(
+        authority=auth,
+        envelope=env,
+        expected_issuer_id=issuer_id,
+        expected_release_id=receipt_release_id,
+        evaluation_time=_T0,
+        allow_synthetic=False,
+    )
+    ok_prod, prod_errs = verify_trusted_qa_report(
+        final,
+        expected_bindings=final.bindings,
+        execution_receipt=exec_receipt,
+        receipt_verifier=verifier_prod,
+        expected_candidate_id=receipt_release_id,
         allow_synthetic=False,
     )
     assert not ok_prod
@@ -365,3 +445,303 @@ def test_group_e_f_g_h_l_verification_and_browser_rejections(tmp_path: Path) -> 
     assert "npm ci --ignore-scripts" in wf_text
     assert "contents: read" in wf_text
     assert "persist-credentials: false" in wf_text
+
+
+def test_fix002_verify_candidate_rejection_branches_and_empty_preview(tmp_path: Path) -> None:
+    storage, prep = _prepare_real_candidate(tmp_path)
+    assert prep.handoff is not None and prep.qa_report is not None
+    assert prep.portfolio_content is not None and prep.pdf_bytes is not None
+    assert prep.docx_bytes is not None and prep.patch_plan is not None
+    assert prep.change_plan is not None
+
+    # Empty project preview rendering (covers browser_stage.py:241)
+    empty_html = render_candidate_preview_html(
+        PortfolioContent(), candidate_id="cand_empty", cv_download_path="public/cv/resume.pdf"
+    )
+    assert "No public projects published in this candidate." in empty_html
+
+    # Unexpected production/mutation/receipt flags (lines 96, 98, 100)
+    bad_flags = prep.model_copy(
+        update={
+            "production_publishing_enabled": True,
+            "external_mutation_performed": True,
+            "release_receipts_issued": True,
+        }
+    )
+    _, flag_errs = verify_candidate_for_browser_qa(
+        bad_flags, vault_storage=storage, expected_portfolio_source_revision=_PORTFOLIO_REV
+    )
+    for code in (
+        "production_publishing_must_be_disabled",
+        "unexpected_external_mutation",
+        "unexpected_release_receipts",
+    ):
+        assert code in flag_errs
+
+    # Schema-invalid core QA report (lines 124-125)
+    tamp_qa = prep.qa_report.model_copy(update={"report_digest": _sha(b"tampered")})
+    _, inv_errs = verify_candidate_for_browser_qa(
+        prep.model_copy(update={"qa_report": tamp_qa}),
+        vault_storage=storage,
+        expected_portfolio_source_revision=_PORTFOLIO_REV,
+    )
+    assert inv_errs == ["core_qa_report_invalid"]
+
+    # Non-synthetic classification, premature release_ready, failed core QA, browser not NOT_RUN
+    core_qa = prep.qa_report
+    ns_gates = [
+        QAGateResult(
+            gate_id=g.gate_id,
+            status=(
+                QAGateStatus.FAIL
+                if g.gate_id == "qa_privacy_secret_scan"
+                else (QAGateStatus.PASS if g.gate_id in REQUIRED_BROWSER_GATE_IDS else g.status)
+            ),
+        )
+        for g in core_qa.gates
+    ]
+    ns_dig = compute_qa_report_digest(
+        schema_version=core_qa.schema_version,
+        status=QAStatus.FAILED,
+        core_qa_passed=False,
+        release_ready=False,
+        evidence_classification="production",
+        bindings=core_qa.bindings,
+        gates=ns_gates,
+    )
+    ns_qa = core_qa.model_copy(
+        update={
+            "status": QAStatus.FAILED,
+            "core_qa_passed": False,
+            "evidence_classification": "production",
+            "gates": ns_gates,
+            "report_digest": ns_dig,
+        }
+    )
+    _, ns_errs = verify_candidate_for_browser_qa(
+        prep.model_copy(
+            update={
+                "qa_report": ns_qa,
+                "handoff": prep.handoff.model_copy(
+                    update={"release_ready": True, "core_qa_passed": False}
+                ),
+            }
+        ),
+        vault_storage=storage,
+        expected_portfolio_source_revision=_PORTFOLIO_REV,
+    )
+    for code in (
+        "non_synthetic_candidate_not_supported",
+        "core_qa_must_not_be_release_ready",
+        "core_qa_not_passed",
+        "core_gate_not_passing:qa_privacy_secret_scan",
+        "browser_gate_not_pending:qa_playwright_visual",
+    ):
+        assert code in ns_errs
+
+    # All handoff/binding digest mismatch guards
+    # (lines 151, 153, 163, 165, 169, 177, 183, 188, 194, 196)
+    bad_sha = _sha(b"mismatch")
+    bad_handoff = prep.handoff.model_copy(
+        update={
+            "vault_revision": "999",
+            "snapshot_digest": bad_sha,
+            "portfolio_content_digest": bad_sha,
+            "portfolio_content_bytes_digest": bad_sha,
+            "cv_docx_digest": bad_sha,
+            "cv_projection_digest": bad_sha,
+            "template_digest": bad_sha,
+            "patch_plan_digest": bad_sha,
+            "qa_report_digest": bad_sha,
+        }
+    )
+    bad_pub_cv = prep.portfolio_content.public_cv
+    assert bad_pub_cv is not None
+    bad_content = prep.portfolio_content.model_copy(
+        update={"public_cv": bad_pub_cv.model_copy(update={"sha256": bad_sha})}
+    )
+    bad_bindings = core_qa.bindings.model_copy(
+        update={
+            "public_cv_pdf_digest": bad_sha,
+            "artifact_digests": {"pdf": bad_sha, "docx": bad_sha},
+        }
+    )
+    bad_b_dig = compute_qa_report_digest(
+        schema_version=core_qa.schema_version,
+        status=core_qa.status,
+        core_qa_passed=core_qa.core_qa_passed,
+        release_ready=core_qa.release_ready,
+        evidence_classification=core_qa.evidence_classification,
+        bindings=bad_bindings,
+        gates=core_qa.gates,
+    )
+    bad_b_qa = core_qa.model_copy(update={"bindings": bad_bindings, "report_digest": bad_b_dig})
+    _, digest_errs = verify_candidate_for_browser_qa(
+        prep.model_copy(
+            update={
+                "handoff": bad_handoff,
+                "portfolio_content": bad_content,
+                "qa_report": bad_b_qa,
+            }
+        ),
+        vault_storage=storage,
+        expected_portfolio_source_revision=_PORTFOLIO_REV,
+    )
+    for code in (
+        "vault_revision_mismatch",
+        "snapshot_digest_mismatch",
+        "portfolio_content_digest_mismatch",
+        "portfolio_content_bytes_digest_mismatch",
+        "cv_docx_digest_mismatch",
+        "public_cv_provenance_mismatch",
+        "qa_public_cv_pdf_digest_mismatch",
+        "qa_pdf_artifact_digest_mismatch",
+        "qa_docx_artifact_digest_mismatch",
+        "cv_projection_digest_mismatch",
+        "template_digest_mismatch",
+        "patch_or_change_plan_digest_mismatch",
+        "core_qa_report_digest_mismatch",
+    ):
+        assert code in digest_errs
+
+    # Blocked candidate finalization (line 411)
+    blk_fin = finalize_candidate_browser_qa(
+        AuthoritativeCandidatePreparationResult(run_id="run_blk_fin", status="blocked"),
+        vault_storage=storage,
+        expected_portfolio_source_revision=_PORTFOLIO_REV,
+        browser_report={},
+        expected_html_digest=bad_sha,
+        expected_content_bytes_digest=bad_sha,
+        evaluation_time=_T0,
+    )
+    assert blk_fin.status == "blocked"
+    assert blk_fin.blockers == ("candidate_not_ready_for_browser_qa",)
+
+
+def test_fix003_and_fix004_forged_digests_and_screenshot_safety(tmp_path: Path) -> None:
+    storage, prep = _prepare_real_candidate(tmp_path)
+    assert prep.portfolio_content is not None and prep.pdf_bytes is not None
+    assert prep.portfolio_content.public_cv is not None
+    cid, errs = verify_candidate_for_browser_qa(
+        prep, vault_storage=storage, expected_portfolio_source_revision=_PORTFOLIO_REV
+    )
+    assert not errs and cid is not None
+
+    # FIX-003: coordinated forgery of BOTH expected_* and observed_* digests must fail
+    forged_html = _sha(b"forged-html")
+    forged_cnt = _sha(b"forged-content")
+    exp_forged = {
+        "html_digest": forged_html,
+        "content_bytes_digest": forged_cnt,
+        "pdf_digest": _sha(prep.pdf_bytes),
+    }
+    shot_dir = tmp_path / "shots_fix003"
+    forged_rep = _valid_browser_report(candidate_id=cid, exp=exp_forged, shot_dir=shot_dir)
+    forged_rep["fixture_id"] = "wrong_fixture_id"
+    res_forged = finalize_candidate_browser_qa(
+        prep,
+        vault_storage=storage,
+        expected_portfolio_source_revision=_PORTFOLIO_REV,
+        browser_report=forged_rep,
+        expected_html_digest=forged_html,
+        expected_content_bytes_digest=forged_cnt,
+        evaluation_time=_T0,
+        screenshot_dir=shot_dir,
+    )
+    assert res_forged.status == "blocked"
+    for code in (
+        "browser_expected_html_digest_mismatch",
+        "browser_expected_content_digest_mismatch",
+        "browser_observed_html_digest_mismatch",
+        "browser_observed_content_digest_mismatch",
+        "browser_report_fixture_mismatch",
+    ):
+        assert code in res_forged.blockers
+
+    # FIX-004: screenshot_dir=None rejected
+    real_exp = {
+        "html_digest": _sha(
+            render_candidate_preview_html(
+                prep.portfolio_content,
+                candidate_id=cid,
+                cv_download_path=prep.portfolio_content.public_cv.download_path,
+            ).encode("utf-8")
+        ),
+        "content_bytes_digest": _sha(prep.portfolio_content.canonical_json().encode("utf-8")),
+        "pdf_digest": _sha(prep.pdf_bytes),
+    }
+    res_nodir = finalize_candidate_browser_qa(
+        prep,
+        vault_storage=storage,
+        expected_portfolio_source_revision=_PORTFOLIO_REV,
+        browser_report=_valid_browser_report(candidate_id=cid, exp=real_exp),
+        expected_html_digest=real_exp["html_digest"],
+        expected_content_bytes_digest=real_exp["content_bytes_digest"],
+        evaluation_time=_T0,
+        screenshot_dir=None,
+    )
+    assert res_nodir.status == "blocked"
+    assert "screenshot_dir_required" in res_nodir.blockers
+
+    # FIX-004: malformed viewports list rejected
+    rep_bad_vps = _valid_browser_report(candidate_id=cid, exp=real_exp)
+    rep_bad_vps["viewports"] = "not-a-list"
+    res_bad_vps = finalize_candidate_browser_qa(
+        prep,
+        vault_storage=storage,
+        expected_portfolio_source_revision=_PORTFOLIO_REV,
+        browser_report=rep_bad_vps,
+        expected_html_digest=real_exp["html_digest"],
+        expected_content_bytes_digest=real_exp["content_bytes_digest"],
+        evaluation_time=_T0,
+        screenshot_dir=shot_dir,
+    )
+    assert res_bad_vps.status == "blocked"
+    assert "screenshot_viewports_malformed" in res_bad_vps.blockers
+
+    # FIX-004: invalid traversal name, duplicate name, and malformed entry rejected
+    rep_unsafe = _valid_browser_report(candidate_id=cid, exp=real_exp)
+    rep_unsafe["viewports"] = [
+        "bad-entry",
+        {"name": "../escape", "screenshot_sha256": forged_html},
+        {"name": "desktop", "screenshot_sha256": forged_html},
+        {"name": "desktop", "screenshot_sha256": forged_html},
+    ]
+    res_unsafe = finalize_candidate_browser_qa(
+        prep,
+        vault_storage=storage,
+        expected_portfolio_source_revision=_PORTFOLIO_REV,
+        browser_report=rep_unsafe,
+        expected_html_digest=real_exp["html_digest"],
+        expected_content_bytes_digest=real_exp["content_bytes_digest"],
+        evaluation_time=_T0,
+        screenshot_dir=shot_dir,
+    )
+    assert res_unsafe.status == "blocked"
+    for code in (
+        "screenshot_viewport_entry_malformed",
+        "screenshot_viewport_name_invalid",
+        "screenshot_viewport_duplicate:desktop",
+        "screenshot_viewport_matrix_incomplete",
+    ):
+        assert code in res_unsafe.blockers
+
+    # FIX-004: symlink rejected before reading
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\noutside")
+    sym_dir = tmp_path / "shots_sym"
+    sym_dir.mkdir()
+    sym_target = sym_dir / "desktop.png"
+    sym_target.symlink_to(outside)
+    res_sym = finalize_candidate_browser_qa(
+        prep,
+        vault_storage=storage,
+        expected_portfolio_source_revision=_PORTFOLIO_REV,
+        browser_report=_valid_browser_report(candidate_id=cid, exp=real_exp),
+        expected_html_digest=real_exp["html_digest"],
+        expected_content_bytes_digest=real_exp["content_bytes_digest"],
+        evaluation_time=_T0,
+        screenshot_dir=sym_dir,
+    )
+    assert res_sym.status == "blocked"
+    assert "screenshot_path_unsafe:desktop" in res_sym.blockers

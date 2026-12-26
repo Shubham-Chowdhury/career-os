@@ -26,6 +26,7 @@ from careeros.knowledge.entities import Sha256Digest
 from careeros.models.common import StrictBaseModel
 from careeros.portfolio.models import PortfolioContent
 from careeros.qa.browser import (
+    VIEWPORT_MATRIX,
     BrowserGateEvidence,
     BrowserQABinding,
     build_browser_evidence_from_report,
@@ -410,38 +411,95 @@ def finalize_candidate_browser_qa(
     if cand_errors or candidate_id is None:
         return _blocked(cand_errors)
 
-    assert prep_result.handoff is not None and prep_result.qa_report is not None
+    assert (
+        prep_result.handoff is not None
+        and prep_result.qa_report is not None
+        and prep_result.portfolio_content is not None
+        and prep_result.portfolio_content.public_cv is not None
+    )
     handoff = prep_result.handoff
     core_qa = prep_result.qa_report
+    content = prep_result.portfolio_content
     errors: list[str] = []
+
+    # FIX-003: Independently reconstruct canonical HTML & portfolio JSON digests.
+    # Caller-provided expected_* digests act only as additional equality constraints.
+    canonical_html_digest = _sha256_bytes(
+        render_candidate_preview_html(
+            content,
+            candidate_id=candidate_id,
+            cv_download_path=content.public_cv.download_path,
+        ).encode("utf-8")
+    )
+    canonical_content_bytes_digest = _sha256_bytes(content.canonical_json().encode("utf-8"))
+    if expected_html_digest != canonical_html_digest:
+        errors.append("browser_expected_html_digest_mismatch")
+    if expected_content_bytes_digest != canonical_content_bytes_digest:
+        errors.append("browser_expected_content_digest_mismatch")
 
     raw_cid = str(browser_report.get("candidate_id", ""))
     if raw_cid != candidate_id:
         errors.append("browser_report_candidate_id_mismatch")
+    if str(browser_report.get("fixture_id", "")) != _CANDIDATE_FIXTURE_ID:
+        errors.append("browser_report_fixture_mismatch")
     obs_html = str(browser_report.get("observed_html_digest", ""))
     obs_cnt = str(browser_report.get("observed_content_digest", ""))
     obs_cv = str(browser_report.get("observed_cv_digest", ""))
-    if obs_html != expected_html_digest:
+    if obs_html != canonical_html_digest:
         errors.append("browser_observed_html_digest_mismatch")
-    if obs_cnt != expected_content_bytes_digest:
+    if obs_cnt != canonical_content_bytes_digest:
         errors.append("browser_observed_content_digest_mismatch")
     if obs_cv != handoff.cv_pdf_digest:
         errors.append("browser_observed_cv_digest_mismatch")
     if browser_report.get("cv_link_present") is not True:
         errors.append("browser_cv_link_missing")
 
-    if screenshot_dir is not None:
+    # FIX-004: Require screenshot_dir & strictly validate viewport names and resolved paths.
+    allowed_vp_names = frozenset(name for name, _, _ in VIEWPORT_MATRIX)
+    if screenshot_dir is None:
+        errors.append("screenshot_dir_required")
+    else:
         raw_vps = browser_report.get("viewports")
-        if isinstance(raw_vps, list):
+        if not isinstance(raw_vps, list):
+            errors.append("screenshot_viewports_malformed")
+        else:
+            root_resolved = screenshot_dir.resolve()
+            seen_vps: set[str] = set()
             for vp in raw_vps:
-                if isinstance(vp, dict):
-                    vp_name = str(vp.get("name", ""))
-                    shot_sha = str(vp.get("screenshot_sha256", ""))
-                    shot_path = screenshot_dir / f"{vp_name}.png"
-                    if not shot_path.is_file():
-                        errors.append(f"screenshot_file_missing:{vp_name}")
-                    elif _sha256_bytes(shot_path.read_bytes()) != shot_sha:
-                        errors.append(f"screenshot_file_tampered:{vp_name}")
+                if not isinstance(vp, dict):
+                    errors.append("screenshot_viewport_entry_malformed")
+                    continue
+                vp_name_raw = vp.get("name")
+                if not isinstance(vp_name_raw, str) or vp_name_raw not in allowed_vp_names:
+                    errors.append("screenshot_viewport_name_invalid")
+                    continue
+                if vp_name_raw in seen_vps:
+                    errors.append(f"screenshot_viewport_duplicate:{vp_name_raw}")
+                    continue
+                seen_vps.add(vp_name_raw)
+                shot_sha = str(vp.get("screenshot_sha256", ""))
+                shot_path = screenshot_dir / f"{vp_name_raw}.png"
+                if shot_path.is_symlink():
+                    errors.append(f"screenshot_path_unsafe:{vp_name_raw}")
+                    continue
+                try:
+                    resolved_shot = shot_path.resolve()
+                    resolved_shot.relative_to(root_resolved)
+                except (OSError, ValueError):
+                    errors.append(f"screenshot_path_unsafe:{vp_name_raw}")
+                    continue
+                if not resolved_shot.is_file():
+                    errors.append(f"screenshot_file_missing:{vp_name_raw}")
+                    continue
+                try:
+                    shot_bytes = resolved_shot.read_bytes()
+                except OSError:
+                    errors.append(f"screenshot_read_error:{vp_name_raw}")
+                    continue
+                if _sha256_bytes(shot_bytes) != shot_sha:
+                    errors.append(f"screenshot_file_tampered:{vp_name_raw}")
+            if seen_vps != allowed_vp_names:
+                errors.append("screenshot_viewport_matrix_incomplete")
 
     binding = BrowserQABinding(
         candidate_id=candidate_id,
@@ -505,7 +563,7 @@ def finalize_candidate_browser_qa(
         status="synthetic_qa_complete",
         candidate_id=candidate_id,
         fixture_id=_CANDIDATE_FIXTURE_ID,
-        html_digest=expected_html_digest,
+        html_digest=canonical_html_digest,
         observed_content_digest=obs_cnt,
         observed_html_digest=obs_html,
         observed_cv_digest=obs_cv,
