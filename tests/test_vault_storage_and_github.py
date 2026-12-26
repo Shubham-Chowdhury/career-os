@@ -273,6 +273,7 @@ def test_github_vault_init_atomic_commit_conflict_and_no_blind_write_retry() -> 
         owner="Shubham-Chowdhury",
         repo="career-vault",
         branch="main",
+        for_production=False,
     )
 
     # Prepared empty branch raises VaultUninitializedError on load_bundle
@@ -369,6 +370,7 @@ def test_f034_github_vault_error_and_bundle_size_boundaries() -> None:
         owner="Shubham-Chowdhury",
         repo="career-vault",
         max_bundle_bytes=4096,
+        for_production=False,
     )
     big_bundle = VaultStateBundle.build_validated(
         knowledge=build_synthetic_demo_snapshot(),
@@ -415,7 +417,12 @@ def test_f034_github_vault_error_and_bundle_size_boundaries() -> None:
         credential=GitHubTokenCredential("ghs_vault_test", scheme=TokenScheme.GITHUB_APP),
         max_retries=0,
     )
-    v_amb = GitHubVaultStorage(client=c_amb, owner="Shubham-Chowdhury", repo="career-vault")
+    v_amb = GitHubVaultStorage(
+        client=c_amb,
+        owner="Shubham-Chowdhury",
+        repo="career-vault",
+        for_production=False,
+    )
     updated = VaultStateBundle.build_validated(
         knowledge=build_synthetic_demo_snapshot(),
         sync_state=empty.sync_state,
@@ -522,6 +529,7 @@ def test_schema_v1_legacy_bundle_compatibility_and_github_vault_edge_cases() -> 
         ),
         owner="Shubham-Chowdhury",
         repo="career-vault",
+        for_production=False,
     )
     with pytest.raises(GitHubResponseError, match="Git tree creation"):
         v_bad_post.initialize_empty_vault(empty, expected_base_commit_sha=sha_0)
@@ -557,6 +565,7 @@ def test_f034_github_vault_constructor_decoding_and_stale_branches() -> None:
             ),
             owner="Shubham-Chowdhury",
             repo="career-vault",
+            for_production=False,
         )
 
     # Non-object git ref, missing commit tree SHA, non-list tree

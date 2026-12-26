@@ -16,11 +16,12 @@ import json
 import re
 import urllib.parse
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, Literal, Protocol
 
-from pydantic import Field, StrictBool, StrictInt, StrictStr
+from pydantic import Field, StrictBool, StrictInt, StrictStr, ValidationError
+from pydantic_core import PydanticSerializationError
 
 from careeros.collectors.models import GitHubTokenCredential
 from careeros.collectors.transport import (
@@ -39,7 +40,7 @@ from careeros.errors import (
 )
 from careeros.git_oid import is_valid_git_oid
 from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
-from careeros.models.common import StrictBaseModel
+from careeros.models.common import StrictBaseModel, UtcDatetime
 from careeros.vault.cas import RemoteTreeEntry, parse_remote_tree_entries
 from careeros.vault.github_store import GitHubVaultStorage
 from careeros.vault.models import (
@@ -56,6 +57,9 @@ from careeros.vault.store import (
 
 _RUN_ID_RE: Final[re.Pattern[str]] = re.compile(r"^run_[a-zA-Z0-9_-]{3,64}$")
 _ALLOWED_REGULAR_FILE_MODES: Final[frozenset[str]] = frozenset({"100644", "100755"})
+MAX_VAULT_INIT_LIFETIME_SECONDS: Final[int] = 3600
+DEFAULT_VAULT_INIT_CLOCK_SKEW_SECONDS: Final[int] = 60
+MAX_VAULT_INIT_CLOCK_SKEW_SECONDS: Final[int] = 300
 
 
 class VaultBootstrapReport(StrictBaseModel):
@@ -126,14 +130,19 @@ class VaultInitializationPlan(StrictBaseModel):
     expected_repo: NonEmptyStr = Field(max_length=128)
     expected_repo_node_id: NonEmptyStr = Field(max_length=128)
     expected_branch: NonEmptyStr = Field(default="main", max_length=128)
+    expected_qualified_ref: NonEmptyStr = Field(max_length=200)
     expected_head_sha: NonEmptyStr = Field(max_length=64)
     careeros_app_sha: NonEmptyStr = Field(max_length=64)
     expected_vault_state: Literal["uninitialized"] = "uninitialized"
+    initialization_now: UtcDatetime
+    initialization_run_id: NonEmptyStr = Field(max_length=128)
     canonical_file_paths: tuple[StrictStr, ...]
     canonical_schema_version: Literal["1.0.0"] = "1.0.0"
     canonical_bundle_revision: Literal[0] = 0
     canonical_manifest_digest: Sha256Digest
     canonical_bundle_digest: Sha256Digest
+    canonical_file_digests: dict[StrictStr, Sha256Digest]
+    plan_digest: Sha256Digest
     unrelated_files_count: StrictInt = Field(ge=0)
     read_only_prepared: Literal[True] = True
     authorized_for_execution: Literal[False] = False
@@ -145,6 +154,8 @@ class VaultInitializationAuthorization(StrictBaseModel):
 
     authorization_id: NonEmptyStr = Field(max_length=128)
     operation_purpose: NonEmptyStr = Field(max_length=64)
+    issuer_id: StrictStr = ""
+    key_id: StrictStr = ""
     owner_scope: NonEmptyStr = Field(max_length=128)
     expected_owner: NonEmptyStr = Field(max_length=128)
     expected_repo: NonEmptyStr = Field(max_length=128)
@@ -153,8 +164,11 @@ class VaultInitializationAuthorization(StrictBaseModel):
     expected_head_sha: NonEmptyStr = Field(max_length=64)
     careeros_app_sha: NonEmptyStr = Field(max_length=64)
     canonical_bundle_digest: Sha256Digest
+    plan_digest: Sha256Digest | None = None
+    evidence_classification: Literal["synthetic", "hosted_ci", "production"] = "synthetic"
     issued_at: datetime
     expires_at: datetime
+    signature: StrictStr = ""
     confirmation_token: StrictStr = ""
 
 
@@ -179,6 +193,55 @@ def _canonical_bundle_digest(bundle: VaultStateBundle) -> str:
         separators=(",", ":"),
     ).encode("utf-8")
     return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+
+def _canonical_file_digests(bundle: VaultStateBundle) -> dict[str, str]:
+    return {
+        path: f"sha256:{hashlib.sha256(content.encode('utf-8')).hexdigest()}"
+        for path, content in sorted(bundle.all_files().items())
+    }
+
+
+def compute_vault_initialization_plan_digest(
+    *,
+    expected_owner: str,
+    expected_repo: str,
+    expected_repo_node_id: str,
+    expected_branch: str,
+    expected_qualified_ref: str,
+    expected_head_sha: str,
+    careeros_app_sha: str,
+    initialization_now: datetime,
+    initialization_run_id: str,
+    canonical_file_paths: tuple[str, ...],
+    canonical_manifest_digest: str,
+    canonical_bundle_digest: str,
+    canonical_file_digests: Mapping[str, str],
+    unrelated_files_count: int,
+) -> str:
+    """Compute deterministic sha256:-prefixed digest over all canonical plan bindings."""
+    payload = {
+        "operation_purpose": "runtime_vault_initialization",
+        "expected_owner": expected_owner,
+        "expected_repo": expected_repo,
+        "expected_repo_node_id": expected_repo_node_id,
+        "expected_branch": expected_branch,
+        "expected_qualified_ref": expected_qualified_ref,
+        "expected_head_sha": expected_head_sha,
+        "careeros_app_sha": careeros_app_sha,
+        "expected_vault_state": "uninitialized",
+        "initialization_now": initialization_now.astimezone(UTC).isoformat(),
+        "initialization_run_id": initialization_run_id,
+        "canonical_file_paths": list(canonical_file_paths),
+        "canonical_schema_version": VAULT_SCHEMA_VERSION,
+        "canonical_bundle_revision": 0,
+        "canonical_manifest_digest": canonical_manifest_digest,
+        "canonical_bundle_digest": canonical_bundle_digest,
+        "canonical_file_digests": dict(sorted(canonical_file_digests.items())),
+        "unrelated_files_count": unrelated_files_count,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
 class ReadOnlyGitHubTransport:
@@ -651,25 +714,167 @@ def prepare_vault_initialization_readonly(
         allowed_host=api_host,
     )
 
-    canonical = build_canonical_initial_bundle(now=now, run_id=run_id)
+    now_utc = now.astimezone(UTC)
+    canonical = build_canonical_initial_bundle(now=now_utc, run_id=run_id)
     preflight = verify_remote_vault_repository(client, policy=policy, api_host=api_host)
     if preflight.vault_state != "uninitialized":
         raise StorageError(
             "Refusing initialization preparation: remote vault is already initialized."
         )
 
+    qualified_ref = f"refs/heads/{preflight.branch}"
+    file_paths = tuple(sorted(ALLOWED_VAULT_WRITE_PATHS))
+    manifest_dig = _manifest_digest(canonical.manifest)
+    bundle_dig = _canonical_bundle_digest(canonical)
+    file_digs = _canonical_file_digests(canonical)
+    plan_dig = compute_vault_initialization_plan_digest(
+        expected_owner=preflight.owner,
+        expected_repo=preflight.repo,
+        expected_repo_node_id=preflight.repo_node_id,
+        expected_branch=preflight.branch,
+        expected_qualified_ref=qualified_ref,
+        expected_head_sha=preflight.head_commit_sha,
+        careeros_app_sha=careeros_app_sha,
+        initialization_now=now_utc,
+        initialization_run_id=run_id,
+        canonical_file_paths=file_paths,
+        canonical_manifest_digest=manifest_dig,
+        canonical_bundle_digest=bundle_dig,
+        canonical_file_digests=file_digs,
+        unrelated_files_count=preflight.unrelated_files_count,
+    )
+
     return VaultInitializationPlan(
         expected_owner=preflight.owner,
         expected_repo=preflight.repo,
         expected_repo_node_id=preflight.repo_node_id,
         expected_branch=preflight.branch,
+        expected_qualified_ref=qualified_ref,
         expected_head_sha=preflight.head_commit_sha,
         careeros_app_sha=careeros_app_sha,
-        canonical_file_paths=tuple(sorted(ALLOWED_VAULT_WRITE_PATHS)),
-        canonical_manifest_digest=_manifest_digest(canonical.manifest),
-        canonical_bundle_digest=_canonical_bundle_digest(canonical),
+        initialization_now=now_utc,
+        initialization_run_id=run_id,
+        canonical_file_paths=file_paths,
+        canonical_manifest_digest=manifest_dig,
+        canonical_bundle_digest=bundle_dig,
+        canonical_file_digests=file_digs,
+        plan_digest=plan_dig,
         unrelated_files_count=preflight.unrelated_files_count,
     )
+
+
+def validate_vault_initialization_plan(
+    plan: VaultInitializationPlan,
+    *,
+    policy: RemoteVaultTargetPolicy,
+    expected_careeros_app_sha: str | None = None,
+    expected_head_sha: str | None = None,
+) -> VaultStateBundle:
+    """Revalidate plan schema, policy bindings, Git OIDs, and canonical bundle integrity."""
+    try:
+        validated = VaultInitializationPlan.model_validate(
+            plan.model_dump(mode="python", warnings="error")
+        )
+    except (ValidationError, PydanticSerializationError) as exc:
+        raise ReleaseError(
+            "Invalid vault initialization plan payload.",
+            code="INVALID_VAULT_INIT_PLAN",
+        ) from exc
+
+    if not policy.require_private:
+        raise ReleaseError(
+            "Trusted vault initialization requires require_private=True.",
+            code="VAULT_INIT_POLICY_PRIVATE_REQUIRED",
+        )
+    if not policy.require_exact_cas or policy.allow_simulated_rest_mutation:
+        raise ReleaseError(
+            "Trusted vault initialization requires exact-CAS without REST mutation fallback.",
+            code="VAULT_INIT_POLICY_CAS_REQUIRED",
+        )
+    if policy.expected_repo_node_id is None or not policy.expected_repo_node_id.strip():
+        raise ReleaseError(
+            "Trusted vault initialization requires expected_repo_node_id.",
+            code="VAULT_INIT_POLICY_NODE_REQUIRED",
+        )
+    if not is_valid_git_oid(validated.expected_head_sha):
+        raise ReleaseError(
+            "Vault initialization plan expected_head_sha must be a valid 40-char Git OID.",
+            code="INVALID_VAULT_INIT_PLAN_OID",
+        )
+    if not is_valid_git_oid(validated.careeros_app_sha):
+        raise ReleaseError(
+            "Vault initialization plan careeros_app_sha must be a valid 40-char Git OID.",
+            code="INVALID_VAULT_INIT_PLAN_OID",
+        )
+    if validated.expected_qualified_ref != f"refs/heads/{validated.expected_branch}":
+        raise ReleaseError(
+            "Vault initialization plan qualified ref contradicts expected_branch.",
+            code="VAULT_INIT_TARGET_MISMATCH",
+        )
+    if (
+        validated.expected_owner.lower() != policy.expected_owner.lower()
+        or validated.expected_repo != policy.expected_repo
+        or validated.expected_repo_node_id != policy.expected_repo_node_id
+        or validated.expected_branch != policy.expected_branch
+    ):
+        raise ReleaseError(
+            "Vault initialization plan does not match trusted execution policy.",
+            code="VAULT_INIT_POLICY_MISMATCH",
+        )
+    if expected_careeros_app_sha is not None and (
+        not is_valid_git_oid(expected_careeros_app_sha)
+        or validated.careeros_app_sha != expected_careeros_app_sha
+    ):
+        raise ReleaseError(
+            "Vault initialization plan application revision contradicts trusted revision.",
+            code="VAULT_INIT_POLICY_MISMATCH",
+        )
+    if expected_head_sha is not None and validated.expected_head_sha != expected_head_sha:
+        raise ReleaseError(
+            "Vault initialization plan HEAD contradicts expected HEAD.",
+            code="VAULT_INIT_POLICY_MISMATCH",
+        )
+
+    if frozenset(validated.canonical_file_paths) != ALLOWED_VAULT_WRITE_PATHS:
+        raise ReleaseError(
+            "Vault initialization plan file inventory is invalid.",
+            code="VAULT_INIT_BUNDLE_MISMATCH",
+        )
+    reconstructed = build_canonical_initial_bundle(
+        now=validated.initialization_now,
+        run_id=validated.initialization_run_id,
+    )
+    if (
+        _manifest_digest(reconstructed.manifest) != validated.canonical_manifest_digest
+        or _canonical_bundle_digest(reconstructed) != validated.canonical_bundle_digest
+        or _canonical_file_digests(reconstructed) != dict(validated.canonical_file_digests)
+    ):
+        raise ReleaseError(
+            "Vault initialization plan digests contradict reconstructed canonical bundle.",
+            code="VAULT_INIT_BUNDLE_MISMATCH",
+        )
+    expected_plan_digest = compute_vault_initialization_plan_digest(
+        expected_owner=validated.expected_owner,
+        expected_repo=validated.expected_repo,
+        expected_repo_node_id=validated.expected_repo_node_id,
+        expected_branch=validated.expected_branch,
+        expected_qualified_ref=validated.expected_qualified_ref,
+        expected_head_sha=validated.expected_head_sha,
+        careeros_app_sha=validated.careeros_app_sha,
+        initialization_now=validated.initialization_now,
+        initialization_run_id=validated.initialization_run_id,
+        canonical_file_paths=validated.canonical_file_paths,
+        canonical_manifest_digest=validated.canonical_manifest_digest,
+        canonical_bundle_digest=validated.canonical_bundle_digest,
+        canonical_file_digests=validated.canonical_file_digests,
+        unrelated_files_count=validated.unrelated_files_count,
+    )
+    if expected_plan_digest != validated.plan_digest:
+        raise ReleaseError(
+            "Vault initialization plan digest verification failed.",
+            code="VAULT_INIT_PLAN_DIGEST_MISMATCH",
+        )
+    return reconstructed
 
 
 def verify_vault_initialization_authorization(
@@ -679,6 +884,10 @@ def verify_vault_initialization_authorization(
     verifier: InitializationAuthorizationVerifier | None,
     policy: RemoteVaultTargetPolicy,
     verified_now: datetime,
+    expected_careeros_app_sha: str | None = None,
+    expected_head_sha: str | None = None,
+    max_lifetime_seconds: int = MAX_VAULT_INIT_LIFETIME_SECONDS,
+    max_clock_skew_seconds: int = DEFAULT_VAULT_INIT_CLOCK_SKEW_SECONDS,
 ) -> None:
     """Verify independent initialization authorization and enforce production lockout."""
     if verified_now.tzinfo is None or verified_now.utcoffset() is None:
@@ -686,6 +895,18 @@ def verify_vault_initialization_authorization(
             "Authorization verification requires timezone-aware UTC timestamp.",
             code="INVALID_VERIFICATION_CLOCK",
         )
+    if max_lifetime_seconds < 1 or max_lifetime_seconds > MAX_VAULT_INIT_LIFETIME_SECONDS:
+        raise ValueError("max_lifetime_seconds out of permitted bounds.")
+    if max_clock_skew_seconds < 0 or max_clock_skew_seconds > MAX_VAULT_INIT_CLOCK_SKEW_SECONDS:
+        raise ValueError("max_clock_skew_seconds out of permitted bounds.")
+
+    validate_vault_initialization_plan(
+        plan,
+        policy=policy,
+        expected_careeros_app_sha=expected_careeros_app_sha,
+        expected_head_sha=expected_head_sha,
+    )
+
     if authorization is None:
         raise ReleaseError(
             "Missing vault initialization authorization.",
@@ -702,13 +923,22 @@ def verify_vault_initialization_authorization(
             code="INVALID_VAULT_INIT_TIMESTAMPS",
         )
     now_utc = verified_now.astimezone(UTC)
-    if (
-        authorization.expires_at.astimezone(UTC) <= authorization.issued_at.astimezone(UTC)
-        or authorization.expires_at.astimezone(UTC) <= now_utc
-    ):
+    issued_utc = authorization.issued_at.astimezone(UTC)
+    expires_utc = authorization.expires_at.astimezone(UTC)
+    if issued_utc > now_utc + timedelta(seconds=max_clock_skew_seconds):
+        raise ReleaseError(
+            "Vault initialization authorization issued_at is in the future.",
+            code="FUTURE_VAULT_INIT_AUTHORIZATION",
+        )
+    if expires_utc <= issued_utc or expires_utc <= now_utc:
         raise ReleaseError(
             "Vault initialization authorization has expired.",
             code="EXPIRED_VAULT_INIT_AUTHORIZATION",
+        )
+    if expires_utc - issued_utc > timedelta(seconds=max_lifetime_seconds):
+        raise ReleaseError(
+            "Vault initialization authorization lifetime exceeds permitted bound.",
+            code="EXCESSIVE_VAULT_INIT_LIFETIME",
         )
     if (
         authorization.owner_scope.lower() != plan.expected_owner.lower()
@@ -726,6 +956,11 @@ def verify_vault_initialization_authorization(
     if authorization.canonical_bundle_digest != plan.canonical_bundle_digest:
         raise ReleaseError(
             "Vault initialization authorization digest contradicts canonical bundle.",
+            code="VAULT_INIT_DIGEST_MISMATCH",
+        )
+    if authorization.plan_digest is not None and authorization.plan_digest != plan.plan_digest:
+        raise ReleaseError(
+            "Vault initialization authorization plan_digest contradicts prepared plan.",
             code="VAULT_INIT_DIGEST_MISMATCH",
         )
     if verifier is None or not verifier.verify_initialization_authorization(

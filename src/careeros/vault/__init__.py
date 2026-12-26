@@ -12,8 +12,10 @@ from careeros.vault.bootstrap import (
     bootstrap_local_vault,
     bootstrap_remote_vault_guarded,
     build_canonical_initial_bundle,
+    compute_vault_initialization_plan_digest,
     prepare_vault_initialization_readonly,
     qualify_private_vault_readonly,
+    validate_vault_initialization_plan,
     verify_remote_vault_repository,
     verify_vault_initialization_authorization,
 )
@@ -24,6 +26,13 @@ from careeros.vault.cas import (
     execute_graphql_exact_cas_ref_update,
 )
 from careeros.vault.github_store import GitHubVaultStorage
+from careeros.vault.initialization import (
+    MIN_VAULT_INIT_KEY_BYTES,
+    VaultInitHmacAuthority,
+    VaultInitializationExecutionResult,
+    VaultInitSigningKeyPolicy,
+    execute_authorized_vault_initialization,
+)
 from careeros.vault.materializer import materialize_collection_into_knowledge
 from careeros.vault.models import (
     ALLOWED_VAULT_WRITE_PATHS,
@@ -59,6 +68,7 @@ __all__ = [
     "GitHubVaultStorage",
     "InMemoryVaultStorage",
     "InitializationAuthorizationVerifier",
+    "MIN_VAULT_INIT_KEY_BYTES",
     "PrivateVaultQualificationReport",
     "ReadOnlyGitHubTransport",
     "RemoteTreeEntry",
@@ -66,15 +76,21 @@ __all__ = [
     "RemoteVaultTargetPolicy",
     "VaultAmbiguousWriteError",
     "VaultBootstrapReport",
+    "VaultInitHmacAuthority",
+    "VaultInitSigningKeyPolicy",
     "VaultInitializationAuthorization",
+    "VaultInitializationExecutionResult",
     "VaultInitializationPlan",
     "bootstrap_local_vault",
     "bootstrap_remote_vault_guarded",
     "build_canonical_initial_bundle",
+    "compute_vault_initialization_plan_digest",
+    "execute_authorized_vault_initialization",
     "execute_graphql_exact_cas_ref_update",
     "materialize_collection_into_knowledge",
     "prepare_vault_initialization_readonly",
     "qualify_private_vault_readonly",
+    "validate_vault_initialization_plan",
     "verify_vault_initialization_authorization",
     "VAULT_CERTIFICATES_RAW_PREFIX",
     "VAULT_PATH_CHECKPOINT",

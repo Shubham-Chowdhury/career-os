@@ -93,11 +93,11 @@ Stored at `career-vault/releases/<release_id>/release_manifest.json`:
 
 ---
 
-## 5. Owner Private Vault Qualification & Initialization Prerequisites (`T-801` IN PROGRESS)
+## 5. Owner Private Vault Qualification & Controlled Init Prerequisites (`T-801` IN PROGRESS)
 
-- **Completed (`CI #131` + Hosted Qualification):** Hosted synthetic exact-CAS & read-only qualification (`CI #131` at `7699bd1`: `526 passed`, `95.74%` agg) and **hosted private vault read-only qualification** (`VERIFIED`: privacy/identity & rev-0 6-file bundle verified, zero mutation, zero state initialized; after correcting a 1-char `setup-python` SHA omission in the private copy). `OQ-08` GitHub `$0` billing controls were verified `2026-12-26` (subject to pre-activation recheck).
+- **Completed (`CI #135` + Hosted Qualification):** Initialization preparation (`Prompt 017-C2`–`017-C2c`, `CI #135` at `9a02acf`: `552 passed in 119.59s`, `95.78%` agg, `vault/bootstrap.py` `96.58%`) is **HOSTED CI-VERIFIED**; **hosted private read-only qualification is VERIFIED**; `OQ-08` GitHub `$0` billing verified `2026-12-26` (subject to pre-activation recheck).
 - **Pending Before Any Live Initialization (`NOT STARTED`):**
-  1. Confirm `Foundation CI #134` passes on `main` (covering `Prompt 017-C2b` `FIX-001`–`FIX-004`, `sha256:`-prefixed `_canonical_bundle_digest()`, `VAULT_PATH_MANIFEST` fixtures, and split authorization/preparation tests).
+  1. Confirm `Foundation CI #136` passes on `main` (covering `Prompt 017-C3`: unconditional `github_store.py` `for_production` lockout, extended `VaultInitializationPlan`, `VaultInitHmacAuthority`, `execute_authorized_vault_initialization()`, and Groups A–F tests in `tests/test_vault_initialization_auth.py`).
   2. Complete Gemini and external service cost qualification (`OQ-08` Gemini `PENDING`) and recheck GitHub `$0` billing controls before activation.
-  3. Qualify authorization freshness (including future-issued receipts), authoritative policy-to-plan target binding, exact canonical bundle reconstruction, trusted independent `InitializationAuthorizationVerifier` receipt verification, production write activation (`VAULT_INIT_ACTIVATION_ENABLED: "true"`, scoped write permission to `career-vault`), and live exact-CAS capability.
-  4. Keep `T-801` `IN PROGRESS`, private read-only qualification `VERIFIED`, runtime vault initialization `NOT STARTED`, `T-802` `NOT STARTED`, `CP-6`/`CP-7` `PENDING`, and production scheduling & publishing `DISABLED`.
+  3. Qualify live provider-native GraphQL `updateRefs` compatibility, least-privilege `career-vault` token permissions, production signing-key provisioning (outside `career-os`), and separate reviewed activation of `career-vault-initialize.yml` (`VAULT_INIT_ACTIVATION_ENABLED: "true"`, scoped write permission).
+  4. Keep `T-801` `IN PROGRESS`, actual private vault initialization `NOT STARTED`, live collector credentials `NOT PROVISIONED`, live GitHub collection `NOT QUALIFIED`, `T-802` `NOT STARTED`, `CP-6`/`CP-7` `PENDING`, and production scheduling & publishing `DISABLED`.

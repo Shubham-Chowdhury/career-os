@@ -415,9 +415,9 @@ class GitHubVaultStorage:
         commit_message: str = "chore(vault): initialize state",
     ) -> VaultRevisionHandle:
         """Initialize an empty prepared vault branch in a single atomic Git commit."""
-        if self._exact_cas and self._for_production:
+        if self._for_production:
             raise ReleaseError(
-                "Production exact-CAS vault initialization is disabled until Phase 8.",
+                "Production vault initialization is disabled until Phase 8.",
                 code="PRODUCTION_VAULT_MUTATION_DISABLED",
             )
         try:
@@ -472,9 +472,9 @@ class GitHubVaultStorage:
         commit_message: str = "chore(vault): atomic state update",
     ) -> VaultRevisionHandle:
         """Atomically commit all state files in a single Git commit with CAS check."""
-        if self._exact_cas and self._for_production:
+        if self._for_production:
             raise ReleaseError(
-                "Production exact-CAS vault commit is disabled until Phase 8.",
+                "Production vault commit is disabled until Phase 8.",
                 code="PRODUCTION_VAULT_MUTATION_DISABLED",
             )
         try:
