@@ -18,6 +18,7 @@ from careeros.collectors.transport import HttpResponse as CollectorHttpResponse
 from careeros.errors import (
     GitHubCollectorError,
     GitHubResponseError,
+    KnowledgeValidationError,
     ReleaseError,
     StaleRevisionError,
     StorageError,
@@ -30,6 +31,7 @@ from careeros.vault.bootstrap import (
     build_canonical_initial_bundle,
     prepare_vault_initialization_readonly,
 )
+from careeros.vault.github_store import GitHubVaultStorage
 from careeros.vault.live_init import (
     LIVE_VAULT_INIT_CONFIRMATION,
     LiveVaultInitializationResult,
@@ -43,8 +45,8 @@ from careeros.vault.models import VAULT_PATH_MANIFEST, VaultRevisionHandle
 
 _T0 = datetime(2026, 12, 27, 2, 0, tzinfo=UTC)
 _APP_SHA = "a11b015898fbcb66fb5f0815168aedd4dacfa6e3"
-_WF_SHA = "7" * 40
 _BASE_SHA = "1" * 40
+_WF_SHA = _BASE_SHA
 _BASE_TREE_SHA = "2" * 40
 _NEW_TREE_SHA = "3" * 40
 _NEW_COMMIT_SHA = "4" * 40
@@ -344,6 +346,13 @@ def test_group_a_live_lockout_and_synthetic_auth_rejection() -> None:
         repo="synth-private-vault",
         run_id=101,
     )
+    verify_live_vault_init_authorization(
+        policy=_live_policy(allow_live_execution=True),
+        plan=plan,
+        approval=appr,
+        platform_evidence=platform,
+        verified_now=_T0 + timedelta(minutes=1),
+    )
     with pytest.raises(ReleaseError) as exc_ver_disabled:
         verify_live_vault_init_authorization(
             policy=_live_policy(allow_live_execution=False),
@@ -542,12 +551,8 @@ def test_group_c_plan_binding_freshness_and_clock_bounds() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_group_d_e_live_init_execution_conflicts_and_recovery(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Groups D & E: full synthetic live-init orchestration, conflicts, ambiguous, readback."""
-    import careeros.vault.live_init as live_mod
-
+def test_group_d_e_1_successful_live_init() -> None:
+    """Groups D & E (1): full synthetic live-init succeeds and preserves workflow HEAD."""
     t_ok = _MockLiveGitHubTransport()
     plan = _prepare_plan(t_ok)
     appr = _approval(plan)
@@ -572,8 +577,25 @@ def test_group_d_e_live_init_execution_conflicts_and_recovery(
     assert res.production_scheduling_enabled is False
     assert t_ok.graphql_calls == 1
     assert t_ok.rest_patch_calls == 0
+    assert t_ok._workflow_head_sha == _BASE_SHA
+    assert t_ok.head_sha == _NEW_COMMIT_SHA
 
-    # Re-execution against initialized vault fails closed with zero writes
+
+def test_group_d_e_2_reexecution_after_initialization_fails_closed() -> None:
+    """Groups D & E (2): re-execution against initialized vault fails closed with zero writes."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    appr = _approval(plan)
+
+    execute_live_vault_initialization(
+        transport=t_ok,
+        credential=_cred(),
+        policy=_live_policy(allow_live_execution=True),
+        plan=plan,
+        approval=appr,
+        run_id=101,
+        now_fn=lambda: _T0 + timedelta(minutes=1),
+    )
     writes_before = len(t_ok.write_methods)
     with pytest.raises(StorageError, match="durable replay provenance is unavailable"):
         execute_live_vault_initialization(
@@ -587,7 +609,11 @@ def test_group_d_e_live_init_execution_conflicts_and_recovery(
         )
     assert len(t_ok.write_methods) == writes_before
 
-    # Unexpected managed path rejected
+
+def test_group_d_e_3_unexpected_managed_path_rejected() -> None:
+    """Groups D & E (3): unexpected managed path is rejected with zero writes."""
+    plan = _prepare_plan(_MockLiveGitHubTransport())
+    appr = _approval(plan)
     t_unexp = _MockLiveGitHubTransport()
     t_unexp.seed_unexpected_managed()
     with pytest.raises(StorageError, match="Unexpected managed file"):
@@ -602,7 +628,11 @@ def test_group_d_e_live_init_execution_conflicts_and_recovery(
         )
     assert t_unexp.write_methods == []
 
-    # Pre-write HEAD divergence rejected
+
+def test_group_d_e_4_prewrite_head_divergence_rejected() -> None:
+    """Groups D & E (4): pre-write HEAD divergence is rejected with zero writes."""
+    plan = _prepare_plan(_MockLiveGitHubTransport())
+    appr = _approval(plan)
     t_head = _MockLiveGitHubTransport(head_sha=_CONCURRENT_SHA)
     with pytest.raises(StaleRevisionError, match="HEAD changed"):
         execute_live_vault_initialization(
@@ -616,7 +646,11 @@ def test_group_d_e_live_init_execution_conflicts_and_recovery(
         )
     assert t_head.write_methods == []
 
-    # Unrelated entry identity change rejected
+
+def test_group_d_e_5_unrelated_entry_identity_change_rejected() -> None:
+    """Groups D & E (5): unrelated entry identity change is rejected with zero writes."""
+    plan = _prepare_plan(_MockLiveGitHubTransport())
+    appr = _approval(plan)
     t_unrel = _MockLiveGitHubTransport()
     t_unrel._trees[_BASE_TREE_SHA][1]["mode"] = "100755"
     with pytest.raises(StorageError, match="unrelated entries changed"):
@@ -631,7 +665,11 @@ def test_group_d_e_live_init_execution_conflicts_and_recovery(
         )
     assert t_unrel.write_methods == []
 
-    # Ambiguous landed mutation reconciles and verifies
+
+def test_group_d_e_6_ambiguous_landed_mutation_reconciles() -> None:
+    """Groups D & E (6): ambiguous landed mutation reconciles and verifies."""
+    plan = _prepare_plan(_MockLiveGitHubTransport())
+    appr = _approval(plan)
     t_landed = _MockLiveGitHubTransport(graphql_mode="ambiguous_landed")
     reconciled = execute_live_vault_initialization(
         transport=t_landed,
@@ -643,8 +681,14 @@ def test_group_d_e_live_init_execution_conflicts_and_recovery(
         now_fn=lambda: _T0 + timedelta(minutes=1),
     )
     assert reconciled.revision_id == _NEW_COMMIT_SHA
+    assert reconciled.readback_verified is True
+    assert reconciled.mutated is True
 
-    # Ambiguous unlanded mutation fails closed
+
+def test_group_d_e_7_ambiguous_unlanded_mutation_fails_closed() -> None:
+    """Groups D & E (7): ambiguous unlanded mutation fails closed."""
+    plan = _prepare_plan(_MockLiveGitHubTransport())
+    appr = _approval(plan)
     t_unlanded = _MockLiveGitHubTransport(graphql_mode="ambiguous_unlanded")
     with pytest.raises(StaleRevisionError, match="HEAD unchanged"):
         execute_live_vault_initialization(
@@ -657,7 +701,11 @@ def test_group_d_e_live_init_execution_conflicts_and_recovery(
             now_fn=lambda: _T0 + timedelta(minutes=1),
         )
 
-    # Failed readback after ambiguous write fails closed
+
+def test_group_d_e_8_failed_readback_after_ambiguous_write_fails_closed() -> None:
+    """Groups D & E (8): failed readback after ambiguous write fails closed."""
+    plan = _prepare_plan(_MockLiveGitHubTransport())
+    appr = _approval(plan)
     t_read_fail = _MockLiveGitHubTransport(
         graphql_mode="ambiguous_unlanded",
         readback_fail=True,
@@ -673,9 +721,13 @@ def test_group_d_e_live_init_execution_conflicts_and_recovery(
             now_fn=lambda: _T0 + timedelta(minutes=1),
         )
 
-    # Invalid/non-advancing handle SHA and contradictory post-write content fail closed
+
+def test_group_d_e_9_contradictory_readback_fails_before_graphql_ref_update() -> None:
+    """Groups D & E (9): contradictory readback fails before GraphQL ref update."""
+    plan = _prepare_plan(_MockLiveGitHubTransport())
+    appr = _approval(plan)
     t_contra = _MockLiveGitHubTransport(contradictory_readback=True)
-    with pytest.raises(StorageError):
+    with pytest.raises(KnowledgeValidationError):
         execute_live_vault_initialization(
             transport=t_contra,
             credential=_cred(),
@@ -685,6 +737,15 @@ def test_group_d_e_live_init_execution_conflicts_and_recovery(
             run_id=101,
             now_fn=lambda: _T0 + timedelta(minutes=1),
         )
+    assert t_contra.graphql_calls == 0
+
+
+def test_group_d_e_10_non_advancing_handle_sha_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Groups D & E (10): invalid or non-advancing handle SHA fails closed."""
+    plan = _prepare_plan(_MockLiveGitHubTransport())
+    appr = _approval(plan)
 
     def _non_advancing_init(
         self: object,
@@ -701,7 +762,7 @@ def test_group_d_e_live_init_execution_conflicts_and_recovery(
 
     t_bad_rev = _MockLiveGitHubTransport()
     monkeypatch.setattr(
-        live_mod.GitHubVaultStorage,
+        GitHubVaultStorage,
         "initialize_empty_vault",
         _non_advancing_init,
     )
