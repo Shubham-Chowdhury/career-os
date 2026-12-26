@@ -790,10 +790,17 @@ def test_pipeline_workflow_security_and_cost_controls() -> None:
     assert "actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8" in text
     assert "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c" in text
     assert "--require-hashes" in text
-    assert "status=blocked" in text
-    assert "status=not_due" in text
-    assert "status=eligible" in text
-    assert "raise SystemExit(2)" in text
+    assert (
+        'if proc.returncode == 2 or act == "blocked":\n'
+        '              status = "blocked"\n'
+        '          elif act == "not_due":\n'
+        '              status = "not_due"\n'
+        "          else:\n"
+        '              status = "eligible"'
+    ) in text
+    assert 'fh.write(f"status={status}\\n")' in text
+    assert 'fh.write("status=failed\\n")' in text
+    assert 'if proc.returncode == 2 or act == "blocked":\n              raise SystemExit(2)' in text
     assert (
         "needs.eligibility.outputs.status == 'eligible' && "
         "needs.eligibility.outputs.expensive == 'true'"
