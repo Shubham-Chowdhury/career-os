@@ -21,6 +21,16 @@ from PIL import Image
 from pydantic import ValidationError
 
 from careeros import __version__
+from careeros.automation.controller import (
+    evaluate_pipeline_eligibility,
+    run_synthetic_pipeline_demo,
+    select_permitted_action,
+)
+from careeros.automation.models import (
+    PipelineAction,
+    PipelineMode,
+    PipelineRequest,
+)
 from careeros.certificates.integration import process_certificate_file
 from careeros.certificates.models import (
     CertificateDocumentFormat,
@@ -60,6 +70,7 @@ from careeros.portfolio.service import validate_portfolio_content
 from careeros.portfolio.synthetic import run_synthetic_portfolio_demo
 from careeros.qa.synthetic import run_synthetic_qa_demo
 from careeros.ranking.service import run_synthetic_ranking_demo
+from careeros.release.models import ReleaseState
 from careeros.scheduling import evaluate_reconciliation_due
 
 logger = logging.getLogger("careeros.cli")
@@ -234,7 +245,143 @@ def _build_parser() -> argparse.ArgumentParser:
     qa_sub = qa_cmd.add_subparsers(dest="qa_command")
     qa_sub.add_parser("demo", help="Run a synthetic zero-network core QA demo.")
 
+    auto_cmd = subparsers.add_parser(
+        "automation",
+        help="Scheduled pipeline eligibility evaluation, manual controls, and synthetic demo.",
+    )
+    auto_sub = auto_cmd.add_subparsers(dest="automation_command")
+    auto_sub.add_parser(
+        "demo",
+        help="Run a synthetic end-to-end pipeline demo (zero live production writes).",
+    )
+    auto_eval = auto_sub.add_parser(
+        "evaluate",
+        help="Evaluate pipeline eligibility and permitted action without executing mutations.",
+    )
+    auto_eval.add_argument(
+        "--mode",
+        default=PipelineMode.PREVIEW.value,
+        help="Execution mode: preview, reconcile_only, approve, publish, or rollback.",
+    )
+    auto_eval.add_argument(
+        "--now",
+        required=True,
+        help="Timezone-aware ISO-8601 UTC evaluation timestamp.",
+    )
+    auto_eval.add_argument(
+        "--last-reconciled",
+        default=None,
+        help="Optional timezone-aware ISO-8601 timestamp of last successful full reconciliation.",
+    )
+    auto_eval.add_argument(
+        "--trigger",
+        default=TriggerType.WORKFLOW_DISPATCH.value,
+        help="Trigger type: schedule, manual_preview, or workflow_dispatch.",
+    )
+    auto_eval.add_argument(
+        "--run-id",
+        default=None,
+        help="Optional explicit run identifier (must match ^run_[a-zA-Z0-9_-]{3,64}$).",
+    )
+    auto_eval.add_argument(
+        "--pending-continuation",
+        action="store_true",
+        help="Indicate a durable collection continuation is pending.",
+    )
+    auto_eval.add_argument(
+        "--recovery-required",
+        action="store_true",
+        help="Indicate durable recovery_required is set.",
+    )
+    auto_eval.add_argument(
+        "--pending-state",
+        default=None,
+        help="Optional pending release lifecycle state name.",
+    )
+    auto_eval.add_argument(
+        "--has-last-verified",
+        action="store_true",
+        help="Indicate an authoritative last_verified_release_id exists.",
+    )
+    auto_eval.add_argument(
+        "--for-production",
+        action="store_true",
+        help="Request production execution (unconditionally rejected until Phase 8).",
+    )
+
     return parser
+
+
+def _handle_automation(args: argparse.Namespace) -> tuple[str, int]:
+    if args.automation_command == "demo":
+        report = run_synthetic_pipeline_demo()
+        return report.model_dump_json(indent=2), 0
+    if args.automation_command != "evaluate":
+        raise InputValidationError("Unsupported automation subcommand.")
+    try:
+        mode = PipelineMode(args.mode)
+    except ValueError as exc:
+        raise InputValidationError(f"Unsupported automation mode: '{args.mode}'.") from exc
+    try:
+        trigger = TriggerType(args.trigger)
+    except ValueError as exc:
+        raise InputValidationError(f"Unsupported trigger type: '{args.trigger}'.") from exc
+    pending_state: ReleaseState | None = None
+    if args.pending_state:
+        try:
+            pending_state = ReleaseState(args.pending_state)
+        except ValueError as exc:
+            raise InputValidationError(
+                f"Unsupported pending release state: '{args.pending_state}'."
+            ) from exc
+    now_dt = _parse_iso_datetime(args.now, "now")
+    last_dt = (
+        _parse_iso_datetime(args.last_reconciled, "last_reconciled")
+        if args.last_reconciled
+        else None
+    )
+    cp = SynchronisationCheckpoint(last_successful_full_reconciliation=last_dt)
+    resolved_run_id = (
+        args.run_id
+        if args.run_id is not None
+        else f"run_{now_dt.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+    )
+    try:
+        req = PipelineRequest(
+            run_id=resolved_run_id,
+            mode=mode,
+            trigger=trigger,
+            now=now_dt,
+            for_production=bool(args.for_production),
+        )
+    except ValidationError as exc:
+        raise InputValidationError(_redacted_validation_detail(exc, "automation request")) from exc
+    elig = evaluate_pipeline_eligibility(
+        request=req,
+        checkpoint=cp,
+        pending_continuation=bool(args.pending_continuation),
+        recovery_required=bool(args.recovery_required),
+        pending_release_state=pending_state,
+        has_last_verified_release=bool(args.has_last_verified),
+    )
+    selected, reason = select_permitted_action(request=req, eligibility=elig)
+    exit_code = 2 if selected == PipelineAction.BLOCKED else 0
+    payload = json.dumps(
+        {
+            "run_id": elig.run_id,
+            "mode": elig.mode.value,
+            "trigger": elig.trigger.value,
+            "evaluated_at": elig.scheduling.evaluated_at.isoformat(),
+            "reconciliation_due": elig.scheduling.reconciliation_due,
+            "elapsed_hours": elig.scheduling.elapsed_hours,
+            "action": selected.value,
+            "expensive_processing_required": elig.expensive_processing_required,
+            "reason_code": reason,
+            "production_publishing_enabled": False,
+        },
+        indent=2,
+    )
+    return payload, exit_code
 
 
 def _handle_check_due(args: argparse.Namespace) -> str:
@@ -619,6 +766,10 @@ def main(
             payload = _handle_qa(args)
             out.write(f"{payload}\n")
             return 0
+        if args.command == "automation":
+            payload, exit_code = _handle_automation(args)
+            out.write(f"{payload}\n")
+            return exit_code
     except CareerOSError as exc:
         logger.error("%s: %s", exc.code, exc.message)
         error_payload = json.dumps(

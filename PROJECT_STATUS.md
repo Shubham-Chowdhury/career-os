@@ -1,8 +1,8 @@
 # PROJECT_STATUS.md — CareerOS Implementation Ledger
 
 **Last Updated:** 2026-12-23
-**Last Reviewed Prompt:** `PROMPT 015-C4c — ROLLBACK BRANCH COVERAGE CLOSURE`
-**Current Phase:** `Phase 7 — T-702 Part 2B Rollback Coverage Closure` (**`T-602`, `T-701`, `T-702 Part 1` & `Part 2A` (`CI #97`), `015-C1a`–`015-C3b` (`CI #103` at `8cc4fc3`) `HOSTED SYNTHETIC CI VERIFIED (NOT PRODUCTION-QUALIFIED)`; `CI #106` (`f70a70e`) passed `458` tests / mypy / Ruff / `http_verify.py` `98.22%` / `publication.py` `91.43%` / `persistence.py` `90.54%` and failed solely on `rollback.py` `82.53%`; `Prompt 015-C4c` `IMPLEMENTED — AWAITING HOSTED CI #107`; `T-703` & `Phase 8` `NOT STARTED`; `CP-6` `PENDING`; `CP-7` `PENDING`; `OQ-05` `PENDING`; `OQ-07` `UNRESOLVED (MANUAL APPROVAL DEFAULT)`; `PRODUCTION PUBLISHING: DISABLED`**)
+**Last Reviewed Prompt:** `PROMPT 016 — PHASE 7 T-703 SCHEDULED PIPELINE ORCHESTRATION & MANUAL CONTROLS`
+**Current Phase:** `Phase 7 — T-703 Automation Pipeline` (**`T-602`, `T-701`, and `T-702` (`CI #108` at `e4ee6f5`, `runs/51383008810`: `467 passed`, `96%` overall, `95.68%` aggregate protected, `rollback.py` `96.94%`) `HOSTED SYNTHETIC IMPLEMENTATION & VERIFICATION COMPLETE (NOT PRODUCTION-QUALIFIED)`; `T-703` (`automation/`, `cli.py`, `.github/workflows/pipeline.yml`, `ci.yml`) `IMPLEMENTED — AWAITING HOSTED CI #109`; `CP-6` `PENDING`; `CP-7` `PENDING`; `OQ-05` `PENDING`; `OQ-07` `UNRESOLVED (MANUAL APPROVAL DEFAULT)`; `PRODUCTION SCHEDULING & PUBLISHING: DISABLED`**)
 **Approved Local Root:** `G:\My Drive\ShadeProjects\CareerOS`
 
 ---
@@ -207,6 +207,9 @@
 - **Hosted Foundation CI #106 (`f70a70efe7b8528843b05d96a6d6227e53b9e8c8`, FAILURE — sole `rollback.py` coverage gate):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/51378941036` (Job `158743304180`) — **Passed:** `458` pytest tests (`50.85s`), strict mypy (`181` files), Ruff lint/format, `31` locked packages, Docker worker, CLI smoke, `95%` overall, `95.51%` aggregate protected (`http_verify.py` `98.22%`, `models.py` `96.85%`, `persistence.py` `90.54%`, `publication.py` `91.43%`, `state_machine.py` `98.58%`, `store.py` `91.24%`, `verification.py` `100.00%`). **Sole failure:** `rollback.py` `82.53%` (`< 90.00%`).
 - **Prompt 015-C4c (test-only, `AWAITING HOSTED CI #107`):** Added isolated Group A, Group B (B1–B7), and Group C rollback branch tests to `tests/test_release_http_publication_and_rollback.py`. Zero production source changes; production publishing **DISABLED**.
 
+- **Hosted Foundation CI #108 (`e4ee6f55e2adc6543b007a2d0c8b13f4186cbedf`, SUCCESS):** `https://github.com/Shubham-Chowdhury/career-os/actions/runs/51383008810` (Job `158757440503`) — `467 passed in 44.66s`, Ruff lint/format PASS, strict mypy PASS (`181` files), `31` locked packages, `96%` overall, `95.68%` aggregate protected (`rollback.py` `96.94%`, `http_verify.py` `98.22%`, `publication.py` `91.43%`, `persistence.py` `90.54%`, `models.py` `96.85%`, `state_machine.py` `98.58%`, `store.py` `91.24%`, `verification.py` `100.00%`). **`T-702` is hosted synthetic implementation and verification complete (NOT production-qualified).** Subsequent commit `4aa6832` contains only the preserved README redesign.
+- **Prompt 016 (`T-703`, `IMPLEMENTED — AWAITING HOSTED CI #109`):** Added `src/careeros/automation/` (`models.py`, `controller.py`, `__init__.py`), CLI `careeros automation evaluate|demo`, `.github/workflows/pipeline.yml` (daily `cron: '0 2 * * *'` disabled by default via `vars.CAREEROS_PIPELINE_SCHEDULE_ENABLED == 'true'`, 5 `workflow_dispatch` modes defaulting to `preview`), Foundation CI protected coverage/smoke integration, and `tests/test_automation_pipeline.py`. `CP-7` remains **PENDING** hosted verification; production scheduling & publishing **DISABLED**.
+
 ## 4. Next Permitted Task
 
-**Next: Hosted dispatch of `CareerOS Foundation CI` #107 on `main` to verify `Prompt 015-C4c`. `T-702 Part 2B` remains `AWAITING HOSTED CI #107`; `T-703`, `CP-6`, `CP-7`, and `Phase 8` pending; `OQ-05` & `OQ-07` open; production publishing DISABLED.**
+**Next: Hosted dispatch of `CareerOS Foundation CI` #109 and hosted synthetic `CareerOS Automation Pipeline` (`preview`) on `main`. `CP-6`, `CP-7`, `OQ-05`, `OQ-07`, and Phase 8 remain pending; production scheduling & publishing DISABLED.**

@@ -1,0 +1,139 @@
+name: CareerOS Automation Pipeline
+
+on:
+  schedule:
+    # 02:00 UTC = 07:30 AM IST. Disabled by default via repository variable
+    # CAREEROS_PIPELINE_SCHEDULE_ENABLED (must be set to 'true' in Phase 8).
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode (production publishing remains disabled)"
+        required: true
+        type: choice
+        default: preview
+        options:
+          - preview
+          - reconcile_only
+          - approve
+          - publish
+          - rollback
+
+permissions:
+  contents: read
+
+concurrency:
+  group: careeros-pipeline
+  cancel-in-progress: false
+
+jobs:
+  eligibility:
+    name: Lightweight Eligibility Check
+    # Scheduled invocations do NOT run unless explicitly enabled in Phase 8.
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.CAREEROS_PIPELINE_SCHEDULE_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      action: ${{ steps.eval.outputs.action }}
+      expensive: ${{ steps.eval.outputs.expensive }}
+      run_id: ${{ steps.eval.outputs.run_id }}
+      mode: ${{ steps.eval.outputs.mode }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install locked build and package dependencies (hash-verified)
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-build-isolation --no-deps .
+
+      - name: Evaluate scheduling eligibility (safe read-only)
+        id: eval
+        env:
+          INPUT_MODE: ${{ inputs.mode || 'preview' }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_RUN_ID: ${{ github.run_id }}
+          GH_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python -c '
+          import json, os, subprocess
+          from datetime import UTC, datetime
+          from careeros.automation import build_github_run_id
+
+          mode = os.environ["INPUT_MODE"] if os.environ["EVENT_NAME"] == "workflow_dispatch" else "reconcile_only"
+          trigger = "workflow_dispatch" if os.environ["EVENT_NAME"] == "workflow_dispatch" else "schedule"
+          run_id = build_github_run_id(os.environ["GH_RUN_ID"], os.environ["GH_RUN_ATTEMPT"])
+          now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          proc = subprocess.run(
+              ["careeros", "automation", "evaluate", "--mode", mode, "--trigger", trigger, "--now", now_iso, "--run-id", run_id],
+              check=False,
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode not in (0, 2):
+              raise SystemExit(proc.returncode)
+          data = json.loads(proc.stdout)
+          if "action" not in data:
+              raise SystemExit(proc.returncode or 1)
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              act = data["action"]
+              exp = str(data["expensive_processing_required"]).lower()
+              fh.write(f"action={act}\n")
+              fh.write(f"expensive={exp}\n")
+              fh.write(f"run_id={run_id}\n")
+              fh.write(f"mode={mode}\n")
+          print(json.dumps(data, indent=2))
+          '
+
+  execute_synthetic:
+    name: Synthetic Pipeline Verification (Production Disabled)
+    needs: eligibility
+    if: ${{ needs.eligibility.outputs.expensive == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install locked dependencies (hash-verified)
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-build-isolation --no-deps .
+
+      - name: Run synthetic end-to-end pipeline demo (no live production writes)
+        env:
+          PIPELINE_MODE: ${{ needs.eligibility.outputs.mode }}
+          PIPELINE_RUN_ID: ${{ needs.eligibility.outputs.run_id }}
+        run: |
+          careeros automation demo > /tmp/pipeline_demo.json
+          python -c '
+          import json
+          data = json.load(open("/tmp/pipeline_demo.json", encoding="utf-8"))
+          assert data["status"] == "completed", data
+          assert data["evidence_classification"] == "synthetic", data
+          assert data["production_publishing_enabled"] is False, data
+          assert data["summary"]["restored_state"] == "RESTORED", data
+          assert data["summary"]["distinct_forward_commit"] is True, data
+          assert data["summary"]["live_production_modified"] is False, data
+          print(json.dumps(data, indent=2))
+          '

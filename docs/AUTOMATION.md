@@ -36,3 +36,12 @@
 
 - **Interrupted Runner Recovery:** `CollectionContinuationState` is persisted at `state/collection_continuation.json` inside the atomic `VaultStateBundle` commit, enabling a fresh GitHub-hosted runner to resume pending discovery, head lookups, revalidation, and evidence fetches without losing work.
 - **Checkpoint Invariants:** `last_successful_full_reconciliation` advances **only** when `result.complete_inventory is True` and `result.reconciliation is not None`. Partial scans, inaccessible repositories, and failed runs update `last_attempted_execution` and `state/execution_state.json` without advancing `last_successful_full_reconciliation` or altering `last_successful_publication`.
+
+---
+
+## Pipeline Controller, CLI & Disabled-by-Default Workflow (`Prompt 016`, `T-703`)
+
+- **Controller (`src/careeros/automation/`):** Reuses `evaluate_reconciliation_due()` as the canonical 240-hour evaluator, separating eligibility (`evaluate_pipeline_eligibility()`), authorization/action selection (`select_permitted_action()`), and synthetic E2E execution (`run_synthetic_pipeline_demo()`). Pending `recovery_required`, `DEPLOYING` resumption, and `pending_continuation` take precedence over the 240-hour wait.
+- **CLI Usage:** `careeros automation evaluate --mode <preview|reconcile_only|approve|publish|rollback> --now <ISO-8601-UTC> [--last-reconciled <ISO>] [--trigger <trigger>] [--run-id <id>] [--pending-continuation] [--recovery-required] [--pending-state <state>] [--has-last-verified]` (exit `0` completed/not_due, `2` blocked/validation/production disabled). `careeros automation demo` runs the full synthetic pipeline reusing real CareerOS modules.
+- **GitHub Actions (`.github/workflows/pipeline.yml`):** Planned daily `cron: '0 2 * * *'` (`02:00 UTC = 07:30 AM IST`) is **disabled by default** via `vars.CAREEROS_PIPELINE_SCHEDULE_ENABLED == 'true'`. Lightweight `eligibility` job (`timeout-minutes: 2`) is separated from `execute_synthetic` (`timeout-minutes: 10`), uses SHA-pinned actions, `contents: read`, `concurrency: { group: careeros-pipeline, cancel-in-progress: false }`, and never interpolates untrusted inputs directly into shell scripts.
+- **Phase 8 Activation (Deferred):** Do not set `CAREEROS_PIPELINE_SCHEDULE_ENABLED` or enable production publishing until Phase 8 completes live vault/portfolio/credential wiring and owner sign-off.

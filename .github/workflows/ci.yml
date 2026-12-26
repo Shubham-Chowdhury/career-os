@@ -154,6 +154,7 @@ jobs:
           data = json.loads(Path("/tmp/coverage.json").read_text(encoding="utf-8"))
           files = data["files"]
           protected_prefixes = (
+              "src/careeros/automation/",
               "src/careeros/collectors/",
               "src/careeros/change_detection.py",
               "src/careeros/knowledge/",
@@ -168,6 +169,7 @@ jobs:
               "src/careeros/release/",
           )
           exempt = {
+              "src/careeros/automation/__init__.py",
               "src/careeros/certificates/__init__.py",
               "src/careeros/collectors/__init__.py",
               "src/careeros/cv/__init__.py",
@@ -241,6 +243,8 @@ jobs:
               "src/careeros/release/receipts.py",
               "src/careeros/release/state_machine.py",
               "src/careeros/release/store.py",
+              "src/careeros/automation/controller.py",
+              "src/careeros/automation/models.py",
           }
           norm_files = {k.replace("\\", "/"): v for k, v in files.items()}
           missing = sorted(m for m in required_cert_modules if m not in norm_files)
@@ -262,7 +266,7 @@ jobs:
         id: aggregate_coverage
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify_parity.outcome == 'success' && (steps.pytest_suite.outcome == 'success' || steps.pytest_suite.outcome == 'failure') }}
         run: |
-          python -m coverage report --include="src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*,src/careeros/ranking/*,src/careeros/learning/*,src/careeros/cv/*,src/careeros/portfolio/*,src/careeros/qa/*,src/careeros/release/*" --precision=2 --fail-under=90
+          python -m coverage report --include="src/careeros/automation/*,src/careeros/collectors/*,src/careeros/change_detection.py,src/careeros/knowledge/*,src/careeros/vault/*,src/careeros/certificates/*,src/careeros/intelligence/*,src/careeros/ranking/*,src/careeros/learning/*,src/careeros/cv/*,src/careeros/portfolio/*,src/careeros/qa/*,src/careeros/release/*" --precision=2 --fail-under=90
 
       - name: Run installed package & CLI smoke tests outside src/
         id: cli_smoke
@@ -366,6 +370,28 @@ jobs:
           assert len(q["browser_gates_pending"]) == 3, q
           '
           rm -f /tmp/qa_demo.json
+          careeros automation evaluate \
+            --mode preview \
+            --now "2026-12-26T02:00:00Z" \
+            --run-id "run_ci_auto_001" > /tmp/auto_eval.json
+          python -c '
+          import json
+          a = json.load(open("/tmp/auto_eval.json", encoding="utf-8"))
+          assert a["action"] == "reconciliation_required", a
+          assert a["production_publishing_enabled"] is False, a
+          '
+          careeros automation demo > /tmp/auto_demo.json
+          python -c '
+          import json
+          ad = json.load(open("/tmp/auto_demo.json", encoding="utf-8"))
+          assert ad["status"] == "completed", ad
+          assert ad["evidence_classification"] == "synthetic", ad
+          assert ad["production_publishing_enabled"] is False, ad
+          assert ad["summary"]["restored_state"] == "RESTORED", ad
+          assert ad["summary"]["distinct_forward_commit"] is True, ad
+          assert ad["summary"]["live_production_modified"] is False, ad
+          '
+          rm -f /tmp/auto_eval.json /tmp/auto_demo.json
           careeros check-due \
             --now "2026-12-17T02:00:00Z" \
             --last-reconciled "2026-12-07T02:00:00Z" \
