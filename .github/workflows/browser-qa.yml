@@ -409,14 +409,19 @@ jobs:
               )
               authorities = SyntheticReleaseAuthorities()
               rel_storage = FileReleaseStorage(tmp_root / "release_store")
-              rel_storage.commit_snapshot(
-                  build_release_store_snapshot(revision=0, updated_at=now),
-                  expected_revision=0,
+              rel_storage.initialize(
+                  build_release_store_snapshot(revision=0, updated_at=now)
               )
               persistence = AuthenticatedReleasePersistence(
                   rel_storage,
                   receipt_authority=authorities.release_authority,
                   expected_issuer_id="synth_release_issuer",
+                  expected_issuers_by_purpose={
+                      "release_approval": "synth_release_issuer",
+                      "deployment_authorization": "synth_release_issuer",
+                      "deployment_verification": "synth_http_verifier",
+                      "recovery_verification": "synth_recovery_issuer",
+                  },
                   allow_synthetic=True,
               )
 
@@ -477,10 +482,24 @@ jobs:
                       upd_claims.append(c2)
                       new_approvals.append(
                           ApprovalRecord(
-                              id="appr_e2e_c2_clm",
+                              id="appr_e2e_c2_clm_port",
                               target_id=c2.id,
                               target_digest=record_content_digest(c2),
                               destination=PublicationDestination.PUBLIC_PORTFOLIO,
+                              decision="approved",
+                              approved_at=t2,
+                              approver="owner",
+                              provenance=ProvenanceSource.OWNER_MANUAL,
+                              created_at=t2,
+                              updated_at=t2,
+                          )
+                      )
+                      new_approvals.append(
+                          ApprovalRecord(
+                              id="appr_e2e_c2_clm_cv",
+                              target_id=c2.id,
+                              target_digest=record_content_digest(c2),
+                              destination=PublicationDestination.PUBLIC_CV,
                               decision="approved",
                               approved_at=t2,
                               approver="owner",
@@ -494,14 +513,14 @@ jobs:
               snap2 = cur_b.knowledge.model_copy(
                   update={"claims": upd_claims, "approvals": new_approvals}
               )
+              updated_bundle = cur_b.model_copy(
+                  update={"knowledge": snap2}
+              ).with_updated_manifest(
+                  revision=cur_b.manifest.revision + 1,
+                  updated_at=t2,
+              )
               vault.commit_bundle(
-                  cur_b.model_copy(
-                      update={
-                          "knowledge": snap2,
-                          "revision": cur_b.revision + 1,
-                          "updated_at": t2,
-                      }
-                  ),
+                  updated_bundle,
                   expected_revision=cur_rev.revision_id,
               )
               c1_content_raw = transport.read_file(c1_commit, DEFAULT_CONTENT_PATH)

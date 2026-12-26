@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
+from types import MappingProxyType
+from typing import Final, get_args
 
 from pydantic import Field, StrictStr
 
@@ -81,6 +84,9 @@ def _find_new_receipt_for_purpose(
     return matches[0]
 
 
+_VALID_RECEIPT_PURPOSES: Final[frozenset[ReceiptPurpose]] = frozenset(get_args(ReceiptPurpose))
+
+
 def _check_optional_caller_digest(
     caller_digest: Sha256Digest | None,
     reconstructed: Sha256Digest,
@@ -111,6 +117,7 @@ class AuthenticatedReleasePersistence:
         *,
         receipt_authority: HmacReceiptAuthority,
         expected_issuer_id: str,
+        expected_issuers_by_purpose: Mapping[ReceiptPurpose, str] | None = None,
         allow_synthetic: bool = False,
         max_clock_skew_seconds: int = DEFAULT_MAX_CLOCK_SKEW_SECONDS,
     ) -> None:
@@ -118,11 +125,35 @@ class AuthenticatedReleasePersistence:
             raise ValueError("expected_issuer_id must be non-empty.")
         if max_clock_skew_seconds < 0 or max_clock_skew_seconds > MAX_CLOCK_SKEW_SECONDS:
             raise ValueError("max_clock_skew_seconds out of permitted bounds.")
+        issuer_policy: Mapping[ReceiptPurpose, str] | None = None
+        if expected_issuers_by_purpose is not None:
+            if not expected_issuers_by_purpose:
+                raise ValueError("expected_issuers_by_purpose must not be empty when provided.")
+            copied: dict[ReceiptPurpose, str] = {}
+            for purpose, issuer in expected_issuers_by_purpose.items():
+                if purpose not in _VALID_RECEIPT_PURPOSES:
+                    raise ValueError(f"Unsupported receipt purpose in issuer policy: '{purpose}'.")
+                if not isinstance(issuer, str) or not issuer.strip():
+                    raise ValueError(f"Issuer ID for purpose '{purpose}' must be non-empty.")
+                copied[purpose] = issuer
+            issuer_policy = MappingProxyType(copied)
         self._storage = storage
         self._receipt_authority = receipt_authority
         self._expected_issuer_id = expected_issuer_id
+        self._expected_issuers_by_purpose = issuer_policy
         self._allow_synthetic = allow_synthetic
         self._max_clock_skew_seconds = max_clock_skew_seconds
+
+    def _expected_issuer_for(self, purpose: ReceiptPurpose) -> str:
+        if self._expected_issuers_by_purpose is None:
+            return self._expected_issuer_id
+        issuer = self._expected_issuers_by_purpose.get(purpose)
+        if issuer is None:
+            raise ReleaseError(
+                f"No authorized issuer configured for receipt purpose '{purpose}'.",
+                code="ISSUER_POLICY_MISSING_FOR_PURPOSE",
+            )
+        return issuer
 
     def __repr__(self) -> str:
         return "AuthenticatedReleasePersistence(<redacted>)"
@@ -144,7 +175,7 @@ class AuthenticatedReleasePersistence:
         ok, errs = self._receipt_authority.verify_envelope(
             envelope,
             expected_purpose=expected_purpose,
-            expected_issuer_id=self._expected_issuer_id,
+            expected_issuer_id=self._expected_issuer_for(expected_purpose),
             expected_release_id=expected_release_id,
             expected_payload_digest=expected_payload_digest,
             evaluation_time=evaluation_time,

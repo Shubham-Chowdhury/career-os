@@ -1176,7 +1176,7 @@ def execute_authenticated_candidate_rollback(
         content_url_path="/data/content.json",
         designated_cv_path=cv_repo_path,
         designated_content_path=content_repo_path,
-        require_release_identity_header=False,
+        require_release_identity_header=True,
         max_attempts=1,
     )
     http_res: HttpVerificationOutcome = verify_deployed_artifacts_http(

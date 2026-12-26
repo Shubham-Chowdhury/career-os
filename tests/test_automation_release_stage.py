@@ -35,7 +35,7 @@ from careeros.automation.release_stage import (
     execute_authenticated_candidate_rollback,
 )
 from careeros.cv.models import ContactDisclosurePolicy
-from careeros.errors import ReleaseError
+from careeros.errors import ReleaseError, StorageError
 from careeros.knowledge.entities import ApprovalRecord
 from careeros.knowledge.enums import ProvenanceSource, PublicationDestination
 from careeros.knowledge.privacy import record_content_digest
@@ -180,14 +180,17 @@ def _setup_world(
     )
     authorities = SyntheticReleaseAuthorities()
     rel_store = FileReleaseStorage(tmp_path / "release_store")
-    rel_store.commit_snapshot(
-        build_release_store_snapshot(revision=0, updated_at=_T0),
-        expected_revision=0,
-    )
+    rel_store.initialize(build_release_store_snapshot(revision=0, updated_at=_T0))
     persistence = AuthenticatedReleasePersistence(
         rel_store,
         receipt_authority=authorities.release_authority,
         expected_issuer_id="synth_release_issuer",
+        expected_issuers_by_purpose={
+            "release_approval": "synth_release_issuer",
+            "deployment_authorization": "synth_release_issuer",
+            "deployment_verification": "synth_http_verifier",
+            "recovery_verification": "synth_recovery_issuer",
+        },
         allow_synthetic=True,
     )
     return vault, repo_dir, transport, authorities, persistence
@@ -232,7 +235,7 @@ def _prepare_c2(
             upd_claims.append(c2)
             new_approvals.append(
                 ApprovalRecord(
-                    id="appr_d2_c2_clm",
+                    id="appr_d2_c2_clm_port",
                     target_id=c2.id,
                     target_digest=record_content_digest(c2),
                     destination=PublicationDestination.PUBLIC_PORTFOLIO,
@@ -244,13 +247,29 @@ def _prepare_c2(
                     updated_at=t2,
                 )
             )
+            new_approvals.append(
+                ApprovalRecord(
+                    id="appr_d2_c2_clm_cv",
+                    target_id=c2.id,
+                    target_digest=record_content_digest(c2),
+                    destination=PublicationDestination.PUBLIC_CV,
+                    decision="approved",
+                    approved_at=t2,
+                    approver="owner",
+                    provenance=ProvenanceSource.OWNER_MANUAL,
+                    created_at=t2,
+                    updated_at=t2,
+                )
+            )
         else:
             upd_claims.append(clm)
     snap2 = cur_b.knowledge.model_copy(update={"claims": upd_claims, "approvals": new_approvals})
+    updated_bundle = cur_b.model_copy(update={"knowledge": snap2}).with_updated_manifest(
+        revision=cur_b.manifest.revision + 1,
+        updated_at=t2,
+    )
     vault.commit_bundle(
-        cur_b.model_copy(
-            update={"knowledge": snap2, "revision": cur_b.revision + 1, "updated_at": t2}
-        ),
+        updated_bundle,
         expected_revision=cur_rev.revision_id,
     )
     c1_content_raw = transport.read_file(c1_commit_sha, DEFAULT_CONTENT_PATH)
@@ -858,3 +877,113 @@ def test_group_l_rollback_tampered_prior_and_http_transport_branches(tmp_path: P
     assert rr_out.status == "recovery_required"
     assert rr_out.persisted_state == ReleaseState.RECOVERY_REQUIRED
     assert rr_out.last_verified_release_id == h1.identity.release_id
+
+
+def test_group_k_release_init_and_purpose_specific_issuer_policy(tmp_path: Path) -> None:
+    """Group K: empty init/reload, duplicate-init rejection, and purpose-specific issuers."""
+    authorities = SyntheticReleaseAuthorities()
+    rel_store = FileReleaseStorage(tmp_path / "issuer_store")
+    rel_store.initialize(build_release_store_snapshot(revision=0, updated_at=_T0))
+    reloaded = rel_store.load_snapshot()
+    assert reloaded.revision == 0
+    assert reloaded.last_verified_release_id is None
+    assert reloaded.lifecycles == {}
+
+    with pytest.raises(StorageError):
+        rel_store.initialize(build_release_store_snapshot(revision=0, updated_at=_T0))
+
+    # Empty or invalid purpose policy rejected at construction.
+    with pytest.raises(ValueError):
+        AuthenticatedReleasePersistence(
+            rel_store,
+            receipt_authority=authorities.release_authority,
+            expected_issuer_id="synth_release_issuer",
+            expected_issuers_by_purpose={},
+            allow_synthetic=True,
+        )
+    with pytest.raises(ValueError):
+        AuthenticatedReleasePersistence(
+            rel_store,
+            receipt_authority=authorities.release_authority,
+            expected_issuer_id="synth_release_issuer",
+            expected_issuers_by_purpose={"release_approval": "   "},
+            allow_synthetic=True,
+        )
+
+    # Caller dict mutation after construction cannot alter trusted policy.
+    caller_policy: dict[
+        str,
+        str,
+    ] = {"release_approval": "synth_release_issuer"}
+    scoped = AuthenticatedReleasePersistence(
+        rel_store,
+        receipt_authority=authorities.release_authority,
+        expected_issuer_id="synth_release_issuer",
+        expected_issuers_by_purpose={
+            "release_approval": caller_policy["release_approval"],
+        },
+        allow_synthetic=True,
+    )
+    caller_policy["release_approval"] = "rogue_issuer"
+    assert scoped._expected_issuer_for("release_approval") == "synth_release_issuer"
+    with pytest.raises(ReleaseError) as exc_missing:
+        scoped._expected_issuer_for("deployment_verification")
+    assert exc_missing.value.code == "ISSUER_POLICY_MISSING_FOR_PURPOSE"
+
+    # Single-issuer backward compatibility remains intact when policy map is omitted.
+    legacy = AuthenticatedReleasePersistence(
+        rel_store,
+        receipt_authority=authorities.release_authority,
+        expected_issuer_id="synth_release_issuer",
+        allow_synthetic=True,
+    )
+    assert legacy._expected_issuer_for("release_approval") == "synth_release_issuer"
+    assert legacy._expected_issuer_for("deployment_verification") == "synth_release_issuer"
+
+    # Cross-issuer rejection: valid signature from synth_http_verifier cannot pass when
+    # persistence expects synth_release_issuer for deployment_verification.
+    vault, repo_dir, transport, auth2, _ = _setup_world(tmp_path / "cross_issuer")
+    prep = _prepare_c1(tmp_path / "cross_issuer", vault, repo_dir)
+    shot = tmp_path / "cross_issuer" / "shots"
+    cid, rep, exp = _mock_browser_inputs(prep, storage=vault, source_rev=_BASE_OID, shot_dir=shot)
+    h1, _ = build_candidate_release_binding(
+        prep,
+        vault_storage=vault,
+        expected_portfolio_source_revision=_BASE_OID,
+        browser_report=rep,
+        expected_html_digest=exp["html_digest"],
+        expected_content_bytes_digest=exp["content_bytes_digest"],
+        screenshot_dir=shot,
+        evaluation_time=_T0,
+        expected_browser_candidate_id=cid,
+        for_production=False,
+    )
+    assert h1 is not None
+    bad_store = FileReleaseStorage(tmp_path / "cross_issuer" / "bad_rel_store")
+    bad_store.initialize(build_release_store_snapshot(revision=0, updated_at=_T0))
+    mismatched_persistence = AuthenticatedReleasePersistence(
+        bad_store,
+        receipt_authority=auth2.release_authority,
+        expected_issuer_id="synth_release_issuer",
+        expected_issuers_by_purpose={
+            "release_approval": "synth_release_issuer",
+            "deployment_authorization": "synth_release_issuer",
+            "deployment_verification": "synth_release_issuer",
+            "recovery_verification": "synth_recovery_issuer",
+        },
+        allow_synthetic=True,
+    )
+    with pytest.raises(ReleaseError) as exc_ver:
+        execute_authenticated_candidate_release(
+            handoff=h1,
+            persistence=mismatched_persistence,
+            transport=transport,
+            target_config=_TARGET_CFG,
+            authorities=auth2,
+            evaluation_time=_T0,
+            deployment_identifier="dep_cross_iss",
+            event_prefix="ci",
+            for_production=False,
+        )
+    assert exc_ver.value.code == "VERIFICATION_RECEIPT_INVALID"
+    assert bad_store.load_snapshot().last_verified_release_id is None
