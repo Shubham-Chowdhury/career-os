@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta, timezone
 from io import StringIO
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from careeros.automation.controller import (
+    _SyntheticHttpTransport,
     evaluate_pipeline_eligibility,
     run_synthetic_pipeline_demo,
     select_permitted_action,
@@ -24,7 +26,48 @@ from careeros.cli import main as cli_main
 from careeros.errors import InputValidationError, InvalidCheckpointError, ReleaseError
 from careeros.models.checkpoint import SynchronisationCheckpoint
 from careeros.models.run import TriggerType
-from careeros.release.models import ReleaseState
+from careeros.portfolio.models import PortfolioContent
+from careeros.qa.models import (
+    REQUIRED_BROWSER_GATE_IDS,
+    REQUIRED_CORE_GATE_IDS,
+    QAGateResult,
+    QAGateStatus,
+    QAReport,
+    QAReportBindings,
+    QAStatus,
+    compute_qa_report_digest,
+)
+from careeros.release.approval import (
+    AuthorizationPayloadContext,
+    NativeDeploymentPreparationBinding,
+    ReleaseApprovalSubmission,
+    compute_approval_digest,
+    compute_authorization_payload_digest,
+    compute_native_preparation_binding_digest,
+)
+from careeros.release.deployment import (
+    DeploymentTargetConfig,
+    build_deployment_plan,
+    execute_native_atomic_deployment,
+)
+from careeros.release.models import (
+    CandidateApprovalBinding,
+    ReleaseManifestV2,
+    ReleaseState,
+    compute_candidate_binding_digest,
+    compute_manifest_digest,
+)
+from careeros.release.persistence import AuthenticatedReleasePersistence
+from careeros.release.provider import MockGitHubNativeTransport
+from careeros.release.receipts import HmacReceiptAuthority, SigningKeyPolicy
+from careeros.release.state_machine import (
+    AuthenticatedTransitionToken,
+    ReleaseTransitionEvent,
+    compute_event_payload_digest,
+    create_draft_release,
+    transition_release_state,
+)
+from careeros.release.store import InMemoryReleaseStorage, build_release_store_snapshot
 
 _T0 = datetime(2026, 12, 26, 2, 0, tzinfo=UTC)
 
@@ -269,26 +312,368 @@ def test_controller_modes_precedence_and_production_gate() -> None:
     )
 
 
-def test_synthetic_pipeline_demo_and_cli_commands() -> None:
+def test_synthetic_pipeline_demo_completes_with_honest_synthetic_labels() -> None:
     report = run_synthetic_pipeline_demo(now=_T0, run_id="run_cp7_test_001")
     assert report.status == "completed"
+    assert report.action == PipelineAction.COMPLETED
     assert report.evidence_classification == "synthetic"
     assert report.production_publishing_enabled is False
     assert report.checkpoint_advanced is False
+    assert report.reconciliation_complete is False
+    assert report.summary["synthetic_demo"] is True
+    assert report.summary["qa_gates_actually_executed"] is False
+    assert report.summary["full_reconciliation_cycle_executed"] is False
+    assert report.summary["published_release_id"] == "rel_cp7_v1"
+    assert report.summary["rolled_back_release_id"] == "rel_cp7_v2"
     assert report.summary["restored_state"] == "RESTORED"
     assert report.summary["distinct_forward_commit"] is True
+    assert report.summary["recovery_required"] is False
     assert report.summary["live_production_modified"] is False
     assert report.summary["cp7_status"] == "pending_hosted_verification"
 
-    # CLI automation demo
+
+def test_synthetic_http_transport_missing_route_returns_404() -> None:
+    transport = _SyntheticHttpTransport({})
+    assert transport.transport_kind == "synthetic"
+    resp = transport.fetch(
+        url="https://portfolio.synth.invalid/missing",
+        headers={},
+        timeout_seconds=1.0,
+        max_bytes=1024,
+    )
+    assert resp.status_code == 404
+    assert resp.body == b""
+
+
+def _run_native_deploy_with_reason(reason: str) -> tuple[MockGitHubNativeTransport, ReleaseState]:
+    repo = "owner-synth/portfolio-synth"
+    branch = "main"
+    target = "portfolio_synth"
+    rel_id = "rel_auth_001"
+    dep_id = "dep_auth_001"
+    cv_path = "public/cv/resume.pdf"
+    cnt_path = "public/data/content.json"
+    base_sha = "c" * 40
+    issuer = "synth_ci_auth"
+    policy_ver = "2.0.0"
+    qa_exec = "exec_auth_001"
+    snap_dig = f"sha256:{'5' * 64}"
+    cv_bytes = b"%PDF-1.4\n%auth-test\n%%EOF\n"
+    cv_sha = f"sha256:{hashlib.sha256(cv_bytes).hexdigest()}"
+    portfolio = PortfolioContent(custom_sections={"summary": "Auth regression"})
+    cnt_bytes = portfolio.canonical_json().encode("utf-8")
+    cnt_canon = portfolio.compute_digest()
+    cnt_raw = f"sha256:{hashlib.sha256(cnt_bytes).hexdigest()}"
+    arts = {cv_path: cv_bytes, cnt_path: cnt_bytes}
+
+    gates = [QAGateResult(gate_id=g, status=QAGateStatus.PASS) for g in REQUIRED_CORE_GATE_IDS]
+    gates.extend(
+        QAGateResult(gate_id=g, status=QAGateStatus.PASS) for g in REQUIRED_BROWSER_GATE_IDS
+    )
+    qa_bindings = QAReportBindings(
+        snapshot_digest=snap_dig,
+        source_revision=base_sha,
+        portfolio_content_digest=cnt_canon,
+        public_cv_pdf_digest=cv_sha,
+    )
+    qa_dig = compute_qa_report_digest(
+        schema_version="1.0.0",
+        status=QAStatus.RELEASE_READY,
+        core_qa_passed=True,
+        release_ready=True,
+        evidence_classification="synthetic",
+        bindings=qa_bindings,
+        gates=gates,
+    )
+    qa_report_dig = QAReport(
+        status=QAStatus.RELEASE_READY,
+        core_qa_passed=True,
+        release_ready=True,
+        evidence_classification="synthetic",
+        bindings=qa_bindings,
+        gates=gates,
+        report_digest=qa_dig,
+        evaluated_at=_T0,
+    ).report_digest
+
+    auth = HmacReceiptAuthority(
+        {"k1": b"synthetic-32-byte-signing-key-auth-01"},
+        key_policies={
+            "k1": SigningKeyPolicy(
+                key_id="k1",
+                authorized_issuers=frozenset({issuer}),
+                authorized_purposes=frozenset(
+                    {"qa_execution", "release_approval", "deployment_authorization"}
+                ),
+            )
+        },
+    )
+    git_tr = MockGitHubNativeTransport(
+        repository=repo,
+        branch=branch,
+        initial_commit_sha=base_sha,
+        initial_files={"index.html": b"<html>base</html>"},
+    )
+    bnd = CandidateApprovalBinding(
+        release_id=rel_id,
+        input_snapshot_digest=snap_dig,
+        expected_portfolio_revision=base_sha,
+        approved_content_digest=cnt_canon,
+        cv_pdf_digest=cv_sha,
+        public_asset_digests={cv_path: cv_sha, cnt_path: cnt_raw},
+        rendering_tool_versions={"python": "3.12"},
+        qa_report_digest=qa_report_dig,
+        evidence_classification="synthetic",
+    )
+    base_man = ReleaseManifestV2(
+        release_id=rel_id,
+        input_snapshot_digest=bnd.input_snapshot_digest,
+        expected_portfolio_revision=bnd.expected_portfolio_revision,
+        approved_content_digest=bnd.approved_content_digest,
+        cv_pdf_digest=bnd.cv_pdf_digest,
+        public_asset_digests=bnd.public_asset_digests,
+        rendering_tool_versions=bnd.rendering_tool_versions,
+        validation_results={"qa_schema_integrity": "pass"},
+    )
+    man = base_man.model_copy(update={"manifest_digest": compute_manifest_digest(base_man)})
+    appr = ReleaseApprovalSubmission(
+        approval_id="appr_auth_001",
+        release_id=rel_id,
+        approver="owner_synth",
+        decision="approved",
+        input_snapshot_digest=bnd.input_snapshot_digest,
+        expected_portfolio_revision=bnd.expected_portfolio_revision,
+        approved_content_digest=bnd.approved_content_digest,
+        cv_pdf_digest=bnd.cv_pdf_digest,
+        public_asset_digests=bnd.public_asset_digests,
+        qa_report_digest=bnd.qa_report_digest,
+        approved_at=_T0,
+        evidence_classification="synthetic",
+    )
+    rec = create_draft_release(candidate_binding=bnd, created_at=_T0)
+    rec = transition_release_state(
+        rec,
+        ReleaseTransitionEvent(
+            event_id="rel_auth_001_e1",
+            release_id=rel_id,
+            expected_revision=0,
+            from_state=ReleaseState.DRAFT,
+            to_state=ReleaseState.VALIDATING,
+            occurred_at=_T0,
+            actor="job_6",
+            reason="validate",
+        ),
+    )
+    rec = transition_release_state(
+        rec,
+        ReleaseTransitionEvent(
+            event_id="rel_auth_001_e2",
+            release_id=rel_id,
+            expected_revision=1,
+            from_state=ReleaseState.VALIDATING,
+            to_state=ReleaseState.AWAITING_APPROVAL,
+            occurred_at=_T0,
+            actor="job_8",
+            reason="await approval",
+        ),
+    )
+    b_dig = compute_candidate_binding_digest(bnd)
+    ev_appr = ReleaseTransitionEvent(
+        event_id="rel_auth_001_e3",
+        release_id=rel_id,
+        expected_revision=2,
+        from_state=ReleaseState.AWAITING_APPROVAL,
+        to_state=ReleaseState.APPROVED,
+        occurred_at=_T0,
+        actor="owner_synth",
+        reason="synthetic approval",
+    )
+    appr_dig = compute_authorization_payload_digest(
+        AuthorizationPayloadContext(
+            purpose="release_approval",
+            release_id=rel_id,
+            binding_digest=b_dig,
+            approval_id=appr.approval_id,
+            approval_digest=compute_approval_digest(appr),
+            qa_report_digest=qa_report_dig,
+            qa_receipt_execution_id=qa_exec,
+            from_state=ReleaseState.AWAITING_APPROVAL,
+            to_state=ReleaseState.APPROVED,
+            expected_lifecycle_revision=2,
+            expected_portfolio_revision=base_sha,
+            event_digest=compute_event_payload_digest(ev_appr),
+            policy_version=policy_ver,
+        )
+    )
+    appr_env = auth.issue_receipt(
+        receipt_id="rcpt_a_auth_001",
+        purpose="release_approval",
+        issuer_id=issuer,
+        key_id="k1",
+        release_id=rel_id,
+        payload_digest=appr_dig,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=2),
+    )
+    approved = transition_release_state(
+        rec,
+        ev_appr,
+        approval_authorization=AuthenticatedTransitionToken(
+            purpose="release_approval",
+            release_id=rel_id,
+            binding_digest=b_dig,
+            expected_payload_digest=appr_dig,
+            authority_mode="simulation",
+            receipt_envelope=appr_env,
+        ),
+        receipt_authority=auth,
+        expected_issuer_id=issuer,
+        expected_payload_digest=appr_dig,
+        trusted_evaluation_time=_T0,
+    )
+    store = InMemoryReleaseStorage(
+        build_release_store_snapshot(
+            revision=0,
+            updated_at=_T0,
+            pending_release_id=rel_id,
+            manifests={rel_id: man},
+            lifecycles={rel_id: approved},
+            approvals={appr.approval_id: appr},
+            receipts={appr_env.receipt_id: appr_env},
+        )
+    )
+    persistence = AuthenticatedReleasePersistence(
+        store, receipt_authority=auth, expected_issuer_id=issuer, allow_synthetic=True
+    )
+    cfg = DeploymentTargetConfig(
+        repository=repo,
+        branch=branch,
+        deployment_target=target,
+        allowed_content_paths=frozenset({cv_path, cnt_path}),
+        max_retries=1,
+    )
+    plan = build_deployment_plan(
+        binding=bnd,
+        target_config=cfg,
+        deployment_identifier=dep_id,
+        current_head_sha=base_sha,
+        existing_tree_paths=git_tr.read_tree_paths(repo, base_sha),
+        artifact_bytes=arts,
+    )
+    prep = git_tr.prepare_native_commit(
+        repository=repo,
+        branch=branch,
+        base_commit_sha=base_sha,
+        files=arts,
+        commit_message=plan.commit_message,
+        plan_digest=plan.plan_digest,
+    )
+    ev_dep = ReleaseTransitionEvent(
+        event_id="rel_auth_001_e4",
+        release_id=rel_id,
+        expected_revision=approved.revision,
+        from_state=ReleaseState.APPROVED,
+        to_state=ReleaseState.DEPLOYING,
+        occurred_at=_T0,
+        actor="job_9",
+        reason=reason,
+        deployment_target=target,
+        deployment_identifier=dep_id,
+        target_commit_sha=prep.prepared_commit_sha,
+    )
+    np_dig = compute_native_preparation_binding_digest(
+        NativeDeploymentPreparationBinding(
+            repository=prep.repository,
+            branch=prep.branch,
+            qualified_ref=prep.qualified_ref,
+            base_commit_sha=prep.base_commit_sha,
+            prepared_commit_sha=prep.prepared_commit_sha,
+            prepared_tree_sha=prep.prepared_tree_sha,
+            deployment_plan_digest=plan.plan_digest,
+            artifact_digests=dict(sorted(bnd.public_asset_digests.items())),
+            release_id=rel_id,
+            deployment_identifier=dep_id,
+        )
+    )
+    dep_dig = compute_authorization_payload_digest(
+        AuthorizationPayloadContext(
+            purpose="deployment_authorization",
+            release_id=rel_id,
+            binding_digest=b_dig,
+            approval_id=appr.approval_id,
+            approval_digest=compute_approval_digest(appr),
+            approval_receipt_id=appr_env.receipt_id,
+            qa_report_digest=qa_report_dig,
+            qa_receipt_execution_id=qa_exec,
+            from_state=ReleaseState.APPROVED,
+            to_state=ReleaseState.DEPLOYING,
+            expected_lifecycle_revision=approved.revision,
+            expected_portfolio_revision=base_sha,
+            deployment_target=target,
+            deployment_identifier=dep_id,
+            event_digest=compute_event_payload_digest(ev_dep),
+            policy_version=policy_ver,
+            native_preparation_digest=np_dig,
+        )
+    )
+    dep_env = auth.issue_receipt(
+        receipt_id="rcpt_d_auth_001",
+        purpose="deployment_authorization",
+        issuer_id=issuer,
+        key_id="k1",
+        release_id=rel_id,
+        payload_digest=dep_dig,
+        evidence_classification="synthetic",
+        issued_at=_T0,
+        expires_at=_T0 + timedelta(hours=2),
+    )
+    try:
+        dep_res = execute_native_atomic_deployment(
+            persistence=persistence,
+            transport=git_tr,
+            target_config=cfg,
+            release_id=rel_id,
+            approval_id=appr.approval_id,
+            approval_receipt_id=appr_env.receipt_id,
+            qa_receipt_execution_id=qa_exec,
+            policy_version=policy_ver,
+            deployment_identifier=dep_id,
+            artifact_bytes=arts,
+            deploy_event_id="rel_auth_001_e4",
+            verify_event_id="rel_auth_001_e5",
+            actor="job_9",
+            deploy_authorization_envelope=dep_env,
+            receipt_authority=auth,
+            expected_issuer_id=issuer,
+            evaluation_time=_T0,
+            prepared_commit=prep,
+            for_production=False,
+        )
+    except ReleaseError:
+        assert git_tr.update_ref_calls == 0
+        raise
+    return git_tr, dep_res.persisted_state
+
+
+def test_native_deployment_event_authorization_matching_vs_mismatched() -> None:
+    git_tr, state = _run_native_deploy_with_reason("Authorized native deployment dep_auth_001")
+    assert state == ReleaseState.VERIFYING
+    assert git_tr.update_ref_calls == 1
+
+    with pytest.raises(ReleaseError):
+        _run_native_deploy_with_reason("Synthetic native deploy dep_auth_001")
+
+
+def test_cli_automation_demo_and_evaluate_commands() -> None:
     out = StringIO()
     code = cli_main(["automation", "demo"], stdout=out)
     assert code == 0
     data = json.loads(out.getvalue())
     assert data["status"] == "completed"
     assert data["production_publishing_enabled"] is False
+    assert data["reconciliation_complete"] is False
 
-    # CLI automation evaluate (preview -> 0, blocked publish -> 2, production -> 2, bad mode -> 2)
     out_ev = StringIO()
     code_ev = cli_main(
         [
@@ -339,6 +724,8 @@ def test_synthetic_pipeline_demo_and_cli_commands() -> None:
     assert code_prod == 2
     assert json.loads(out_prod.getvalue())["error_code"] == "PRODUCTION_PUBLISHING_DISABLED"
 
+
+def test_cli_automation_evaluate_invalid_inputs_fail_closed() -> None:
     out_bad = StringIO()
     assert (
         cli_main(
@@ -403,5 +790,15 @@ def test_pipeline_workflow_security_and_cost_controls() -> None:
     assert "actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8" in text
     assert "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c" in text
     assert "--require-hashes" in text
+    assert "status=blocked" in text
+    assert "status=not_due" in text
+    assert "status=eligible" in text
+    assert "raise SystemExit(2)" in text
+    assert (
+        "needs.eligibility.outputs.status == 'eligible' && "
+        "needs.eligibility.outputs.expensive == 'true'"
+    ) in text
+    assert '"executed_mode": "synthetic_demo"' in text
+    assert 'assert data["reconciliation_complete"] is False' in text
     # No untrusted direct interpolation of inputs.* into shell run blocks
     assert "run: |\n          ${{ inputs." not in text

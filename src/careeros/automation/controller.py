@@ -263,6 +263,10 @@ def _synthetic_qa_digest(
     cv_sha: str,
     now: datetime,
 ) -> str:
+    """Build synthetic QA report fixture evidence for testing the release-binding contract.
+
+    Does NOT represent genuine execution of all core or browser QA gates.
+    """
     gates = [QAGateResult(gate_id=g, status=QAGateStatus.PASS) for g in REQUIRED_CORE_GATE_IDS]
     gates.extend(
         QAGateResult(gate_id=g, status=QAGateStatus.PASS) for g in REQUIRED_BROWSER_GATE_IDS
@@ -301,9 +305,10 @@ def run_synthetic_pipeline_demo(
 ) -> PipelineExecutionReport:
     """Execute a genuine end-to-end synthetic pipeline reusing real CareerOS modules.
 
-    Covers: knowledge projection -> candidate creation -> QA binding -> approval receipt ->
-    native deploy -> HTTP byte-level verification -> authenticated publication ->
-    forward-only rollback -> authenticated recovery finalization.
+    Covers: knowledge projection -> candidate creation -> synthetic QA fixture binding ->
+    approval receipt -> native deploy -> HTTP byte-level verification -> authenticated
+    publication -> forward-only rollback -> authenticated recovery finalization.
+    Does not run a full durable collection/reconciliation cycle or genuine QA gate suite.
     Never writes to live GitHub, Portfolio-v2, or career-vault.
     """
     eval_time = now if now is not None else datetime(2026, 12, 26, 2, 0, tzinfo=UTC)
@@ -588,7 +593,7 @@ def run_synthetic_pipeline_demo(
             to_state=ReleaseState.DEPLOYING,
             occurred_at=eval_time,
             actor="job_9",
-            reason=f"Synthetic native deploy {dep_id}",
+            reason=f"Authorized native deployment {dep_id}",
             deployment_target=target,
             deployment_identifier=dep_id,
             target_commit_sha=prep.prepared_commit_sha,
@@ -891,13 +896,15 @@ def run_synthetic_pipeline_demo(
         reason_code="synthetic_pipeline_completed",
         expensive_processing_executed=True,
         checkpoint_advanced=False,
-        reconciliation_complete=True,
+        reconciliation_complete=False,
         release_id="rel_cp7_v2",
         last_verified_release_id=restored_snap.last_verified_release_id,
         evidence_classification="synthetic",
         production_publishing_enabled=False,
         summary={
             "synthetic_demo": True,
+            "qa_gates_actually_executed": False,
+            "full_reconciliation_cycle_executed": False,
             "published_release_id": "rel_cp7_v1",
             "rolled_back_release_id": "rel_cp7_v2",
             "restored_state": restored_lc.state.value,

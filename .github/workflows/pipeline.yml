@@ -38,6 +38,7 @@ jobs:
       expensive: ${{ steps.eval.outputs.expensive }}
       run_id: ${{ steps.eval.outputs.run_id }}
       mode: ${{ steps.eval.outputs.mode }}
+      status: ${{ steps.eval.outputs.status }}
 
     steps:
       - name: Check out repository
@@ -83,23 +84,39 @@ jobs:
           if proc.returncode not in (0, 2):
               raise SystemExit(proc.returncode)
           data = json.loads(proc.stdout)
-          if "action" not in data:
-              raise SystemExit(proc.returncode or 1)
           out_path = os.environ["GITHUB_OUTPUT"]
+          if "action" not in data:
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write("action=error\n")
+                  fh.write("expensive=false\n")
+                  fh.write(f"run_id={run_id}\n")
+                  fh.write(f"mode={mode}\n")
+                  fh.write("status=failed\n")
+              print(json.dumps(data, indent=2))
+              raise SystemExit(proc.returncode or 1)
+          act = data["action"]
+          exp = str(data["expensive_processing_required"]).lower()
+          if proc.returncode == 2 or act == "blocked":
+              status = "blocked"
+          elif act == "not_due":
+              status = "not_due"
+          else:
+              status = "eligible"
           with open(out_path, "a", encoding="utf-8") as fh:
-              act = data["action"]
-              exp = str(data["expensive_processing_required"]).lower()
               fh.write(f"action={act}\n")
               fh.write(f"expensive={exp}\n")
               fh.write(f"run_id={run_id}\n")
               fh.write(f"mode={mode}\n")
+              fh.write(f"status={status}\n")
           print(json.dumps(data, indent=2))
+          if proc.returncode == 2 or act == "blocked":
+              raise SystemExit(2)
           '
 
   execute_synthetic:
-    name: Synthetic Pipeline Verification (Production Disabled)
+    name: Synthetic Demo Verification Only (Production Disabled)
     needs: eligibility
-    if: ${{ needs.eligibility.outputs.expensive == 'true' }}
+    if: ${{ needs.eligibility.outputs.status == 'eligible' && needs.eligibility.outputs.expensive == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -120,20 +137,29 @@ jobs:
           python -m pip install --require-hashes --no-deps -r requirements-ci.lock
           python -m pip install --no-build-isolation --no-deps .
 
-      - name: Run synthetic end-to-end pipeline demo (no live production writes)
+      - name: Run synthetic demo only (does not execute live approve/publish/rollback)
         env:
           PIPELINE_MODE: ${{ needs.eligibility.outputs.mode }}
           PIPELINE_RUN_ID: ${{ needs.eligibility.outputs.run_id }}
         run: |
           careeros automation demo > /tmp/pipeline_demo.json
           python -c '
-          import json
+          import json, os
           data = json.load(open("/tmp/pipeline_demo.json", encoding="utf-8"))
           assert data["status"] == "completed", data
           assert data["evidence_classification"] == "synthetic", data
           assert data["production_publishing_enabled"] is False, data
+          assert data["reconciliation_complete"] is False, data
+          assert data["summary"]["synthetic_demo"] is True, data
+          assert data["summary"]["qa_gates_actually_executed"] is False, data
+          assert data["summary"]["full_reconciliation_cycle_executed"] is False, data
           assert data["summary"]["restored_state"] == "RESTORED", data
           assert data["summary"]["distinct_forward_commit"] is True, data
           assert data["summary"]["live_production_modified"] is False, data
-          print(json.dumps(data, indent=2))
+          print(json.dumps({
+              "executed_mode": "synthetic_demo",
+              "selected_mode": os.environ["PIPELINE_MODE"],
+              "pipeline_run_id": os.environ["PIPELINE_RUN_ID"],
+              "report": data,
+          }, indent=2))
           '
