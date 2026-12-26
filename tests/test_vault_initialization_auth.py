@@ -22,6 +22,8 @@ from careeros.errors import (
     StorageError,
 )
 from careeros.vault.bootstrap import (
+    MAX_VAULT_INIT_CLOCK_SKEW_SECONDS,
+    MAX_VAULT_INIT_LIFETIME_SECONDS,
     RemoteVaultTargetPolicy,
     VaultBootstrapReport,
     build_canonical_initial_bundle,
@@ -31,8 +33,6 @@ from careeros.vault.bootstrap import (
 )
 from careeros.vault.github_store import GitHubVaultStorage
 from careeros.vault.initialization import (
-    MAX_VAULT_INIT_CLOCK_SKEW_SECONDS,
-    MAX_VAULT_INIT_LIFETIME_SECONDS,
     VaultInitHmacAuthority,
     VaultInitializationExecutionResult,
     VaultInitSigningKeyPolicy,
