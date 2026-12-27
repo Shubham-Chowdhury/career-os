@@ -43,6 +43,7 @@ class _StubGeminiTransport:
         self._responses = list(responses)
         self.calls = 0
         self.last_api_key: str | None = None
+        self.last_body: dict[str, Any] = {}
 
     def post_json(
         self,
@@ -53,7 +54,8 @@ class _StubGeminiTransport:
         timeout_seconds: float,
         max_response_bytes: int,
     ) -> tuple[int, dict[str, str], bytes]:
-        del url, body, timeout_seconds, max_response_bytes
+        del url, timeout_seconds, max_response_bytes
+        self.last_body = body
         self.calls += 1
         self.last_api_key = api_key
         return self._responses.pop(0)
@@ -83,7 +85,7 @@ def _gemini_ok_bytes(inner_obj: dict[str, Any], *, finish_reason: str = "STOP") 
 def test_group_d_gemini_zero_cost_gate_and_endpoint_validation() -> None:
     cfg = GeminiFreeTierConfig()
     assert cfg.enabled is False
-    assert cfg.model == "gemini-2.5-flash"
+    assert cfg.model == "gemini-helium"
 
     with pytest.raises(ValidationError):
         GeminiFreeTierConfig(model="gemini-1.5-pro-paid")
@@ -110,6 +112,43 @@ def test_group_d_gemini_zero_cost_gate_and_endpoint_validation() -> None:
     with pytest.raises(InferenceError) as exc_gate:
         p_unverified.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
     assert exc_gate.value.code == "ZERO_COST_GATE_UNVERIFIED"
+
+
+@pytest.mark.parametrize("model", ["gemini-helium", "gemini-2.5-flash-lite"])
+def test_free_tier_generation_config_by_model(model: str) -> None:
+    snap = build_synthetic_disclosable_snapshot()
+    req = build_disclosable_inference_request(
+        snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS
+    )
+    prompt = render_inference_prompt(req)
+    inner = {
+        "output_schema_version": OUTPUT_SCHEMA_VERSION,
+        "candidates": [],
+        "missing_information": [],
+    }
+    transport = _StubGeminiTransport([(200, {}, _gemini_ok_bytes(inner))])
+    provider = GeminiFreeTierProvider(
+        config=GeminiFreeTierConfig(
+            enabled=True,
+            free_tier_verified=True,
+            billing_protection_verified=True,
+            disclosure_authorised=True,
+            model=model,
+        ),
+        credential=GeminiCredential("test-key"),
+        transport=transport,
+    )
+    response = provider.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
+    config = transport.last_body["generationConfig"]
+    assert config["responseMimeType"] == "application/json"
+    assert config["maxOutputTokens"] == req.budget.max_output_tokens
+    if model == "gemini-helium":
+        assert "temperature" not in config
+        assert config["thinkingConfig"] == {"thinkingLevel": "MINIMAL", "includeThoughts": False}
+    else:
+        assert config["temperature"] == 0.1
+        assert "thinkingConfig" not in config
+    assert response.metadata.model == model
 
 
 def test_group_d_gemini_success_and_redirect_rejection() -> None:
@@ -805,7 +844,7 @@ def test_group_h_gemini_error_branches_and_transport() -> None:
     assert "secret-val" not in repr(cred)
 
     p_disabled = GeminiFreeTierProvider(config=GeminiFreeTierConfig(), credential=cred)
-    assert p_disabled.model_id == "gemini-2.5-flash"
+    assert p_disabled.model_id == "gemini-helium"
     with pytest.raises(InferenceError) as exc_dis:
         p_disabled.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
     assert exc_dis.value.code == "PROVIDER_DISABLED"
