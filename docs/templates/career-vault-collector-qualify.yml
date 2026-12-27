@@ -1,0 +1,104 @@
+# Reviewable Disabled Private GitHub Collector Qualification Workflow Template
+# (NOT an active public workflow; NOT an active runtime collection workflow).
+# Intended destination: private `career-vault/.github/workflows/collector-qualify.yml`
+# ONLY after:
+# 1. Foundation CI verifies Prompt 017-D on `main`.
+# 2. Fresh owner-side zero-cost billing and Actions allowance recheck (`OQ-08`).
+# 3. Separate owner-authorized provisioning of least-privilege read-only GitHub App
+#    installation token (or fine-grained PAT) scoped strictly to owner-approved repos.
+# 4. Replacing `CAREEROS_APP_SHA` in the private copy with the CI-verified 40-hex commit SHA.
+
+name: CareerOS Collector Read-Only Qualification (Template - Disabled)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_qualify:
+        description: "Type CONFIRM_COLLECTOR_READONLY_QUALIFICATION to run read-only scope check"
+        required: true
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: careeros-collector-qualify
+  cancel-in-progress: false
+
+jobs:
+  qualify_collector:
+    name: Read-Only Live GitHub Collector Qualification (Disabled by Default)
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      COLLECTOR_QUALIFICATION_ENABLED: "false"
+      CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"
+      EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}
+      EXPECTED_VAULT_OWNER_ACCOUNT_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER_ACCOUNT_ID }}
+      GH_COLLECTOR_TOKEN_SCHEME: "github_app"
+      COLLECTOR_INCLUDE_PUBLIC: "false"
+      COLLECTOR_PRIVATE_ALLOWLIST_NODE_IDS: ${{ vars.CAREEROS_COLLECTOR_PRIVATE_ALLOWLIST_NODE_IDS }}
+      COLLECTOR_PRIVATE_ALLOWLIST_NUMERIC_IDS: ${{ vars.CAREEROS_COLLECTOR_PRIVATE_ALLOWLIST_NUMERIC_IDS }}
+      COLLECTOR_FAIL_ON_UNEXPECTED_PRIVATE_SCOPE: "true"
+      COLLECTOR_MAX_PAGES: "10"
+      COLLECTOR_MAX_REQUESTS: "100"
+      CONFIRM_QUALIFY: ${{ inputs.confirm_qualify }}
+      PRODUCTION_PUBLISHING_ENABLED: "false"
+      PRODUCTION_SCHEDULING_ENABLED: "false"
+      LIVE_COLLECTION_ENABLED: "false"
+    steps:
+      - name: Enforce disabled default activation and immutable CareerOS SHA
+        run: |
+          if [ "${COLLECTOR_QUALIFICATION_ENABLED}" != "true" ]; then
+            echo "ERROR: Collector qualification is disabled in template."
+            exit 1
+          fi
+          if [ "${CONFIRM_QUALIFY}" != "CONFIRM_COLLECTOR_READONLY_QUALIFICATION" ]; then
+            echo "ERROR: Confirmation token mismatch."
+            exit 1
+          fi
+          case "${CAREEROS_APP_SHA}" in
+            REPLACE_WITH_*|""|main|master|HEAD)
+              echo "ERROR: CAREEROS_APP_SHA must be an immutable 40-hex commit SHA."
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "${CAREEROS_APP_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: CAREEROS_APP_SHA is not a valid 40-character lowercase hex OID."
+            exit 1
+          fi
+
+      - name: Check out pinned CareerOS application revision (immutable SHA)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: Shubham-Chowdhury/career-os
+          ref: ${{ env.CAREEROS_APP_SHA }}
+          path: career-os
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-verified CareerOS dependencies (no cache, no private artifacts)
+        run: |
+          cd career-os
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-cache-dir --no-build-isolation --no-deps .
+
+      - name: Run read-only collector qualification (sanitized summary)
+        env:
+          GH_COLLECTOR_TOKEN: ${{ secrets.CAREEROS_COLLECTOR_TOKEN }}
+        run: |
+          python - << 'PYEOF'
+          from careeros.collectors.qualification import run_collector_qualification_from_env
+
+          result = run_collector_qualification_from_env()
+          print(result.model_dump_json())
+          PYEOF

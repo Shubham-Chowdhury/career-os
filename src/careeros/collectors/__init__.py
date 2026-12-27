@@ -10,6 +10,11 @@ from careeros.collectors.models import (
     GitHubTokenCredential,
     TokenScheme,
 )
+from careeros.collectors.qualification import (
+    CollectorQualificationResult,
+    qualify_live_github_collector_readonly,
+    run_collector_qualification_from_env,
+)
 from careeros.collectors.transport import (
     DEFAULT_GITHUB_API_HOST,
     HttpResponse,
@@ -22,6 +27,7 @@ from careeros.collectors.transport import (
 __all__ = [
     "CollectedRepositoryEvidence",
     "CollectionContinuationState",
+    "CollectorQualificationResult",
     "ContributionEvidence",
     "DEFAULT_GITHUB_API_HOST",
     "DiscoveryPolicy",
@@ -34,5 +40,7 @@ __all__ = [
     "RateLimitedGitHubClient",
     "TokenScheme",
     "UrllibGitHubTransport",
+    "qualify_live_github_collector_readonly",
+    "run_collector_qualification_from_env",
     "validate_trusted_github_url",
 ]
