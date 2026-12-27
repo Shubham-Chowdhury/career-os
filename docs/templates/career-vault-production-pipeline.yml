@@ -1,0 +1,94 @@
+# Reviewable Disabled Private 240-Hour Production Preview & Scheduling Template (T-802)
+# (NOT an active public workflow; NOT an auto-publishing workflow).
+# Intended destination: private `career-vault/.github/workflows/production-pipeline.yml`
+# ONLY after:
+# 1. Foundation CI verifies T-802 on `main`.
+# 2. Fresh owner-side zero-cost billing and Actions allowance recheck (`OQ-08`).
+# 3. Replacing `CAREEROS_APP_SHA` in the private copy with the CI-verified 40-hex commit SHA.
+# 4. Separate explicit owner approval before enabling `CAREEROS_PIPELINE_SCHEDULE_ENABLED`.
+#    Production publishing remains MANDATORY MANUAL APPROVAL ONLY.
+
+name: CareerOS 240h Preview & Scheduling Pipeline (Template - Disabled)
+
+on:
+  schedule:
+    # 02:00 UTC daily lightweight check; 240-hour reconciliation cadence enforced in Python.
+    # Disabled unless vars.CAREEROS_PIPELINE_SCHEDULE_ENABLED == 'true'.
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Preview or 240h cadence check only (publishing requires manual approval)"
+        required: true
+        type: choice
+        default: preview
+        options:
+          - preview
+          - reconcile_only
+
+permissions:
+  contents: read
+
+concurrency:
+  group: career-vault-production-pipeline
+  cancel-in-progress: false
+
+jobs:
+  preview_and_schedule_check:
+    name: 240h Cadence & Production Preview (No Auto-Publish)
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"
+      PRODUCTION_SCHEDULING_ENABLED: "false"
+      PRODUCTION_PUBLISHING_ENABLED: "false"
+      RECONCILIATION_INTERVAL_HOURS: "240"
+    steps:
+      - name: Enforce disabled default publishing & immutable CareerOS SHA
+        run: |
+          if [ "${PRODUCTION_PUBLISHING_ENABLED}" != "false" ]; then
+            echo "ERROR: Automated production publishing is forbidden."
+            exit 1
+          fi
+          case "${CAREEROS_APP_SHA}" in
+            REPLACE_WITH_*|""|main|master|HEAD)
+              echo "ERROR: CAREEROS_APP_SHA must be an immutable 40-hex commit SHA."
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "${CAREEROS_APP_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: CAREEROS_APP_SHA is not a valid 40-character lowercase hex OID."
+            exit 1
+          fi
+
+      - name: Check out pinned CareerOS application revision (immutable SHA)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: Shubham-Chowdhury/career-os
+          ref: ${{ env.CAREEROS_APP_SHA }}
+          path: career-os
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-verified CareerOS dependencies (no cache, no private artifacts)
+        run: |
+          cd career-os
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-cache-dir --no-build-isolation --no-deps .
+
+      - name: Validate 240h scheduling gate (read-only)
+        run: |
+          python - << 'PYEOF'
+          import json
+          from careeros.automation.production_runtime import check_240h_schedule_gate_from_env
+
+          print(json.dumps(check_240h_schedule_gate_from_env()))
+          PYEOF

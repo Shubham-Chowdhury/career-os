@@ -16,6 +16,10 @@ from careeros.models.common import StrictBaseModel
 CV_RENDER_SCHEMA_VERSION: Final[Literal["1.0.0"]] = "1.0.0"
 DEFAULT_TYPST_VERSION: Final[str] = "0.14.2"
 DEFAULT_TEMPLATE_RESOURCE: Final[str] = "default_ats_v1.typ"
+OWNER_TEMPLATE_RESOURCE: Final[str] = "owner_ats_v1.typ"
+SUPPORTED_TEMPLATE_RESOURCES: Final[frozenset[str]] = frozenset(
+    {DEFAULT_TEMPLATE_RESOURCE, OWNER_TEMPLATE_RESOURCE}
+)
 
 APPROVED_FONT_FAMILIES: Final[tuple[str, ...]] = (
     "Inter",

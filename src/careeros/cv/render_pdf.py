@@ -16,6 +16,7 @@ from careeros.cv.render_models import (
     APPROVED_FONT_FAMILIES,
     DEFAULT_TEMPLATE_RESOURCE,
     FALLBACK_FONT_FAMILY,
+    SUPPORTED_TEMPLATE_RESOURCES,
     RenderLimits,
 )
 from careeros.errors import CVRenderingError
@@ -24,12 +25,17 @@ _VERSION_RE = re.compile(r"typst\s+(\d+\.\d+\.\d+)")
 _DEFAULT_FONT_PATHS: tuple[str, ...] = ("/usr/share/fonts",)
 
 
-def load_packaged_typst_template() -> tuple[str, str]:
-    """Load the trusted static Typst template from package resources (CWD-independent)."""
-    try:
-        resource = importlib_resources.files("careeros.cv.templates").joinpath(
-            DEFAULT_TEMPLATE_RESOURCE
+def load_packaged_typst_template(
+    template_resource: str = DEFAULT_TEMPLATE_RESOURCE,
+) -> tuple[str, str]:
+    """Load a trusted static Typst template from package resources (CWD-independent)."""
+    if template_resource not in SUPPORTED_TEMPLATE_RESOURCES:
+        raise CVRenderingError(
+            "Requested Typst template resource is not in SUPPORTED_TEMPLATE_RESOURCES.",
+            code="TEMPLATE_NOT_FOUND",
         )
+    try:
+        resource = importlib_resources.files("careeros.cv.templates").joinpath(template_resource)
         content = resource.read_text(encoding="utf-8")
     except (OSError, FileNotFoundError, ModuleNotFoundError):
         raise CVRenderingError(
