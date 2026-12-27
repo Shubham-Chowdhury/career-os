@@ -23,7 +23,7 @@ from careeros.intelligence.models import (
     RenderedPrompt,
 )
 
-VERIFIED_FREE_TIER_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-flash-lite"})
+VERIFIED_FREE_TIER_MODELS = frozenset({"gemini-helium", "gemini-2.5-flash-lite"})
 _GEMINI_HOST = "generativelanguage.googleapis.com"
 _GEMINI_BASE_PATH = "/v1beta"
 _MAX_WIRE_RESPONSE_BYTES = 131_072
@@ -59,7 +59,7 @@ class GeminiFreeTierConfig(BaseModel):
     free_tier_verified: bool = False
     billing_protection_verified: bool = False
     disclosure_authorised: bool = False
-    model: StrictStr = Field(default="gemini-2.5-flash", min_length=1, max_length=64)
+    model: StrictStr = Field(default="gemini-helium", min_length=1, max_length=64)
     endpoint_base: StrictStr = Field(
         default=f"https://{_GEMINI_HOST}{_GEMINI_BASE_PATH}",
         min_length=1,
@@ -279,14 +279,21 @@ class GeminiFreeTierProvider:
             raise InferenceError("Gemini API credential is missing.", code="MISSING_CREDENTIALS")
 
         url = f"{self._config.endpoint_base}/models/{self._config.model}:generateContent"
+        generation_config: dict[str, Any] = {
+            "responseMimeType": "application/json",
+            "maxOutputTokens": request.budget.max_output_tokens,
+        }
+        if self._config.model == "gemini-helium":
+            generation_config["thinkingConfig"] = {
+                "thinkingLevel": "MINIMAL",
+                "includeThoughts": False,
+            }
+        else:
+            generation_config["temperature"] = 0.1
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": rendered_prompt.system_instruction}]},
             "contents": [{"role": "user", "parts": [{"text": rendered_prompt.data_payload_json}]}],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "maxOutputTokens": request.budget.max_output_tokens,
-                "temperature": 0.1,
-            },
+            "generationConfig": generation_config,
         }
 
         requests_used = 0
