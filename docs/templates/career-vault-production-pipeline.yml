@@ -77,6 +77,46 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install system OCR, PDF, font, and DOCX tools
+        id: install_ocr_tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            tesseract-ocr \
+            poppler-utils \
+            fonts-liberation \
+            fonts-dejavu-core \
+            libreoffice-writer
+          tesseract --version
+          pdftoppm -v
+          libreoffice --version
+
+      - name: Install pinned Typst v0.14.2 binary (SHA-256 & size verified)
+        id: install_typst
+        run: |
+          TYPST_VERSION="0.14.2"
+          TYPST_ARCHIVE="typst-x86_64-unknown-linux-musl.tar.xz"
+          TYPST_SIZE="15877252"
+          TYPST_SHA256="a6044cbad2a954deb921167e257e120ac0a16b20339ec01121194ff9d394996d"
+          curl -fsSL \
+            "https://github.com/typst/typst/releases/download/v${TYPST_VERSION}/${TYPST_ARCHIVE}" \
+            -o "/tmp/${TYPST_ARCHIVE}"
+          ACTUAL_SIZE="$(stat -c%s "/tmp/${TYPST_ARCHIVE}")"
+          if [ "${ACTUAL_SIZE}" != "${TYPST_SIZE}" ]; then
+            echo "Typst archive size mismatch: expected ${TYPST_SIZE}, got ${ACTUAL_SIZE}"
+            exit 1
+          fi
+          echo "${TYPST_SHA256}  /tmp/${TYPST_ARCHIVE}" | sha256sum -c -
+          tar -xJf "/tmp/${TYPST_ARCHIVE}" -C /tmp
+          sudo install -m 0755 "/tmp/typst-x86_64-unknown-linux-musl/typst" /usr/local/bin/typst
+          rm -rf "/tmp/${TYPST_ARCHIVE}" "/tmp/typst-x86_64-unknown-linux-musl"
+          INSTALLED_VERSION="$(typst --version)"
+          echo "${INSTALLED_VERSION}"
+          echo "${INSTALLED_VERSION}" | grep -Eq "^typst ${TYPST_VERSION}(\s|$)" || {
+            echo "Unexpected Typst version: ${INSTALLED_VERSION}"
+            exit 1
+          }
+
       - name: Install hash-verified CareerOS dependencies (no cache, no private artifacts)
         run: |
           cd career-os
@@ -93,6 +133,7 @@ jobs:
       - name: Validate 240h scheduling gate and run guarded preview (read-only)
         env:
           CAREEROS_VAULT_DIR: vault
+          CAREEROS_RENDER_PREVIEW_CV: "true"
           PREVIEW_RUN_ID: run_gh_${{ github.run_id }}_${{ github.run_attempt }}
           PREVIEW_TRIGGER: ${{ github.event_name }}
         run: |
@@ -106,4 +147,6 @@ jobs:
           gate = check_240h_schedule_gate_from_env()
           preview = run_production_preview_from_env()
           print(json.dumps({"gate": gate, "preview": preview.model_dump(mode="json")}))
+          if preview.status == "blocked":
+              raise SystemExit("Production preview blocked; review sanitized result.")
           PYEOF
