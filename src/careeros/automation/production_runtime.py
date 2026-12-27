@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, date, datetime
+from collections.abc import Mapping
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
@@ -13,14 +15,21 @@ from careeros.cv.render_models import (
     SUPPORTED_TEMPLATE_RESOURCES,
 )
 from careeros.cv.render_pdf import load_packaged_typst_template
-from careeros.errors import ReleaseError, VaultUninitializedError
-from careeros.intelligence.models import IntelligenceProvider, IntelligenceTaskType
+from careeros.errors import (
+    InvalidCheckpointError,
+    ReleaseError,
+    VaultUninitializedError,
+)
+from careeros.intelligence.models import (
+    InferenceBudget,
+    IntelligenceProvider,
+    IntelligenceTaskType,
+)
 from careeros.intelligence.service import run_grounded_intelligence
 from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.knowledge.enums import PublicationDestination
-from careeros.knowledge.privacy import project_public_knowledge
 from careeros.models.common import StrictBaseModel, UtcDatetime
-from careeros.models.run import TriggerType
+from careeros.models.run import EvaluationStatus, TriggerType
 from careeros.portfolio.composition import compose_public_portfolio_content
 from careeros.portfolio.migration import (
     PortfolioMigrationBundle,
@@ -29,8 +38,15 @@ from careeros.portfolio.migration import (
 )
 from careeros.portfolio.models import AdapterConfig
 from careeros.release.approval import ReleaseApprovalSubmission
-from careeros.scheduling import SchedulingAction, evaluate_reconciliation_due
-from careeros.vault.store import VaultStorage
+from careeros.scheduling import evaluate_reconciliation_due
+from careeros.vault.store import FileVaultStorage, VaultStorage
+
+DEFAULT_GEMINI_PREVIEW_BUDGET = InferenceBudget(
+    max_requests=1,
+    max_retries=0,
+    request_timeout_seconds=60.0,
+    overall_deadline_seconds=75.0,
+)
 
 
 class ProductionRuntimePolicy(StrictBaseModel):
@@ -103,6 +119,16 @@ def verify_production_publish_authorization(
         )
 
 
+def _compute_next_due_at(
+    *,
+    last_reconciled: datetime | None,
+    interval_hours: int,
+) -> datetime | None:
+    if last_reconciled is None:
+        return None
+    return last_reconciled.astimezone(UTC) + timedelta(hours=interval_hours)
+
+
 def run_production_preview_pipeline(
     *,
     run_id: str,
@@ -112,6 +138,7 @@ def run_production_preview_pipeline(
     policy: ProductionRuntimePolicy | None = None,
     trigger: TriggerType = TriggerType.WORKFLOW_DISPATCH,
     intelligence_provider: IntelligenceProvider | None = None,
+    budget: InferenceBudget | None = None,
     pdf_bytes: bytes | None = None,
     docx_bytes: bytes | None = None,
     migration_spec: PortfolioMigrationSpec | None = None,
@@ -147,61 +174,81 @@ def run_production_preview_pipeline(
             None,
         )
 
-    scheduling = evaluate_reconciliation_due(
-        now=now,
-        checkpoint=bundle.checkpoint,
+    next_due_at = _compute_next_due_at(
+        last_reconciled=bundle.checkpoint.last_successful_full_reconciliation,
         interval_hours=active_policy.interval_hours,
-        trigger=trigger,
-        run_id=run_id,
     )
-    if scheduling.action == SchedulingAction.BLOCKED:
+    try:
+        scheduling = evaluate_reconciliation_due(
+            now=now,
+            checkpoint=bundle.checkpoint,
+            interval_hours=active_policy.interval_hours,
+            trigger=trigger,
+            run_id=run_id,
+        )
+    except InvalidCheckpointError:
         return (
             ProductionPreviewResult(
                 status="blocked",
                 run_id=run_id,
                 reconciliation_due=False,
-                next_due_at=scheduling.next_due_at,
+                next_due_at=next_due_at,
                 vault_revision=bundle.manifest.revision,
                 cv_template_id=active_policy.template_resource,
                 cv_template_digest=template_digest,
-                reason_code=scheduling.reason_code,
+                reason_code="invalid_checkpoint",
             ),
             None,
         )
-    if scheduling.action == SchedulingAction.NOT_DUE and trigger == TriggerType.SCHEDULE:
+    if scheduling.status != EvaluationStatus.EVALUATED:
+        return (
+            ProductionPreviewResult(
+                status="blocked",
+                run_id=run_id,
+                reconciliation_due=False,
+                next_due_at=next_due_at,
+                vault_revision=bundle.manifest.revision,
+                cv_template_id=active_policy.template_resource,
+                cv_template_digest=template_digest,
+                reason_code=scheduling.error_code or scheduling.reason.value,
+            ),
+            None,
+        )
+    if not scheduling.reconciliation_due and trigger == TriggerType.SCHEDULE:
         return (
             ProductionPreviewResult(
                 status="not_due",
                 run_id=run_id,
                 reconciliation_due=False,
-                next_due_at=scheduling.next_due_at,
+                next_due_at=next_due_at,
                 vault_revision=bundle.manifest.revision,
                 cv_template_id=active_policy.template_resource,
                 cv_template_digest=template_digest,
-                reason_code=scheduling.reason_code,
+                reason_code=scheduling.reason.value,
             ),
             None,
         )
 
-    public_snap = project_public_knowledge(bundle.knowledge)
+    active_budget = budget or DEFAULT_GEMINI_PREVIEW_BUDGET
     grounded = run_grounded_intelligence(
-        public_snap,
+        bundle.knowledge,
         task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
         destination=PublicationDestination.PUBLIC_PORTFOLIO,
+        budget=active_budget,
         primary_provider=intelligence_provider,
     )
     eval_date = date(now.year, now.month, now.day)
     composition = compose_public_portfolio_content(
-        public_snap,
+        bundle.knowledge,
         evaluation_date=eval_date,
     )
-    if composition.status != "composed" or composition.content is None:
+    if composition.status != "ready" or composition.content is None:
         return (
             ProductionPreviewResult(
                 status="blocked",
                 run_id=run_id,
-                reconciliation_due=scheduling.due,
-                next_due_at=scheduling.next_due_at,
+                reconciliation_due=scheduling.reconciliation_due,
+                next_due_at=next_due_at,
                 vault_revision=bundle.manifest.revision,
                 cv_template_id=active_policy.template_resource,
                 cv_template_digest=template_digest,
@@ -230,8 +277,8 @@ def run_production_preview_pipeline(
         ProductionPreviewResult(
             status="preview_verified",
             run_id=run_id,
-            reconciliation_due=scheduling.due,
-            next_due_at=scheduling.next_due_at,
+            reconciliation_due=scheduling.reconciliation_due,
+            next_due_at=next_due_at,
             vault_revision=bundle.manifest.revision,
             cv_template_id=active_policy.template_resource,
             cv_template_digest=template_digest,
@@ -246,7 +293,7 @@ def run_production_preview_pipeline(
 
 
 def check_240h_schedule_gate_from_env(
-    environ: dict[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     """Validate disabled-by-default 240h scheduling and publishing flags from env."""
     env = os.environ if environ is None else environ
@@ -268,3 +315,51 @@ def check_240h_schedule_gate_from_env(
         "interval_hours": int(raw_interval),
         "manual_approval_required": True,
     }
+
+
+def run_production_preview_from_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    vault_storage: VaultStorage | None = None,
+    now: datetime | None = None,
+    intelligence_provider: IntelligenceProvider | None = None,
+) -> ProductionPreviewResult:
+    """Workflow entry point for guarded non-mutating T-802 production preview."""
+    env = os.environ if environ is None else environ
+    gate = check_240h_schedule_gate_from_env(env)
+    vault_dir = env.get("CAREEROS_VAULT_DIR", "").strip()
+    if vault_storage is not None:
+        active_storage: VaultStorage = vault_storage
+    elif vault_dir:
+        active_storage = FileVaultStorage(Path(vault_dir))
+    else:
+        raise ReleaseError(
+            "CAREEROS_VAULT_DIR or explicit vault_storage is required for production preview.",
+            code="MISSING_VAULT_STORAGE",
+        )
+
+    run_id = env.get("PREVIEW_RUN_ID", "run_preview_001").strip() or "run_preview_001"
+    raw_trigger = env.get("PREVIEW_TRIGGER", TriggerType.WORKFLOW_DISPATCH.value).strip()
+    trigger = TriggerType(raw_trigger)
+    interval_val = gate["interval_hours"]
+    interval_hours = interval_val if isinstance(interval_val, int) else 240
+    template_res = (
+        env.get("CV_TEMPLATE_RESOURCE", OWNER_TEMPLATE_RESOURCE).strip() or OWNER_TEMPLATE_RESOURCE
+    )
+    eval_now = now or datetime.now(UTC)
+
+    preview, _ = run_production_preview_pipeline(
+        run_id=run_id,
+        now=eval_now,
+        vault_storage=active_storage,
+        portfolio_config=AdapterConfig(),
+        policy=ProductionRuntimePolicy(
+            interval_hours=interval_hours,
+            template_resource=template_res,
+            production_publishing_enabled=False,
+            production_scheduling_enabled=bool(gate["production_scheduling_enabled"]),
+        ),
+        trigger=trigger,
+        intelligence_provider=intelligence_provider,
+    )
+    return preview

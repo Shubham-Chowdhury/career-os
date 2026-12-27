@@ -175,6 +175,7 @@ def render_pdf_bytes(
     limits: RenderLimits | None = None,
     typst_bin: str | None = None,
     allow_font_fallback: bool = True,
+    template_resource: str = DEFAULT_TEMPLATE_RESOURCE,
 ) -> tuple[bytes, str, str, list[str]]:
     """Compile PDF bytes via Typst using isolated temp dir and static packaged template.
 
@@ -189,7 +190,7 @@ def render_pdf_bytes(
         )
 
     typst_version = detect_typst_version(resolved_bin)
-    template_src, _ = load_packaged_typst_template()
+    template_src, _ = load_packaged_typst_template(template_resource)
     font_used, warnings = resolve_approved_font_family(
         template.font_family, allow_fallback=allow_font_fallback
     )
@@ -204,7 +205,7 @@ def render_pdf_bytes(
 
     with tempfile.TemporaryDirectory(prefix="careeros_typst_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
-        tmpl_path = tmp_dir / DEFAULT_TEMPLATE_RESOURCE
+        tmpl_path = tmp_dir / template_resource
         data_path = tmp_dir / "data.json"
         out_path = tmp_dir / "output.pdf"
 

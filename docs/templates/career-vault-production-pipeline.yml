@@ -84,11 +84,26 @@ jobs:
           python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-ci.lock
           python -m pip install --no-cache-dir --no-build-isolation --no-deps .
 
-      - name: Validate 240h scheduling gate (read-only)
+      - name: Check out private career-vault (read-only)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: vault
+          persist-credentials: false
+
+      - name: Validate 240h scheduling gate and run guarded preview (read-only)
+        env:
+          CAREEROS_VAULT_DIR: vault
+          PREVIEW_RUN_ID: run_gh_${{ github.run_id }}_${{ github.run_attempt }}
+          PREVIEW_TRIGGER: ${{ github.event_name }}
         run: |
           python - << 'PYEOF'
           import json
-          from careeros.automation.production_runtime import check_240h_schedule_gate_from_env
+          from careeros.automation.production_runtime import (
+              check_240h_schedule_gate_from_env,
+              run_production_preview_from_env,
+          )
 
-          print(json.dumps(check_240h_schedule_gate_from_env()))
+          gate = check_240h_schedule_gate_from_env()
+          preview = run_production_preview_from_env()
+          print(json.dumps({"gate": gate, "preview": preview.model_dump(mode="json")}))
           PYEOF

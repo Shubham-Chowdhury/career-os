@@ -25,6 +25,7 @@ from careeros.cv.models import (
 )
 from careeros.cv.render_docx import convert_docx_to_pdf_for_page_check, render_docx_bytes
 from careeros.cv.render_models import (
+    DEFAULT_TEMPLATE_RESOURCE,
     CVRenderResult,
     CVRenderTrimDecision,
     RenderArtifactReport,
@@ -191,13 +192,14 @@ def render_cv_documents(
     verify_docx_pagination: bool = True,
     allow_font_fallback: bool = True,
     rendered_at: datetime | None = None,
+    template_resource: str = DEFAULT_TEMPLATE_RESOURCE,
 ) -> CVRenderResult:
     """Re-verify authorization, paginate, render PDF/DOCX, validate, and export atomically."""
     eff_limits = limits or RenderLimits()
     eff_now = rendered_at or datetime.now(UTC)
     template = generation_request.template
     try:
-        _, template_digest = load_packaged_typst_template()
+        _, template_digest = load_packaged_typst_template(template_resource)
     except CVRenderingError as exc:
         return _blocked_result(
             audience=generation_request.audience,
@@ -363,6 +365,7 @@ def render_cv_documents(
                     limits=eff_limits,
                     typst_bin=typst_bin,
                     allow_font_fallback=allow_font_fallback,
+                    template_resource=template_resource,
                 )
             except CVRenderingError as exc:
                 return _blocked_result(

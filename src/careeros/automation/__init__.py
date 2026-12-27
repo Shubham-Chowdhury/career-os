@@ -34,9 +34,11 @@ from careeros.automation.pipeline import (
     run_integrated_synthetic_pipeline,
 )
 from careeros.automation.production_runtime import (
+    DEFAULT_GEMINI_PREVIEW_BUDGET,
     ProductionPreviewResult,
     ProductionRuntimePolicy,
     check_240h_schedule_gate_from_env,
+    run_production_preview_from_env,
     run_production_preview_pipeline,
     verify_production_publish_authorization,
 )
@@ -62,6 +64,7 @@ __all__ = [
     "CandidateReleaseIdentityBinding",
     "CandidateReleaseOutcome",
     "CandidateRollbackOutcome",
+    "DEFAULT_GEMINI_PREVIEW_BUDGET",
     "IntegratedPipelineEvidence",
     "NativeCommitHttpTransport",
     "PipelineAction",
@@ -90,6 +93,7 @@ __all__ = [
     "prepare_authoritative_candidate",
     "render_candidate_preview_html",
     "run_integrated_synthetic_pipeline",
+    "run_production_preview_from_env",
     "run_production_preview_pipeline",
     "run_synthetic_pipeline_demo",
     "select_permitted_action",
