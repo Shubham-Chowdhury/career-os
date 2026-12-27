@@ -17,6 +17,7 @@ from careeros.collectors.transport import (
     DEFAULT_GITHUB_API_HOST,
     HttpTransport,
     RateLimitedGitHubClient,
+    ReadOnlyGitHubTransport,
     UrllibGitHubTransport,
     parse_next_link,
     validate_trusted_github_url,
@@ -31,7 +32,6 @@ from careeros.errors import (
     ReleaseError,
 )
 from careeros.models.common import StrictBaseModel
-from careeros.vault.bootstrap import ReadOnlyGitHubTransport
 
 _DEFAULT_QUALIFY_MAX_SECONDS: float = 30.0
 _DEFAULT_MIN_RATE_LIMIT_REMAINING: int = 10
@@ -157,6 +157,23 @@ def _verify_authorized_repo_read_access(
         isinstance(raw_id, bool) or raw_id != expected_numeric_id
     ):
         raise GitHubResponseError("Repository numeric ID mismatch during read check.")
+    default_branch = repo_obj.get("default_branch")
+    if not isinstance(default_branch, str) or not default_branch.strip():
+        raise GitHubResponseError("Repository metadata missing default_branch during read check.")
+    ref_q = urllib.parse.quote(default_branch.strip(), safe="")
+    contents_res = client.get_optional_file_json(
+        f"https://{api_host}/repos/{owner_q}/{repo_q}/contents?ref={ref_q}"
+    )
+    if contents_res is None:
+        if repo_obj.get("size") != 0:
+            raise GitHubPermissionError(
+                "Repository contents read check returned 404 for non-empty repository."
+            )
+        return
+    contents_obj, contents_headers = contents_res
+    _check_rate_limit_header(contents_headers, min_rate_limit_remaining=min_rate_limit_remaining)
+    if not isinstance(contents_obj, list):
+        raise GitHubResponseError("Repository contents root check must return a JSON array.")
 
 
 def qualify_live_github_collector_readonly(
@@ -213,7 +230,8 @@ def qualify_live_github_collector_readonly(
 
     seen_urls: set[str] = set()
     seen_node_ids: set[str] = set()
-    seen_numeric_ids: set[int] = set()
+    authorized_node_ids: set[str] = set()
+    authorized_numeric_ids: set[int] = set()
     authorized_repos: list[tuple[str, str, int | None, RepositoryVisibility]] = []
     excluded_private_count = 0
     excluded_other_count = 0
@@ -267,8 +285,9 @@ def qualify_live_github_collector_readonly(
             visibility = _parse_visibility(item)
 
             if _is_repo_authorised(item, policy):
+                authorized_node_ids.add(node_id)
                 if numeric_id is not None:
-                    seen_numeric_ids.add(numeric_id)
+                    authorized_numeric_ids.add(numeric_id)
                 authorized_repos.append((full_name, node_id, numeric_id, visibility))
             elif visibility == RepositoryVisibility.PRIVATE:
                 excluded_private_count += 1
@@ -285,11 +304,12 @@ def qualify_live_github_collector_readonly(
         raise GitHubPermissionError(
             "Credential exposes unauthorized private repositories outside allowlist."
         )
-    missing_nodes = policy.private_allowlist - seen_node_ids
-    missing_ids = policy.private_allowlist_numeric_ids - seen_numeric_ids
+    missing_nodes = policy.private_allowlist - authorized_node_ids
+    missing_ids = policy.private_allowlist_numeric_ids - authorized_numeric_ids
     if missing_nodes or missing_ids:
         raise GitHubPermissionError(
-            "Credential is missing read access to one or more allowlisted private repositories."
+            "Credential is missing authorized read access to one or more allowlisted private "
+            "repositories."
         )
 
     if verify_repo_read_access:

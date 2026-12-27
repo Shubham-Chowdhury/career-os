@@ -20,6 +20,7 @@ from careeros.collectors.transport import (
     HttpResponse,
     HttpTransport,
     RateLimitedGitHubClient,
+    ReadOnlyGitHubTransport,
     UrllibGitHubTransport,
     validate_trusted_github_url,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "HttpTransport",
     "MANIFEST_CANDIDATES",
     "RateLimitedGitHubClient",
+    "ReadOnlyGitHubTransport",
     "TokenScheme",
     "UrllibGitHubTransport",
     "qualify_live_github_collector_readonly",

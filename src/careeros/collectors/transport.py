@@ -23,6 +23,7 @@ from careeros.errors import (
     GitHubPermissionError,
     GitHubRateLimitError,
     GitHubResponseError,
+    StorageError,
     TransportSecurityError,
 )
 from careeros.models.common import StrictBaseModel
@@ -69,6 +70,39 @@ class WriteHttpTransport(HttpTransport, Protocol):
     ) -> HttpResponse:
         """Execute an HTTP request with an optional body and return an HttpResponse."""
         ...
+
+
+class ReadOnlyGitHubTransport:
+    """Fail-closed HTTP transport wrapper forbidding any GitHub mutation request."""
+
+    def __init__(self, inner: HttpTransport) -> None:
+        self._inner = inner
+        self.read_requests = 0
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        timeout_seconds: float,
+        max_response_bytes: int,
+        body: bytes | None = None,
+    ) -> HttpResponse:
+        """Execute only HTTP GET requests; reject any mutation method or request body."""
+        normalized = method.strip().upper()
+        if normalized != "GET" or body is not None:
+            raise StorageError(
+                f"Read-only qualification transport forbids mutation request: '{normalized}'."
+            )
+        self.read_requests += 1
+        return self._inner.request(
+            "GET",
+            url,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            max_response_bytes=max_response_bytes,
+        )
 
 
 def validate_trusted_github_url(url: str, *, allowed_host: str = DEFAULT_GITHUB_API_HOST) -> str:

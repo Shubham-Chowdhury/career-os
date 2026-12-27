@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import json
 import re
+import subprocess
+import sys
 import textwrap
 from collections.abc import Mapping
 from pathlib import Path
@@ -17,7 +19,7 @@ from careeros.collectors.qualification import (
     qualify_live_github_collector_readonly,
     run_collector_qualification_from_env,
 )
-from careeros.collectors.transport import HttpResponse
+from careeros.collectors.transport import HttpResponse, ReadOnlyGitHubTransport
 from careeros.errors import (
     ConfigValidationError,
     GitHubAuthError,
@@ -27,6 +29,7 @@ from careeros.errors import (
     GitHubResponseError,
     ReleaseError,
 )
+from careeros.vault.bootstrap import ReadOnlyGitHubTransport as BootstrapReadOnlyTransport
 
 _SECRET_CANARY = "ghs_canary_collector_qualify_secret_do_not_leak_999"
 _PRIV_NODE = "R_kgDO_SYNTH_PRIV_001"
@@ -74,9 +77,18 @@ class _MockCollectorQualifyTransport:
         user_login: str = "example-owner",
         user_id: int | bool = 4242,
         status_override: int | None = None,
-        rate_limit_remaining: str = "4900",
+        rate_limit_remaining: str | None = "4900",
         repo_read_node_override: str | None = None,
+        repo_read_id_override: int | None = None,
+        repo_default_branch: str | None = "main",
+        repo_size: int = 10,
+        contents_status_override: int | None = None,
+        contents_non_list: bool = False,
         paginated: bool = False,
+        repeat_pagination: bool = False,
+        raw_user_body: bytes | None = None,
+        raw_install_body: bytes | None = None,
+        raw_repo_body: bytes | None = None,
     ) -> None:
         self._repos = (
             [
@@ -96,13 +108,22 @@ class _MockCollectorQualifyTransport:
             if repos is None
             else repos
         )
-        self._total_count = len(self._repos) if total_count is None else total_count
+        self._total_count: object = len(self._repos) if total_count is None else total_count
         self._user_login = user_login
         self._user_id = user_id
         self._status_override = status_override
         self._rate_limit_remaining = rate_limit_remaining
         self._repo_read_node_override = repo_read_node_override
+        self._repo_read_id_override = repo_read_id_override
+        self._repo_default_branch = repo_default_branch
+        self._repo_size = repo_size
+        self._contents_status_override = contents_status_override
+        self._contents_non_list = contents_non_list
         self._paginated = paginated
+        self._repeat_pagination = repeat_pagination
+        self._raw_user_body = raw_user_body
+        self._raw_install_body = raw_install_body
+        self._raw_repo_body = raw_repo_body
         self.methods: list[str] = []
 
     def request(
@@ -117,7 +138,9 @@ class _MockCollectorQualifyTransport:
     ) -> HttpResponse:
         del headers, timeout_seconds, max_response_bytes, body
         self.methods.append(method)
-        resp_headers = {"x-ratelimit-remaining": self._rate_limit_remaining}
+        resp_headers: dict[str, str] = {}
+        if self._rate_limit_remaining is not None:
+            resp_headers["x-ratelimit-remaining"] = self._rate_limit_remaining
 
         if self._status_override is not None:
             return HttpResponse(
@@ -127,6 +150,8 @@ class _MockCollectorQualifyTransport:
             )
 
         if url.endswith("/user"):
+            if self._raw_user_body is not None:
+                return HttpResponse(status_code=200, headers=resp_headers, body=self._raw_user_body)
             return HttpResponse(
                 status_code=200,
                 headers=resp_headers,
@@ -134,7 +159,16 @@ class _MockCollectorQualifyTransport:
             )
 
         if "/installation/repositories" in url:
-            if self._paginated and "page=2" not in url:
+            if self._raw_install_body is not None:
+                return HttpResponse(
+                    status_code=200, headers=resp_headers, body=self._raw_install_body
+                )
+            if self._repeat_pagination:
+                resp_headers["link"] = (
+                    '<https://api.github.com/installation/repositories?per_page=100>; rel="next"'
+                )
+                page_items = self._repos
+            elif self._paginated and "page=2" not in url:
                 resp_headers["link"] = (
                     "<https://api.github.com/installation/repositories?per_page=100&page=2>;"
                     ' rel="next"'
@@ -153,19 +187,44 @@ class _MockCollectorQualifyTransport:
             )
 
         if "/user/repos" in url:
+            if self._raw_install_body is not None:
+                return HttpResponse(
+                    status_code=200, headers=resp_headers, body=self._raw_install_body
+                )
             return HttpResponse(
                 status_code=200,
                 headers=resp_headers,
                 body=json.dumps(self._repos).encode("utf-8"),
             )
 
+        if "/contents" in url:
+            if self._contents_status_override is not None:
+                return HttpResponse(
+                    status_code=self._contents_status_override,
+                    headers=resp_headers,
+                    body=b'{"message":"forbidden"}',
+                )
+            body_bytes = (
+                b"{}" if self._contents_non_list else json.dumps([{"name": "README.md"}]).encode()
+            )
+            return HttpResponse(status_code=200, headers=resp_headers, body=body_bytes)
+
         if "/repos/" in url:
+            if self._raw_repo_body is not None:
+                return HttpResponse(status_code=200, headers=resp_headers, body=self._raw_repo_body)
             name = url.rsplit("/", 1)[-1]
             for r in self._repos:
                 if r["name"] == name:
                     copy = dict(r)
+                    copy["size"] = self._repo_size
                     if self._repo_read_node_override is not None:
                         copy["node_id"] = self._repo_read_node_override
+                    if self._repo_read_id_override is not None:
+                        copy["id"] = self._repo_read_id_override
+                    if self._repo_default_branch is None:
+                        copy.pop("default_branch", None)
+                    else:
+                        copy["default_branch"] = self._repo_default_branch
                     return HttpResponse(
                         status_code=200,
                         headers=resp_headers,
@@ -421,3 +480,195 @@ def test_collector_qualification_env_lockouts_and_workflow_template() -> None:
     heredocs = re.findall(r"python3?\s+-\s+<<\s+'PYEOF'\r?\n(.*?)\r?\n\s*PYEOF", tpl, flags=re.S)
     assert len(heredocs) == 1
     ast.parse(textwrap.dedent(heredocs[0]))
+
+
+def test_collector_qualification_and_vault_bootstrap_subprocess_import_orders() -> None:
+    """FIX-001: zero circular imports across collector qualification and vault.bootstrap."""
+    assert BootstrapReadOnlyTransport is ReadOnlyGitHubTransport
+    orders = (
+        ("careeros.collectors.qualification", "careeros.vault.bootstrap"),
+        ("careeros.vault.bootstrap", "careeros.collectors.qualification"),
+        ("careeros.collectors", "careeros.vault.bootstrap", "careeros.vault.live_init"),
+    )
+    for order in orders:
+        code = "; ".join(f"import {mod}" for mod in order)
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Import failed for {order}: {proc.stderr}"
+
+
+def test_collector_qualification_branch_coverage_and_malformed_inputs() -> None:
+    """FIX-002: cover rate-limit headers, malformed payloads, budgets, and env branches."""
+    # Missing X-RateLimit-Remaining header succeeds; malformed raises GitHubResponseError
+    res_no_hdr = qualify_live_github_collector_readonly(
+        transport=_MockCollectorQualifyTransport(rate_limit_remaining=None),
+        credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+        policy=_policy(),
+        verify_repo_read_access=False,
+    )
+    assert res_no_hdr.authorized_private_count == 1
+
+    with pytest.raises(GitHubResponseError, match="X-RateLimit-Remaining"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(rate_limit_remaining="bad"),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+            policy=_policy(),
+        )
+
+    # Invalid configuration bounds
+    with pytest.raises(ConfigValidationError, match="max_duration_seconds"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+            policy=_policy(),
+            max_duration_seconds=0.0,
+        )
+    with pytest.raises(ConfigValidationError, match="min_rate_limit_remaining"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+            policy=_policy(),
+            min_rate_limit_remaining=-1,
+        )
+
+    # Malformed /user, /installation/repositories, /user/repos, and /repos responses
+    with pytest.raises(GitHubResponseError, match="/user"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(raw_user_body=b"[]"),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.FINE_GRAINED_PAT),
+            policy=_policy(),
+        )
+    with pytest.raises(GitHubResponseError, match="/installation/repositories"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(raw_install_body=b"[]"),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+            policy=_policy(),
+        )
+    with pytest.raises(GitHubResponseError, match="total_count"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(total_count=-1),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+            policy=_policy(),
+        )
+    with pytest.raises(GitHubResponseError, match="JSON array"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(raw_install_body=b"{}"),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.FINE_GRAINED_PAT),
+            policy=_policy(),
+        )
+    with pytest.raises(GitHubResponseError, match="Repeated pagination URL"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(repeat_pagination=True),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+            policy=_policy(),
+        )
+
+    for bad_install in (
+        b'{"total_count":1,"repositories":["bad"]}',
+        b'{"total_count":1,"repositories":[{"node_id":"","full_name":"a/b"}]}',
+        json.dumps(
+            {
+                "total_count": 2,
+                "repositories": [
+                    _repo_payload(node_id=_PRIV_NODE, numeric_id=_PRIV_NUM_ID, name="r1"),
+                    _repo_payload(node_id=_PRIV_NODE, numeric_id=_PRIV_NUM_ID, name="r2"),
+                ],
+            }
+        ).encode("utf-8"),
+    ):
+        with pytest.raises(GitHubResponseError):
+            qualify_live_github_collector_readonly(
+                transport=_MockCollectorQualifyTransport(raw_install_body=bad_install),
+                credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+                policy=_policy(),
+            )
+
+    for bad_repo_t in (
+        _MockCollectorQualifyTransport(raw_repo_body=b"[]"),
+        _MockCollectorQualifyTransport(repo_read_id_override=999999),
+        _MockCollectorQualifyTransport(repo_default_branch=None),
+    ):
+        with pytest.raises(GitHubResponseError):
+            qualify_live_github_collector_readonly(
+                transport=bad_repo_t,
+                credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+                policy=_policy(),
+            )
+
+    # Empty/comma-only allowlists and missing owner/account ID in env
+    t_ok = _MockCollectorQualifyTransport(
+        repos=[_repo_payload(node_id=_PUB_NODE, numeric_id=_PUB_NUM_ID, name="pub", private=False)]
+    )
+    res_empty = run_collector_qualification_from_env(
+        {
+            "COLLECTOR_QUALIFICATION_ENABLED": "true",
+            "EXPECTED_VAULT_OWNER": "example-owner",
+            "EXPECTED_VAULT_OWNER_ACCOUNT_ID": "4242",
+            "GH_COLLECTOR_TOKEN": _SECRET_CANARY,
+            "COLLECTOR_INCLUDE_PUBLIC": "true",
+            "COLLECTOR_PRIVATE_ALLOWLIST_NODE_IDS": " , ",
+            "COLLECTOR_PRIVATE_ALLOWLIST_NUMERIC_IDS": " , ",
+        },
+        transport=t_ok,
+    )
+    assert res_empty.authorized_public_count == 1
+
+    with pytest.raises(ReleaseError, match="EXPECTED_VAULT_OWNER"):
+        run_collector_qualification_from_env(
+            {"COLLECTOR_QUALIFICATION_ENABLED": "true", "EXPECTED_VAULT_OWNER": ""}
+        )
+
+
+def test_collector_qualification_contents_scope_and_authorized_allowlist_checks() -> None:
+    """FIX-003: verify Contents: Read-only access and authorized-only allowlist checks."""
+    # Metadata-only token (200 on /repos, 403 on /contents) fails closed
+    with pytest.raises(GitHubPermissionError):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(contents_status_override=403),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+            policy=_policy(),
+        )
+
+    # 404 on non-empty repo fails closed; 404 on empty repo (size=0) succeeds
+    with pytest.raises(GitHubPermissionError, match="404 for non-empty"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(contents_status_override=404, repo_size=10),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+            policy=_policy(),
+        )
+    res_empty_repo = qualify_live_github_collector_readonly(
+        transport=_MockCollectorQualifyTransport(contents_status_override=404, repo_size=0),
+        credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+        policy=_policy(),
+    )
+    assert res_empty_repo.authorized_private_count == 1
+
+    # Non-list /contents response fails closed
+    with pytest.raises(GitHubResponseError, match="JSON array"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(contents_non_list=True),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+            policy=_policy(),
+        )
+
+    # Allowlisted private repo that is archived (unauthorized by policy) must NOT satisfy
+    # the allowlist check even though it was discovered in the API listing.
+    archived_priv = _repo_payload(
+        node_id=_PRIV_NODE,
+        numeric_id=_PRIV_NUM_ID,
+        name="archived-priv",
+        private=True,
+        archived=True,
+    )
+    with pytest.raises(GitHubPermissionError, match="missing authorized read access"):
+        qualify_live_github_collector_readonly(
+            transport=_MockCollectorQualifyTransport(repos=[archived_priv]),
+            credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),
+            policy=_policy(),
+            fail_on_unexpected_private_scope=False,
+        )

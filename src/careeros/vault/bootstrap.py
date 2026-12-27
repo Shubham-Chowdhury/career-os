@@ -26,9 +26,9 @@ from pydantic_core import PydanticSerializationError
 from careeros.collectors.models import GitHubTokenCredential
 from careeros.collectors.transport import (
     DEFAULT_GITHUB_API_HOST,
-    HttpResponse,
     HttpTransport,
     RateLimitedGitHubClient,
+    ReadOnlyGitHubTransport,
 )
 from careeros.errors import (
     GitHubNotFoundError,
@@ -296,39 +296,6 @@ def compute_vault_initialization_plan_digest(
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
-
-
-class ReadOnlyGitHubTransport:
-    """Fail-closed HTTP transport wrapper forbidding any GitHub mutation request."""
-
-    def __init__(self, inner: HttpTransport) -> None:
-        self._inner = inner
-        self.read_requests = 0
-
-    def request(
-        self,
-        method: str,
-        url: str,
-        *,
-        headers: Mapping[str, str],
-        timeout_seconds: float,
-        max_response_bytes: int,
-        body: bytes | None = None,
-    ) -> HttpResponse:
-        """Execute only HTTP GET requests; reject any mutation method or request body."""
-        normalized = method.strip().upper()
-        if normalized != "GET" or body is not None:
-            raise StorageError(
-                f"Read-only qualification transport forbids mutation request: '{normalized}'."
-            )
-        self.read_requests += 1
-        return self._inner.request(
-            "GET",
-            url,
-            headers=headers,
-            timeout_seconds=timeout_seconds,
-            max_response_bytes=max_response_bytes,
-        )
 
 
 def build_canonical_initial_bundle(*, now: datetime, run_id: str) -> VaultStateBundle:
