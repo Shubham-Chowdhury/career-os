@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
+from careeros.cv.models import CVAudience, CVGenerationRequest
 from careeros.cv.render_models import (
     OWNER_TEMPLATE_RESOURCE,
     SUPPORTED_TEMPLATE_RESOURCES,
+    RenderFormat,
 )
 from careeros.cv.render_pdf import load_packaged_typst_template
+from careeros.cv.render_service import render_cv_documents
+from careeros.cv.service import generate_cv_candidate
 from careeros.errors import (
     InvalidCheckpointError,
     ReleaseError,
@@ -28,6 +34,7 @@ from careeros.intelligence.models import (
 from careeros.intelligence.service import run_grounded_intelligence
 from careeros.knowledge.entities import NonEmptyStr, Sha256Digest
 from careeros.knowledge.enums import PublicationDestination
+from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.models.common import StrictBaseModel, UtcDatetime
 from careeros.models.run import EvaluationStatus, TriggerType
 from careeros.portfolio.composition import compose_public_portfolio_content
@@ -64,7 +71,7 @@ class ProductionRuntimePolicy(StrictBaseModel):
 class ProductionPreviewResult(StrictBaseModel):
     """Sanitized outcome of non-mutating T-802 production preview & scheduling check."""
 
-    status: Literal["preview_verified", "blocked", "not_due"]
+    status: Literal["preview_prepared", "preview_verified", "blocked", "not_due"]
     run_id: NonEmptyStr
     for_production: Literal[True] = True
     preview_only: Literal[True] = True
@@ -77,6 +84,7 @@ class ProductionPreviewResult(StrictBaseModel):
     cv_template_id: StrictStr
     cv_template_digest: Sha256Digest
     portfolio_migration_digest: Sha256Digest | None = None
+    cv_artifacts_rendered: StrictBool = False
     portfolio_project_count: StrictInt = Field(default=0, ge=0)
     portfolio_certification_count: StrictInt = Field(default=0, ge=0)
     validated_claim_count: StrictInt = Field(default=0, ge=0)
@@ -91,7 +99,7 @@ def verify_production_publish_authorization(
     approval: ReleaseApprovalSubmission | None,
     qa_passed: bool,
 ) -> None:
-    """Enforce mandatory manual owner approval and explicit activation before any live publish."""
+    """Reject publication through this preview-only API; use authenticated release flow."""
     if not policy.production_publishing_enabled:
         raise ReleaseError(
             "Production publishing is disabled; explicit owner activation required.",
@@ -117,6 +125,45 @@ def verify_production_publish_authorization(
             "Manual owner approval is mandatory before every production publication.",
             code="MANUAL_APPROVAL_REQUIRED",
         )
+    raise ReleaseError(
+        "Preview flags and caller-supplied approval cannot authorize publishing; "
+        "use the authenticated release authorization and deployment flow.",
+        code="AUTHENTICATED_RELEASE_REQUIRED",
+    )
+
+
+def _render_preview_cv(
+    snapshot: KnowledgeSnapshot,
+    *,
+    now: datetime,
+    template_resource: str,
+) -> tuple[bytes, bytes]:
+    """Generate and validate both public CV formats in ephemeral hosted runner storage."""
+    request = CVGenerationRequest(audience=CVAudience.PUBLIC, generated_at=now)
+    candidate = generate_cv_candidate(snapshot, request)
+    with TemporaryDirectory(prefix="careeros-preview-") as directory:
+        output = Path(directory)
+        result = render_cv_documents(
+            snapshot,
+            request,
+            candidate,
+            output_dir=output,
+            rendered_at=now,
+            template_resource=template_resource,
+        )
+        if result.status != "rendered" or not result.parity_ok:
+            raise ReleaseError("CV rendering or parity failed.", code="CV_PREVIEW_RENDER_FAILED")
+        artifacts: dict[RenderFormat, bytes] = {}
+        for report in result.artifacts:
+            data = (output / report.filename).read_bytes()
+            if f"sha256:{hashlib.sha256(data).hexdigest()}" != report.sha256:
+                raise ReleaseError(
+                    "CV artifact readback digest mismatch.", code="CV_PREVIEW_DIGEST_MISMATCH"
+                )
+            artifacts[report.format] = data
+        if set(artifacts) != {RenderFormat.PDF, RenderFormat.DOCX}:
+            raise ReleaseError("Missing CV preview artifact.", code="CV_PREVIEW_ARTIFACT_MISSING")
+        return artifacts[RenderFormat.PDF], artifacts[RenderFormat.DOCX]
 
 
 def _compute_next_due_at(
@@ -142,6 +189,7 @@ def run_production_preview_pipeline(
     pdf_bytes: bytes | None = None,
     docx_bytes: bytes | None = None,
     migration_spec: PortfolioMigrationSpec | None = None,
+    render_cv: bool = False,
 ) -> tuple[ProductionPreviewResult, PortfolioMigrationBundle | None]:
     """Execute read-only T-802 production preview, template load, migration & 240h check."""
     active_policy = policy or ProductionRuntimePolicy()
@@ -262,6 +310,12 @@ def run_production_preview_pipeline(
             None,
         )
 
+    if render_cv:
+        pdf_bytes, docx_bytes = _render_preview_cv(
+            bundle.knowledge,
+            now=now,
+            template_resource=active_policy.template_resource,
+        )
     migration = build_portfolio_migration_bundle(
         config=portfolio_config,
         content=composition.content,
@@ -275,7 +329,7 @@ def run_production_preview_pipeline(
 
     return (
         ProductionPreviewResult(
-            status="preview_verified",
+            status="preview_prepared",
             run_id=run_id,
             reconciliation_due=scheduling.reconciliation_due,
             next_due_at=next_due_at,
@@ -283,10 +337,11 @@ def run_production_preview_pipeline(
             cv_template_id=active_policy.template_resource,
             cv_template_digest=template_digest,
             portfolio_migration_digest=migration.migration_digest,
+            cv_artifacts_rendered=render_cv,
             portfolio_project_count=migration.project_count,
             portfolio_certification_count=migration.certification_count,
             validated_claim_count=len(grounded.validated_claims),
-            reason_code="preview_verified_manual_approval_required",
+            reason_code="preview_prepared_authenticated_qa_required",
         ),
         migration,
     )
@@ -361,5 +416,6 @@ def run_production_preview_from_env(
         ),
         trigger=trigger,
         intelligence_provider=intelligence_provider,
+        render_cv=env.get("CAREEROS_RENDER_PREVIEW_CV", "false") == "true",
     )
     return preview
