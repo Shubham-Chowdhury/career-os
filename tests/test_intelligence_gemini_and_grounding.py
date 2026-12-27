@@ -1124,3 +1124,55 @@ def test_gemini_structured_response_grounding_and_fallback() -> None:
     assert res_fb.metadata.provider == ProviderKind.DETERMINISTIC
     assert res_fb.metadata.used_fallback is True
     assert "INVALID_PROVIDER_JSON" in res_fb.warnings[0]
+
+def test_gemini_multipart_answer_and_thought_metadata() -> None:
+    snap = build_synthetic_disclosable_snapshot()
+    req = build_disclosable_inference_request(snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS)
+    prompt = render_inference_prompt(req)
+    inner = json.dumps(
+        {
+            "output_schema_version": OUTPUT_SCHEMA_VERSION,
+            "candidates": [],
+            "missing_information": [],
+        }
+    )
+
+    def wire(parts: list[Any]) -> bytes:
+        return json.dumps(
+            {"candidates": [{"finishReason": "STOP", "content": {"parts": parts}}]}
+        ).encode("utf-8")
+
+    for parts in (
+        [{"text": inner[:20]}, {"text": inner[20:]}],
+        [{"thought": True, "text": "not answer"}, {"text": inner}],
+        [{"thoughtSignature": "opaque"}, {"text": inner, "thoughtSignature": "opaque"}],
+    ):
+        provider = GeminiFreeTierProvider(
+            config=_enabled_config(),
+            credential=GeminiCredential("test-key"),
+            transport=_StubGeminiTransport([(200, {}, wire(parts))]),
+        )
+        result = provider.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
+        assert result.candidates == []
+
+    bad_parts: list[list[Any]] = [
+        ["not an object"],
+        [{"text": inner, "functionCall": {"name": "unexpected"}}],
+        [{"text": inner, "thought": "true"}],
+        [{"text": inner, "thoughtSignature": 123}],
+        [{"text": 123}],
+        [{}],
+        [{"thought": True, "text": inner}],
+        [{"thoughtSignature": "opaque"}],
+        [{"text": inner}, {"text": inner}],
+    ]
+    for parts in bad_parts:
+        provider = GeminiFreeTierProvider(
+            config=_enabled_config(),
+            credential=GeminiCredential("test-key"),
+            transport=_StubGeminiTransport([(200, {}, wire(parts))]),
+        )
+        with pytest.raises(InferenceError) as exc:
+            provider.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
+        assert exc.value.code == "INVALID_PROVIDER_JSON"
+        assert exc.value.requests_used == 1

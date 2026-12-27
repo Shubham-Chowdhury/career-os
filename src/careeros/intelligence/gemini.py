@@ -490,20 +490,39 @@ class GeminiFreeTierProvider:
                     requests_used=requests_used,
                 )
             content_parts = content_obj.get("parts")
-            if not isinstance(content_parts, list) or len(content_parts) != 1:
+            if not isinstance(content_parts, list) or not content_parts:
                 raise InferenceError(
-                    "Gemini candidate must contain one content part [CONTENT_PARTS_INVALID].",
+                    "Gemini candidate must contain content parts [CONTENT_PARTS_INVALID].",
                     code="INVALID_PROVIDER_JSON",
                     requests_used=requests_used,
                 )
-            first_part = content_parts[0]
-            if not isinstance(first_part, dict) or not isinstance(first_part.get("text"), str):
+            text_parts: list[str] = []
+            for part in content_parts:
+                if (
+                    not isinstance(part, dict)
+                    or not set(part).issubset({"text", "thought", "thoughtSignature"})
+                    or not isinstance(part.get("thought", False), bool)
+                    or (
+                        "thoughtSignature" in part and not isinstance(part["thoughtSignature"], str)
+                    )
+                    or ("text" in part and not isinstance(part["text"], str))
+                    or ("text" not in part and not part.get("thoughtSignature"))
+                ):
+                    raise InferenceError(
+                        "Gemini returned unsupported content part [CONTENT_PARTS_INVALID].",
+                        code="INVALID_PROVIDER_JSON",
+                        requests_used=requests_used,
+                    )
+                # Never interpret thought text or opaque thought signatures as answer content.
+                if not part.get("thought", False) and "text" in part:
+                    text_parts.append(part["text"])
+            if not text_parts:
                 raise InferenceError(
-                    "Gemini content part must contain string text [CONTENT_PARTS_INVALID].",
+                    "Gemini returned no answer text [CONTENT_PARTS_INVALID].",
                     code="INVALID_PROVIDER_JSON",
                     requests_used=requests_used,
                 )
-            inner_text = first_part["text"]
+            inner_text = "".join(text_parts)
             if len(inner_text) > request.budget.max_output_chars:
                 raise InferenceError(
                     "Gemini output text exceeded max_output_chars.",
