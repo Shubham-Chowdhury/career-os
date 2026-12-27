@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from careeros.automation import production_runtime
 from careeros.automation.candidate import build_synthetic_initial_vault_bundle
 from careeros.automation.production_runtime import (
     DEFAULT_GEMINI_PREVIEW_BUDGET,
@@ -31,17 +32,24 @@ from careeros.cv.service import generate_cv_candidate
 from careeros.cv.synthetic import build_synthetic_cv_snapshot
 from careeros.cv.validation import strip_to_renderer_safe
 from careeros.errors import CVRenderingError, ReleaseError
+from careeros.intelligence.disclosure import build_disclosable_inference_request
+from careeros.intelligence.models import IntelligenceTaskType
+from careeros.intelligence.synthetic import build_synthetic_disclosable_snapshot
 from careeros.knowledge.entities import ApprovalRecord
-from careeros.knowledge.enums import ProvenanceSource, PublicationDestination
+from careeros.knowledge.enums import (
+    PrivacyClassification,
+    ProvenanceSource,
+    PublicationDestination,
+)
 from careeros.knowledge.privacy import record_content_digest
 from careeros.models.checkpoint import SynchronisationCheckpoint
-from careeros.models.run import TriggerType
+from careeros.models.run import EvaluationStatus, ReasonCode, RunResult, TriggerType
 from careeros.portfolio.composition import compose_public_portfolio_content
 from careeros.portfolio.migration import (
     PortfolioMigrationSpec,
     build_portfolio_migration_bundle,
 )
-from careeros.portfolio.models import AdapterConfig
+from careeros.portfolio.models import AdapterConfig, PortfolioCompositionResult
 from careeros.release.approval import ReleaseApprovalSubmission
 from careeros.vault.store import FileVaultStorage, InMemoryVaultStorage
 
@@ -149,7 +157,9 @@ def test_t802_portfolio_migration_bundle_and_path_safety() -> None:
         assert exc_path.value.code == "UNSAFE_PORTFOLIO_PATH"
 
 
-def test_t802_production_preview_pipeline_and_manual_publish_gate(tmp_path: Path) -> None:
+def test_t802_production_preview_pipeline_and_manual_publish_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Production preview verifies full chain non-destructively and enforces manual approval."""
     assert DEFAULT_GEMINI_PREVIEW_BUDGET.request_timeout_seconds == 60.0
     assert DEFAULT_GEMINI_PREVIEW_BUDGET.overall_deadline_seconds == 75.0
@@ -188,45 +198,53 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(tmp_path: Path
         )
     assert exc_pub_pol.value.code == "PRODUCTION_PUBLISHING_DISABLED"
 
-    # Seed initialized vault with synthetic public-approved project and claim
+    # Seed initialized vault with synthetic disclosable snapshot (public + AI disclosure allowed)
     base_bundle = build_synthetic_initial_vault_bundle(
         now=_T0 - timedelta(days=11),
         run_id="run_t802_seed_001",
     )
-    cv_snap = build_synthetic_cv_snapshot()
-    pub_proj = next(p for p in cv_snap.projects if p.id == "proj_cvpub01")
-    pub_claim = next(c for c in cv_snap.claims if c.entity_id == "proj_cvpub01")
-    seeded_knowledge = cv_snap.model_copy(
-        update={
-            "approvals": [
-                *cv_snap.approvals,
-                ApprovalRecord(
-                    id="appr_t802_proj",
-                    target_id=pub_proj.id,
-                    target_digest=record_content_digest(pub_proj),
-                    destination=PublicationDestination.PUBLIC_PORTFOLIO,
-                    decision="approved",
-                    approved_at=_T0,
-                    approver="owner",
-                    provenance=ProvenanceSource.OWNER_MANUAL,
-                    created_at=_T0,
-                    updated_at=_T0,
-                ),
-                ApprovalRecord(
-                    id="appr_t802_clm",
-                    target_id=pub_claim.id,
-                    target_digest=record_content_digest(pub_claim),
-                    destination=PublicationDestination.PUBLIC_PORTFOLIO,
-                    decision="approved",
-                    approved_at=_T0,
-                    approver="owner",
-                    provenance=ProvenanceSource.OWNER_MANUAL,
-                    created_at=_T0,
-                    updated_at=_T0,
-                ),
-            ]
-        }
+    base_disclosable = build_synthetic_disclosable_snapshot(include_disclosable_cert=True)
+    claim_approvals = [
+        ApprovalRecord(
+            id=f"appr_synth_claim_{idx:02d}",
+            destination=PublicationDestination.PUBLIC_PORTFOLIO,
+            target_id=c.id,
+            target_digest=record_content_digest(c),
+            decision="approved",
+            approved_at=_T0,
+            approver="synthetic_owner",
+            privacy_tier=PrivacyClassification.PRIVATE,
+            provenance=ProvenanceSource.OWNER_MANUAL,
+            created_at=_T0,
+            updated_at=_T0,
+        )
+        for idx, c in enumerate(base_disclosable.claims)
+        if c.privacy_tier == PrivacyClassification.PUBLIC_APPROVED
+    ]
+    seeded_knowledge = base_disclosable.model_copy(
+        update={"approvals": [*base_disclosable.approvals, *claim_approvals]}
     )
+    req = build_disclosable_inference_request(
+        seeded_knowledge,
+        task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
+        destination=PublicationDestination.PUBLIC_PORTFOLIO,
+    )
+    assert len(req.approved_projects) >= 1
+    assert len(req.approved_evidence) >= 1
+    non_disclosable_proj_ids = {
+        p.id
+        for p in seeded_knowledge.projects
+        if not p.ai_disclosure_allowed or p.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+    }
+    non_disclosable_ev_ids = {
+        e.id
+        for e in seeded_knowledge.evidence
+        if not e.ai_disclosure_allowed or e.privacy_tier != PrivacyClassification.PUBLIC_APPROVED
+    }
+    assert non_disclosable_proj_ids
+    assert non_disclosable_ev_ids
+    assert all(p.id not in non_disclosable_proj_ids for p in req.approved_projects)
+    assert all(e.id not in non_disclosable_ev_ids for e in req.approved_evidence)
     seeded = base_bundle.model_copy(
         update={
             "knowledge": seeded_knowledge,
@@ -295,21 +313,40 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(tmp_path: Path
     assert future_res.status == "blocked"
     assert future_res.reason_code == "invalid_checkpoint"
 
-    # Empty knowledge with None checkpoint covers _compute_next_due_at(None) & blocked composition
-    unapproved_bundle = base_bundle.model_copy(
+    # None checkpoint covers _compute_next_due_at(None) (line 128)
+    none_ckpt_bundle = base_bundle.model_copy(
         update={
+            "knowledge": seeded_knowledge,
             "checkpoint": SynchronisationCheckpoint(last_successful_full_reconciliation=None),
         }
     ).with_updated_manifest(revision=base_bundle.manifest.revision, updated_at=_T0)
-    comp_blocked, comp_blocked_mig = run_production_preview_pipeline(
-        run_id="run_t802_comp_blocked",
+    none_ckpt_res, _ = run_production_preview_pipeline(
+        run_id="run_t802_none_ckpt",
         now=_T0,
-        vault_storage=InMemoryVaultStorage(initial_bundle=unapproved_bundle),
+        vault_storage=InMemoryVaultStorage(initial_bundle=none_ckpt_bundle),
         portfolio_config=cfg,
     )
+    assert none_ckpt_res.status == "preview_verified"
+    assert none_ckpt_res.next_due_at is None
+
+    # Blocked portfolio composition branch (lines 246-261)
+    def _blocked_comp(*_args: object, **_kwargs: object) -> PortfolioCompositionResult:
+        return PortfolioCompositionResult(
+            status="blocked",
+            content=None,
+            blockers=["missing_verified_content"],
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(production_runtime, "compose_public_portfolio_content", _blocked_comp)
+        comp_blocked, comp_blocked_mig = run_production_preview_pipeline(
+            run_id="run_t802_comp_blocked",
+            now=_T0,
+            vault_storage=storage,
+            portfolio_config=cfg,
+        )
     assert comp_blocked.status == "blocked"
-    assert comp_blocked.next_due_at is None
-    assert comp_blocked.reason_code != ""
+    assert comp_blocked.reason_code == "missing_verified_content"
     assert comp_blocked_mig is None
 
     # Manual publish gate refuses without explicit activation, non-preview, QA, and approval
@@ -385,6 +422,28 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(tmp_path: Path
         now=_T0,
     )
     assert explicit_env_preview.status == "preview_verified"
+
+    # EvaluationStatus.ERROR branch in run_production_preview_pipeline (line 204)
+    def _error_eval(**_kwargs: object) -> RunResult:
+        return RunResult(
+            reconciliation_due=False,
+            reason=ReasonCode.INVALID_INPUT,
+            elapsed_hours=0.0,
+            checkpoint=seeded.checkpoint,
+            status=EvaluationStatus.ERROR,
+            error_code="forced_eval_error",
+        )
+
+    monkeypatch.setattr(production_runtime, "evaluate_reconciliation_due", _error_eval)
+    err_res, err_mig = run_production_preview_pipeline(
+        run_id="run_t802_eval_err",
+        now=_T0,
+        vault_storage=storage,
+        portfolio_config=cfg,
+    )
+    assert err_res.status == "blocked"
+    assert err_res.reason_code == "forced_eval_error"
+    assert err_mig is None
 
     # Workflow env entry point with FileVaultStorage
     vault_dir = tmp_path / "vault"
