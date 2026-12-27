@@ -243,8 +243,8 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
     }
     assert non_disclosable_proj_ids
     assert non_disclosable_ev_ids
-    assert all(p.id not in non_disclosable_proj_ids for p in req.approved_projects)
-    assert all(e.id not in non_disclosable_ev_ids for e in req.approved_evidence)
+    assert all(p.project_id not in non_disclosable_proj_ids for p in req.approved_projects)
+    assert all(e.evidence_id not in non_disclosable_ev_ids for e in req.approved_evidence)
     seeded = base_bundle.model_copy(
         update={
             "knowledge": seeded_knowledge,
@@ -426,6 +426,9 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
     # EvaluationStatus.ERROR branch in run_production_preview_pipeline (line 204)
     def _error_eval(**_kwargs: object) -> RunResult:
         return RunResult(
+            run_id="run_t802_eval_err",
+            trigger=TriggerType.WORKFLOW_DISPATCH,
+            evaluated_at=_T0,
             reconciliation_due=False,
             reason=ReasonCode.INVALID_INPUT,
             elapsed_hours=0.0,
@@ -434,13 +437,14 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
             error_code="forced_eval_error",
         )
 
-    monkeypatch.setattr(production_runtime, "evaluate_reconciliation_due", _error_eval)
-    err_res, err_mig = run_production_preview_pipeline(
-        run_id="run_t802_eval_err",
-        now=_T0,
-        vault_storage=storage,
-        portfolio_config=cfg,
-    )
+    with monkeypatch.context() as mp:
+        mp.setattr(production_runtime, "evaluate_reconciliation_due", _error_eval)
+        err_res, err_mig = run_production_preview_pipeline(
+            run_id="run_t802_eval_err",
+            now=_T0,
+            vault_storage=storage,
+            portfolio_config=cfg,
+        )
     assert err_res.status == "blocked"
     assert err_res.reason_code == "forced_eval_error"
     assert err_mig is None
