@@ -325,7 +325,7 @@ def test_collector_qualification_excludes_and_rejects_unauthorized_private_repos
     t_missing = _MockCollectorQualifyTransport(
         repos=[_repo_payload(node_id=_PUB_NODE, numeric_id=_PUB_NUM_ID, name="pub", private=False)]
     )
-    with pytest.raises(GitHubPermissionError, match="missing read access"):
+    with pytest.raises(GitHubPermissionError, match="missing authorized read access"):
         qualify_live_github_collector_readonly(
             transport=t_missing,
             credential=GitHubTokenCredential(_SECRET_CANARY, scheme=TokenScheme.GITHUB_APP),

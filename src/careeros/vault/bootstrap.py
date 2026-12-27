@@ -28,7 +28,9 @@ from careeros.collectors.transport import (
     DEFAULT_GITHUB_API_HOST,
     HttpTransport,
     RateLimitedGitHubClient,
-    ReadOnlyGitHubTransport,
+)
+from careeros.collectors.transport import (
+    ReadOnlyGitHubTransport as ReadOnlyGitHubTransport,
 )
 from careeros.errors import (
     GitHubNotFoundError,
