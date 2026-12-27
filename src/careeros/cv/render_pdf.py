@@ -16,6 +16,7 @@ from careeros.cv.render_models import (
     APPROVED_FONT_FAMILIES,
     DEFAULT_TEMPLATE_RESOURCE,
     FALLBACK_FONT_FAMILY,
+    SUPPORTED_TEMPLATE_RESOURCES,
     RenderLimits,
 )
 from careeros.errors import CVRenderingError
@@ -24,12 +25,17 @@ _VERSION_RE = re.compile(r"typst\s+(\d+\.\d+\.\d+)")
 _DEFAULT_FONT_PATHS: tuple[str, ...] = ("/usr/share/fonts",)
 
 
-def load_packaged_typst_template() -> tuple[str, str]:
-    """Load the trusted static Typst template from package resources (CWD-independent)."""
-    try:
-        resource = importlib_resources.files("careeros.cv.templates").joinpath(
-            DEFAULT_TEMPLATE_RESOURCE
+def load_packaged_typst_template(
+    template_resource: str = DEFAULT_TEMPLATE_RESOURCE,
+) -> tuple[str, str]:
+    """Load a trusted static Typst template from package resources (CWD-independent)."""
+    if template_resource not in SUPPORTED_TEMPLATE_RESOURCES:
+        raise CVRenderingError(
+            "Requested Typst template resource is not in SUPPORTED_TEMPLATE_RESOURCES.",
+            code="TEMPLATE_NOT_FOUND",
         )
+    try:
+        resource = importlib_resources.files("careeros.cv.templates").joinpath(template_resource)
         content = resource.read_text(encoding="utf-8")
     except (OSError, FileNotFoundError, ModuleNotFoundError):
         raise CVRenderingError(
@@ -169,6 +175,7 @@ def render_pdf_bytes(
     limits: RenderLimits | None = None,
     typst_bin: str | None = None,
     allow_font_fallback: bool = True,
+    template_resource: str = DEFAULT_TEMPLATE_RESOURCE,
 ) -> tuple[bytes, str, str, list[str]]:
     """Compile PDF bytes via Typst using isolated temp dir and static packaged template.
 
@@ -183,7 +190,7 @@ def render_pdf_bytes(
         )
 
     typst_version = detect_typst_version(resolved_bin)
-    template_src, _ = load_packaged_typst_template()
+    template_src, _ = load_packaged_typst_template(template_resource)
     font_used, warnings = resolve_approved_font_family(
         template.font_family, allow_fallback=allow_font_fallback
     )
@@ -198,7 +205,7 @@ def render_pdf_bytes(
 
     with tempfile.TemporaryDirectory(prefix="careeros_typst_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
-        tmpl_path = tmp_dir / DEFAULT_TEMPLATE_RESOURCE
+        tmpl_path = tmp_dir / template_resource
         data_path = tmp_dir / "data.json"
         out_path = tmp_dir / "output.pdf"
 

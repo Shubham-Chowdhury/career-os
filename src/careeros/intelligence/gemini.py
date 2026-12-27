@@ -22,12 +22,69 @@ from careeros.intelligence.models import (
     ProviderKind,
     RenderedPrompt,
 )
+from careeros.knowledge.enums import ContributionScope
 
-VERIFIED_FREE_TIER_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-flash-lite"})
+VERIFIED_FREE_TIER_MODELS = frozenset({"gemini-helium", "gemini-2.5-flash-lite"})
 _GEMINI_HOST = "generativelanguage.googleapis.com"
 _GEMINI_BASE_PATH = "/v1beta"
 _MAX_WIRE_RESPONSE_BYTES = 131_072
 _MAX_JSON_DEPTH = 20
+
+_CANDIDATE_KINDS: tuple[str, ...] = (
+    "claim",
+    "project_summary",
+    "career_bullet",
+    "certification_summary",
+)
+_CANDIDATE_FACT_TYPES: tuple[str, ...] = (
+    "project_summary",
+    "technology_usage",
+    "personal_contribution",
+    "certification_summary",
+    "general_claim",
+)
+
+
+def build_gemini_response_schema() -> dict[str, Any]:
+    """Build Gemini OpenAPI 3.0 responseSchema synchronized with CandidateAssertion."""
+    return {
+        "type": "OBJECT",
+        "properties": {
+            "output_schema_version": {"type": "STRING"},
+            "candidates": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "assertion_id": {"type": "STRING"},
+                        "kind": {"type": "STRING", "enum": list(_CANDIDATE_KINDS)},
+                        "subject_id": {"type": "STRING", "nullable": True},
+                        "fact_type": {"type": "STRING", "enum": list(_CANDIDATE_FACT_TYPES)},
+                        "factual_value": {"type": "STRING", "nullable": True},
+                        "contribution_scope": {
+                            "type": "STRING",
+                            "enum": [scope.value for scope in ContributionScope],
+                        },
+                        "text": {"type": "STRING"},
+                        "evidence_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
+                        "technologies": {"type": "ARRAY", "items": {"type": "STRING"}},
+                        "target_project_id": {"type": "STRING", "nullable": True},
+                    },
+                    "required": [
+                        "assertion_id",
+                        "kind",
+                        "fact_type",
+                        "contribution_scope",
+                        "text",
+                        "evidence_ids",
+                        "technologies",
+                    ],
+                },
+            },
+            "missing_information": {"type": "ARRAY", "items": {"type": "STRING"}},
+        },
+        "required": ["output_schema_version", "candidates", "missing_information"],
+    }
 
 
 class GeminiCredential:
@@ -59,7 +116,7 @@ class GeminiFreeTierConfig(BaseModel):
     free_tier_verified: bool = False
     billing_protection_verified: bool = False
     disclosure_authorised: bool = False
-    model: StrictStr = Field(default="gemini-2.5-flash", min_length=1, max_length=64)
+    model: StrictStr = Field(default="gemini-helium", min_length=1, max_length=64)
     endpoint_base: StrictStr = Field(
         default=f"https://{_GEMINI_HOST}{_GEMINI_BASE_PATH}",
         min_length=1,
@@ -197,12 +254,17 @@ def _check_json_depth(node: Any, depth: int = 0) -> None:
             _check_json_depth(item, depth + 1)
 
 
-def _strict_json_loads(raw_bytes: bytes) -> dict[str, Any]:
+def _strict_json_loads(
+    raw_bytes: bytes,
+    *,
+    stage: str = "OUTER_JSON_INVALID",
+) -> dict[str, Any]:
     try:
         text = raw_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         raise InferenceError(
-            "Gemini returned invalid UTF-8.", code="INVALID_PROVIDER_JSON"
+            f"Gemini returned invalid UTF-8 [{stage}].",
+            code="INVALID_PROVIDER_JSON",
         ) from None
 
     def _reject_nonfinite(const: str) -> Any:
@@ -225,12 +287,15 @@ def _strict_json_loads(raw_bytes: bytes) -> dict[str, Any]:
         _check_json_depth(parsed)
     except (json.JSONDecodeError, ValueError):
         raise InferenceError(
-            "Gemini returned malformed, deep, or duplicate-key JSON.",
+            f"Gemini returned malformed, deep, or duplicate-key JSON [{stage}].",
             code="INVALID_PROVIDER_JSON",
         ) from None
 
     if not isinstance(parsed, dict):
-        raise InferenceError("Gemini JSON root must be an object.", code="INVALID_PROVIDER_JSON")
+        raise InferenceError(
+            f"Gemini JSON root must be an object [{stage}].",
+            code="INVALID_PROVIDER_JSON",
+        )
     return parsed
 
 
@@ -279,14 +344,22 @@ class GeminiFreeTierProvider:
             raise InferenceError("Gemini API credential is missing.", code="MISSING_CREDENTIALS")
 
         url = f"{self._config.endpoint_base}/models/{self._config.model}:generateContent"
+        generation_config: dict[str, Any] = {
+            "responseMimeType": "application/json",
+            "responseSchema": build_gemini_response_schema(),
+            "maxOutputTokens": request.budget.max_output_tokens,
+        }
+        if self._config.model == "gemini-helium":
+            generation_config["thinkingConfig"] = {
+                "thinkingLevel": "MINIMAL",
+                "includeThoughts": False,
+            }
+        else:
+            generation_config["temperature"] = 0.1
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": rendered_prompt.system_instruction}]},
             "contents": [{"role": "user", "parts": [{"text": rendered_prompt.data_payload_json}]}],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "maxOutputTokens": request.budget.max_output_tokens,
-                "temperature": 0.1,
-            },
+            "generationConfig": generation_config,
         }
 
         requests_used = 0
@@ -370,7 +443,7 @@ class GeminiFreeTierProvider:
                 )
 
             try:
-                envelope = _strict_json_loads(raw_body)
+                envelope = _strict_json_loads(raw_body, stage="OUTER_JSON_INVALID")
             except InferenceError as exc:
                 raise InferenceError(
                     exc.message, code=exc.code, requests_used=requests_used
@@ -378,14 +451,14 @@ class GeminiFreeTierProvider:
             candidates_raw = envelope.get("candidates")
             if not isinstance(candidates_raw, list) or not candidates_raw:
                 raise InferenceError(
-                    "Gemini returned no candidates.",
+                    "Gemini returned no candidates [EMPTY_CANDIDATES].",
                     code="EMPTY_PROVIDER_RESPONSE",
                     requests_used=requests_used,
                 )
             first = candidates_raw[0]
             if not isinstance(first, dict):
                 raise InferenceError(
-                    "Gemini candidate entry must be an object.",
+                    "Gemini candidate entry must be an object [CANDIDATE_ENVELOPE_INVALID].",
                     code="INVALID_PROVIDER_JSON",
                     requests_used=requests_used,
                 )
@@ -412,25 +485,44 @@ class GeminiFreeTierProvider:
             content_obj = first.get("content")
             if not isinstance(content_obj, dict):
                 raise InferenceError(
-                    "Gemini candidate missing content object.",
+                    "Gemini candidate missing content object [CONTENT_PARTS_INVALID].",
                     code="INVALID_PROVIDER_JSON",
                     requests_used=requests_used,
                 )
             content_parts = content_obj.get("parts")
-            if not isinstance(content_parts, list) or len(content_parts) != 1:
+            if not isinstance(content_parts, list) or not content_parts:
                 raise InferenceError(
-                    "Gemini candidate must contain exactly one content part.",
+                    "Gemini candidate must contain content parts [CONTENT_PARTS_INVALID].",
                     code="INVALID_PROVIDER_JSON",
                     requests_used=requests_used,
                 )
-            first_part = content_parts[0]
-            if not isinstance(first_part, dict) or not isinstance(first_part.get("text"), str):
+            text_parts: list[str] = []
+            for part in content_parts:
+                if (
+                    not isinstance(part, dict)
+                    or not set(part).issubset({"text", "thought", "thoughtSignature"})
+                    or not isinstance(part.get("thought", False), bool)
+                    or (
+                        "thoughtSignature" in part and not isinstance(part["thoughtSignature"], str)
+                    )
+                    or ("text" in part and not isinstance(part["text"], str))
+                    or ("text" not in part and not part.get("thoughtSignature"))
+                ):
+                    raise InferenceError(
+                        "Gemini returned unsupported content part [CONTENT_PARTS_INVALID].",
+                        code="INVALID_PROVIDER_JSON",
+                        requests_used=requests_used,
+                    )
+                # Never interpret thought text or opaque thought signatures as answer content.
+                if not part.get("thought", False) and "text" in part:
+                    text_parts.append(part["text"])
+            if not text_parts:
                 raise InferenceError(
-                    "Gemini content part must contain string text.",
+                    "Gemini returned no answer text [CONTENT_PARTS_INVALID].",
                     code="INVALID_PROVIDER_JSON",
                     requests_used=requests_used,
                 )
-            inner_text = first_part["text"]
+            inner_text = "".join(text_parts)
             if len(inner_text) > request.budget.max_output_chars:
                 raise InferenceError(
                     "Gemini output text exceeded max_output_chars.",
@@ -439,14 +531,17 @@ class GeminiFreeTierProvider:
                 )
 
             try:
-                inner_obj = _strict_json_loads(inner_text.encode("utf-8"))
+                inner_obj = _strict_json_loads(
+                    inner_text.encode("utf-8"),
+                    stage="INNER_JSON_INVALID",
+                )
             except InferenceError as exc:
                 raise InferenceError(
                     exc.message, code=exc.code, requests_used=requests_used
                 ) from None
             if inner_obj.get("output_schema_version") != request.output_schema_version:
                 raise InferenceError(
-                    "Gemini output_schema_version mismatch.",
+                    "Gemini output_schema_version mismatch [SCHEMA_VERSION_MISMATCH].",
                     code="SCHEMA_VERSION_MISMATCH",
                     requests_used=requests_used,
                 )
@@ -454,7 +549,7 @@ class GeminiFreeTierProvider:
             raw_candidates_list = inner_obj.get("candidates")
             if not isinstance(raw_candidates_list, list):
                 raise InferenceError(
-                    "Gemini inner candidates must be a list.",
+                    "Gemini inner candidates must be a list [CANDIDATES_FIELD_INVALID].",
                     code="INVALID_PROVIDER_JSON",
                     requests_used=requests_used,
                 )
@@ -463,7 +558,7 @@ class GeminiFreeTierProvider:
                 isinstance(item, str) for item in missing_raw
             ):
                 raise InferenceError(
-                    "Gemini missing_information must be a list of strings.",
+                    "Gemini missing_information must be strings [MISSING_INFORMATION_INVALID].",
                     code="INVALID_PROVIDER_JSON",
                     requests_used=requests_used,
                 )
@@ -474,7 +569,7 @@ class GeminiFreeTierProvider:
                 ]
             except ValidationError:
                 raise InferenceError(
-                    "Gemini candidate failed schema validation.",
+                    "Gemini candidate failed schema validation [CANDIDATE_MODEL_INVALID].",
                     code="INVALID_PROVIDER_JSON",
                     requests_used=requests_used,
                 ) from None

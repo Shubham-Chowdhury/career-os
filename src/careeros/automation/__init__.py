@@ -33,6 +33,15 @@ from careeros.automation.pipeline import (
     execute_coordinated_pipeline,
     run_integrated_synthetic_pipeline,
 )
+from careeros.automation.production_runtime import (
+    DEFAULT_GEMINI_PREVIEW_BUDGET,
+    ProductionPreviewResult,
+    ProductionRuntimePolicy,
+    check_240h_schedule_gate_from_env,
+    run_production_preview_from_env,
+    run_production_preview_pipeline,
+    verify_production_publish_authorization,
+)
 from careeros.automation.release_stage import (
     CandidateReleaseHandoff,
     CandidateReleaseIdentityBinding,
@@ -55,6 +64,7 @@ __all__ = [
     "CandidateReleaseIdentityBinding",
     "CandidateReleaseOutcome",
     "CandidateRollbackOutcome",
+    "DEFAULT_GEMINI_PREVIEW_BUDGET",
     "IntegratedPipelineEvidence",
     "NativeCommitHttpTransport",
     "PipelineAction",
@@ -62,6 +72,8 @@ __all__ = [
     "PipelineExecutionReport",
     "PipelineMode",
     "PipelineRequest",
+    "ProductionPreviewResult",
+    "ProductionRuntimePolicy",
     "SyntheticApprovalIssuerVerifier",
     "SyntheticPriorContentAuthorizer",
     "SyntheticReleaseAuthorities",
@@ -70,6 +82,7 @@ __all__ = [
     "build_github_run_id",
     "build_synthetic_authoritative_collector",
     "build_synthetic_initial_vault_bundle",
+    "check_240h_schedule_gate_from_env",
     "create_synthetic_portfolio_repo",
     "derive_release_id_from_candidate_id",
     "evaluate_pipeline_eligibility",
@@ -80,8 +93,11 @@ __all__ = [
     "prepare_authoritative_candidate",
     "render_candidate_preview_html",
     "run_integrated_synthetic_pipeline",
+    "run_production_preview_from_env",
+    "run_production_preview_pipeline",
     "run_synthetic_pipeline_demo",
     "select_permitted_action",
     "start_candidate_browser_fixture_server",
     "verify_candidate_for_browser_qa",
+    "verify_production_publish_authorization",
 ]

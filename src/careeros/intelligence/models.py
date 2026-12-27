@@ -20,7 +20,7 @@ from careeros.knowledge.entities import Sha256Digest, StableId
 from careeros.knowledge.enums import ContributionScope, PublicationDestination
 
 OUTPUT_SCHEMA_VERSION = "1.1.0"
-PROMPT_VERSION = "2026.12.20-v2"
+PROMPT_VERSION = "2026.12.27-v3"
 
 
 class IntelligenceTaskType(StrEnum):

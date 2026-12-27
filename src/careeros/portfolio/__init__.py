@@ -3,6 +3,11 @@
 from careeros.portfolio.composition import compose_public_portfolio_content
 from careeros.portfolio.discovery import discover_portfolio_adapter, extract_portfolio_content
 from careeros.portfolio.merge import plan_three_way_changes
+from careeros.portfolio.migration import (
+    PortfolioMigrationBundle,
+    PortfolioMigrationSpec,
+    build_portfolio_migration_bundle,
+)
 from careeros.portfolio.models import (
     DEFAULT_CONTENT_PATH,
     DEFAULT_PUBLIC_CV_PATH,
@@ -65,10 +70,13 @@ __all__ = [
     "PortfolioCompositionResult",
     "PortfolioContent",
     "PortfolioEducation",
+    "PortfolioMigrationBundle",
+    "PortfolioMigrationSpec",
     "PortfolioProject",
     "PortfolioPublicCV",
     "PortfolioSkill",
     "apply_patch_in_isolated_dir",
+    "build_portfolio_migration_bundle",
     "build_synthetic_portfolio_baseline",
     "compose_public_portfolio_content",
     "compute_ownership_policy_digest",

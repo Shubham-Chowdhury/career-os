@@ -1,0 +1,152 @@
+# Reviewable Disabled Private 240-Hour Production Preview & Scheduling Template (T-802)
+# (NOT an active public workflow; NOT an auto-publishing workflow).
+# Intended destination: private `career-vault/.github/workflows/production-pipeline.yml`
+# ONLY after:
+# 1. Foundation CI verifies T-802 on `main`.
+# 2. Fresh owner-side zero-cost billing and Actions allowance recheck (`OQ-08`).
+# 3. Replacing `CAREEROS_APP_SHA` in the private copy with the CI-verified 40-hex commit SHA.
+# 4. Separate explicit owner approval before enabling `CAREEROS_PIPELINE_SCHEDULE_ENABLED`.
+#    Production publishing remains MANDATORY MANUAL APPROVAL ONLY.
+
+name: CareerOS 240h Preview & Scheduling Pipeline (Template - Disabled)
+
+on:
+  schedule:
+    # 02:00 UTC daily lightweight check; 240-hour reconciliation cadence enforced in Python.
+    # Disabled unless vars.CAREEROS_PIPELINE_SCHEDULE_ENABLED == 'true'.
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Preview or 240h cadence check only (publishing requires manual approval)"
+        required: true
+        type: choice
+        default: preview
+        options:
+          - preview
+          - reconcile_only
+
+permissions:
+  contents: read
+
+concurrency:
+  group: career-vault-production-pipeline
+  cancel-in-progress: false
+
+jobs:
+  preview_and_schedule_check:
+    name: 240h Cadence & Production Preview (No Auto-Publish)
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"
+      PRODUCTION_SCHEDULING_ENABLED: "false"
+      PRODUCTION_PUBLISHING_ENABLED: "false"
+      RECONCILIATION_INTERVAL_HOURS: "240"
+    steps:
+      - name: Enforce disabled default publishing & immutable CareerOS SHA
+        run: |
+          if [ "${PRODUCTION_PUBLISHING_ENABLED}" != "false" ]; then
+            echo "ERROR: Automated production publishing is forbidden."
+            exit 1
+          fi
+          case "${CAREEROS_APP_SHA}" in
+            REPLACE_WITH_*|""|main|master|HEAD)
+              echo "ERROR: CAREEROS_APP_SHA must be an immutable 40-hex commit SHA."
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "${CAREEROS_APP_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: CAREEROS_APP_SHA is not a valid 40-character lowercase hex OID."
+            exit 1
+          fi
+
+      - name: Check out pinned CareerOS application revision (immutable SHA)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: Shubham-Chowdhury/career-os
+          ref: ${{ env.CAREEROS_APP_SHA }}
+          path: career-os
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install system OCR, PDF, font, and DOCX tools
+        id: install_ocr_tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            tesseract-ocr \
+            poppler-utils \
+            fonts-liberation \
+            fonts-dejavu-core \
+            libreoffice-writer
+          tesseract --version
+          pdftoppm -v
+          libreoffice --version
+
+      - name: Install pinned Typst v0.14.2 binary (SHA-256 & size verified)
+        id: install_typst
+        run: |
+          TYPST_VERSION="0.14.2"
+          TYPST_ARCHIVE="typst-x86_64-unknown-linux-musl.tar.xz"
+          TYPST_SIZE="15877252"
+          TYPST_SHA256="a6044cbad2a954deb921167e257e120ac0a16b20339ec01121194ff9d394996d"
+          curl -fsSL \
+            "https://github.com/typst/typst/releases/download/v${TYPST_VERSION}/${TYPST_ARCHIVE}" \
+            -o "/tmp/${TYPST_ARCHIVE}"
+          ACTUAL_SIZE="$(stat -c%s "/tmp/${TYPST_ARCHIVE}")"
+          if [ "${ACTUAL_SIZE}" != "${TYPST_SIZE}" ]; then
+            echo "Typst archive size mismatch: expected ${TYPST_SIZE}, got ${ACTUAL_SIZE}"
+            exit 1
+          fi
+          echo "${TYPST_SHA256}  /tmp/${TYPST_ARCHIVE}" | sha256sum -c -
+          tar -xJf "/tmp/${TYPST_ARCHIVE}" -C /tmp
+          sudo install -m 0755 "/tmp/typst-x86_64-unknown-linux-musl/typst" /usr/local/bin/typst
+          rm -rf "/tmp/${TYPST_ARCHIVE}" "/tmp/typst-x86_64-unknown-linux-musl"
+          INSTALLED_VERSION="$(typst --version)"
+          echo "${INSTALLED_VERSION}"
+          echo "${INSTALLED_VERSION}" | grep -Eq "^typst ${TYPST_VERSION}(\s|$)" || {
+            echo "Unexpected Typst version: ${INSTALLED_VERSION}"
+            exit 1
+          }
+
+      - name: Install hash-verified CareerOS dependencies (no cache, no private artifacts)
+        run: |
+          cd career-os
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-cache-dir --no-build-isolation --no-deps .
+
+      - name: Check out private career-vault (read-only)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: vault
+          persist-credentials: false
+
+      - name: Validate 240h scheduling gate and run guarded preview (read-only)
+        env:
+          CAREEROS_VAULT_DIR: vault
+          CAREEROS_RENDER_PREVIEW_CV: "true"
+          PREVIEW_RUN_ID: run_gh_${{ github.run_id }}_${{ github.run_attempt }}
+          PREVIEW_TRIGGER: ${{ github.event_name }}
+        run: |
+          python - << 'PYEOF'
+          import json
+          from careeros.automation.production_runtime import (
+              check_240h_schedule_gate_from_env,
+              run_production_preview_from_env,
+          )
+
+          gate = check_240h_schedule_gate_from_env()
+          preview = run_production_preview_from_env()
+          print(json.dumps({"gate": gate, "preview": preview.model_dump(mode="json")}))
+          if preview.status == "blocked":
+              raise SystemExit("Production preview blocked; review sanitized result.")
+          PYEOF
