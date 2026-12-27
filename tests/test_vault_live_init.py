@@ -37,15 +37,18 @@ from careeros.vault.live_init import (
     GitHubExecutionContext,
     LiveVaultInitializationResult,
     LiveVaultInitPolicy,
+    LiveVaultQualificationResult,
     OwnerLiveInitApproval,
     execute_live_vault_initialization,
     extract_github_execution_context,
     fetch_platform_workflow_run_evidence,
     normalize_workflow_path_from_ref,
+    qualify_live_init_authorization_readonly,
     read_workflow_dispatch_event_inputs,
     reconstruct_and_verify_frozen_plan,
     run_live_init_execute_from_env,
     run_live_init_prepare_from_env,
+    run_live_init_qualify_from_env,
     verify_live_vault_init_authorization,
 )
 from careeros.vault.models import VAULT_PATH_MANIFEST, VaultRevisionHandle
@@ -340,11 +343,34 @@ def _approval(
         approved_plan_digest=plan.plan_digest,
         approved_base_head_sha=plan.expected_head_sha,
         approved_careeros_app_sha=plan.careeros_app_sha,
+        approved_run_id=101,
+        approved_run_attempt=1,
+        approved_workflow_sha=_WF_SHA,
         confirmation_token=LIVE_VAULT_INIT_CONFIRMATION,
         cost_recheck_verified=cost_recheck_verified,
         issued_at=_T0,
         expires_at=_T0 + timedelta(minutes=15),
         evidence_classification="production",
+    )
+
+
+def _exec_ctx(*, sha: str = _BASE_SHA) -> GitHubExecutionContext:
+    return GitHubExecutionContext(
+        event_path="/tmp/dispatch_event.json",
+        run_id=101,
+        actor="example-owner",
+        actor_id=4242,
+        triggering_actor="example-owner",
+        repository="example-owner/synth-private-vault",
+        repository_id=9898,
+        repository_owner_id=4242,
+        ref="refs/heads/main",
+        sha=sha,
+        workflow_ref=(
+            "example-owner/synth-private-vault/.github/workflows/vault-live-initialize.yml"
+            "@refs/heads/main"
+        ),
+        workflow_sha=_WF_SHA,
     )
 
 
@@ -368,6 +394,7 @@ def test_group_a_live_lockout_and_synthetic_auth_rejection() -> None:
             approval=appr,
             run_id=101,
             now_fn=lambda: _T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
     assert exc_disabled.value.code == "PRODUCTION_LIVE_VAULT_INIT_DISABLED"
     assert transport.write_methods == []
@@ -385,6 +412,7 @@ def test_group_a_live_lockout_and_synthetic_auth_rejection() -> None:
         approval=appr,
         platform_evidence=platform,
         verified_now=_T0 + timedelta(minutes=1),
+        execution_context=_exec_ctx(),
     )
     with pytest.raises(ReleaseError) as exc_ver_disabled:
         verify_live_vault_init_authorization(
@@ -393,6 +421,7 @@ def test_group_a_live_lockout_and_synthetic_auth_rejection() -> None:
             approval=appr,
             platform_evidence=platform,
             verified_now=_T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
     assert exc_ver_disabled.value.code == "PRODUCTION_LIVE_VAULT_INIT_DISABLED"
 
@@ -403,6 +432,7 @@ def test_group_a_live_lockout_and_synthetic_auth_rejection() -> None:
             approval=appr.model_copy(update={"evidence_classification": "synthetic"}),
             platform_evidence=platform,
             verified_now=_T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
     assert exc_synth.value.code == "SYNTHETIC_AUTH_FORBIDDEN_IN_LIVE_INIT"
 
@@ -545,6 +575,7 @@ def test_group_c_plan_binding_freshness_and_clock_bounds() -> None:
             approval=appr,
             platform_evidence=platform,
             verified_now=_T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
     assert exc_wf_oid.value.code == "INVALID_WORKFLOW_REVISION"
 
@@ -555,6 +586,7 @@ def test_group_c_plan_binding_freshness_and_clock_bounds() -> None:
             approval=None,
             platform_evidence=platform,
             verified_now=_T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
     assert exc_none_appr.value.code == "MISSING_LIVE_INIT_APPROVAL"
 
@@ -598,6 +630,7 @@ def test_group_d_e_1_successful_live_init() -> None:
         approval=appr,
         run_id=101,
         now_fn=lambda: _T0 + timedelta(minutes=1),
+        execution_context=_exec_ctx(),
     )
     assert isinstance(res, LiveVaultInitializationResult)
     assert res.status == "initialized"
@@ -628,6 +661,7 @@ def test_group_d_e_2_reexecution_after_initialization_fails_closed() -> None:
         approval=appr,
         run_id=101,
         now_fn=lambda: _T0 + timedelta(minutes=1),
+        execution_context=_exec_ctx(),
     )
     writes_before = len(t_ok.write_methods)
     with pytest.raises(StorageError, match="durable replay provenance is unavailable"):
@@ -639,6 +673,7 @@ def test_group_d_e_2_reexecution_after_initialization_fails_closed() -> None:
             approval=appr,
             run_id=101,
             now_fn=lambda: _T0 + timedelta(minutes=2),
+            execution_context=_exec_ctx(),
         )
     assert len(t_ok.write_methods) == writes_before
 
@@ -658,6 +693,7 @@ def test_group_d_e_3_unexpected_managed_path_rejected() -> None:
             approval=appr,
             run_id=101,
             now_fn=lambda: _T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
     assert t_unexp.write_methods == []
 
@@ -676,6 +712,7 @@ def test_group_d_e_4_prewrite_head_divergence_rejected() -> None:
             approval=appr,
             run_id=101,
             now_fn=lambda: _T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
     assert t_head.write_methods == []
 
@@ -695,6 +732,7 @@ def test_group_d_e_5_unrelated_entry_identity_change_rejected() -> None:
             approval=appr,
             run_id=101,
             now_fn=lambda: _T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
     assert t_unrel.write_methods == []
 
@@ -712,6 +750,7 @@ def test_group_d_e_6_ambiguous_landed_mutation_reconciles() -> None:
         approval=appr,
         run_id=101,
         now_fn=lambda: _T0 + timedelta(minutes=1),
+        execution_context=_exec_ctx(),
     )
     assert reconciled.revision_id == _NEW_COMMIT_SHA
     assert reconciled.readback_verified is True
@@ -732,6 +771,7 @@ def test_group_d_e_7_ambiguous_unlanded_mutation_fails_closed() -> None:
             approval=appr,
             run_id=101,
             now_fn=lambda: _T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
 
 
@@ -752,6 +792,7 @@ def test_group_d_e_8_failed_readback_after_ambiguous_write_fails_closed() -> Non
             approval=appr,
             run_id=101,
             now_fn=lambda: _T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
 
 
@@ -769,6 +810,7 @@ def test_group_d_e_9_contradictory_readback_fails_before_graphql_ref_update() ->
             approval=appr,
             run_id=101,
             now_fn=lambda: _T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
     assert t_contra.graphql_calls == 0
 
@@ -808,6 +850,7 @@ def test_group_d_e_10_non_advancing_handle_sha_fails_closed(
             approval=appr,
             run_id=101,
             now_fn=lambda: _T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
 
 
@@ -850,9 +893,12 @@ def test_group_f_g_live_template_pins_isolation_and_privacy() -> None:
     assert 'PRODUCTION_SCHEDULING_ENABLED: "false"' in tpl
 
     heredocs = re.findall(r"python3?\s+-\s+<<\s+'PYEOF'\r?\n(.*?)\r?\n\s*PYEOF", tpl, flags=re.S)
-    assert len(heredocs) == 2
+    assert len(heredocs) == 3
     for block in heredocs:
         ast.parse(textwrap.dedent(block))
+    assert "qualify_authorization:" in tpl
+    assert "actions: read" in tpl
+    assert "needs: [prepare_plan, qualify_authorization]" in tpl
 
     t_ok = _MockLiveGitHubTransport()
     plan = _prepare_plan(t_ok)
@@ -864,6 +910,7 @@ def test_group_f_g_live_template_pins_isolation_and_privacy() -> None:
         approval=_approval(plan),
         run_id=101,
         now_fn=lambda: _T0 + timedelta(minutes=1),
+        execution_context=_exec_ctx(),
     )
     assert res.cost_verification_source == "owner_attestation_only"
     for text in (res.model_dump_json(), repr(res)):
@@ -1213,6 +1260,7 @@ def test_group_i_1_immutable_actor_and_repo_id_verification() -> None:
                 approval=appr,
                 platform_evidence=plat,
                 verified_now=_T0 + timedelta(minutes=1),
+                execution_context=_exec_ctx(),
             )
         assert exc.value.code == expected_code
 
@@ -1371,6 +1419,158 @@ def test_group_i_3_dispatch_event_binding_and_replay_isolation(tmp_path: Path) -
             approval=_approval(plan).model_copy(update={"approved_run_id": 999}),
             platform_evidence=plat,
             verified_now=_T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
         )
     assert exc_run_bind.value.code == "APPROVAL_RUN_MISMATCH"
+    assert t_ok.write_methods == []
+
+
+# ---------------------------------------------------------------------------
+# Group J — Mandatory execution context & read-only authorization qualification
+# ---------------------------------------------------------------------------
+
+
+def test_group_j_1_mandatory_execution_context_and_non_production_rejection() -> None:
+    """Group J (1): missing execution_context, non-production auth, queued run fail closed."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    appr = _approval(plan)
+    policy = _live_policy(allow_live_execution=True)
+    plat = fetch_platform_workflow_run_evidence(
+        transport=t_ok,
+        credential=_cred(),
+        owner="example-owner",
+        repo="synth-private-vault",
+        run_id=101,
+    )
+
+    with pytest.raises(ReleaseError) as exc_no_ctx:
+        verify_live_vault_init_authorization(
+            policy=policy,
+            plan=plan,
+            approval=appr,
+            platform_evidence=plat,
+            verified_now=_T0 + timedelta(minutes=1),
+            execution_context=None,
+        )
+    assert exc_no_ctx.value.code == "MISSING_EXECUTION_CONTEXT"
+
+    with pytest.raises(ReleaseError) as exc_exec_no_ctx:
+        execute_live_vault_initialization(
+            transport=t_ok,
+            credential=_cred(),
+            policy=policy,
+            plan=plan,
+            approval=appr,
+            run_id=101,
+            now_fn=lambda: _T0 + timedelta(minutes=1),
+            execution_context=None,
+        )
+    assert exc_exec_no_ctx.value.code == "MISSING_EXECUTION_CONTEXT"
+
+    with pytest.raises(ReleaseError) as exc_hosted_ci:
+        verify_live_vault_init_authorization(
+            policy=policy,
+            plan=plan,
+            approval=appr.model_copy(update={"evidence_classification": "hosted_ci"}),
+            platform_evidence=plat,
+            verified_now=_T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
+        )
+    assert exc_hosted_ci.value.code == "NON_PRODUCTION_AUTH_FORBIDDEN_IN_LIVE_INIT"
+
+    with pytest.raises(ReleaseError) as exc_wf_sha:
+        verify_live_vault_init_authorization(
+            policy=policy,
+            plan=plan,
+            approval=appr.model_copy(update={"approved_workflow_sha": "8" * 40}),
+            platform_evidence=plat,
+            verified_now=_T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
+        )
+    assert exc_wf_sha.value.code == "WORKFLOW_REVISION_MISMATCH"
+
+    with pytest.raises(ReleaseError) as exc_queued:
+        verify_live_vault_init_authorization(
+            policy=policy,
+            plan=plan,
+            approval=appr,
+            platform_evidence=plat.model_copy(update={"status": "queued"}),
+            verified_now=_T0 + timedelta(minutes=1),
+            execution_context=_exec_ctx(),
+        )
+    assert exc_queued.value.code == "INACTIVE_WORKFLOW_RUN"
+    assert t_ok.write_methods == []
+
+
+def test_group_j_2_readonly_qualification_succeeds_with_zero_writes(tmp_path: Path) -> None:
+    """Group J (2): read-only qualification verifies all metadata with zero mutations."""
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    res = qualify_live_init_authorization_readonly(
+        transport=t_ok,
+        credential=_cred(),
+        policy=_live_policy(allow_live_execution=False),
+        execution_context=_exec_ctx(),
+        careeros_app_sha=_APP_SHA,
+        fixed_now=_T0,
+        fixed_run_id=_FIXED_INIT_RUN_ID,
+        approved_base_head_sha=_BASE_SHA,
+    )
+    assert isinstance(res, LiveVaultQualificationResult)
+    assert res.status == "qualified_uninitialized"
+    assert res.read_only_qualified is True
+    assert res.live_mutation_authorized is False
+    assert res.mutated is False
+    assert res.graphql_readonly_checked is False
+    assert res.production_publishing_enabled is False
+    assert res.production_scheduling_enabled is False
+    assert res.canonical_bundle_revision == 0
+    assert res.canonical_file_count == 6
+    assert res.plan_digest == plan.plan_digest
+    assert t_ok.write_methods == []
+
+    event_file = _write_dispatch_event(tmp_path, plan)
+    env_res = run_live_init_qualify_from_env(_workflow_env(plan, event_file), transport=t_ok)
+    assert env_res.plan_digest == plan.plan_digest
+    assert env_res.live_mutation_authorized is False
+    assert t_ok.write_methods == []
+
+
+def test_group_j_3_readonly_qualification_rejects_invalid_state_and_metadata(
+    tmp_path: Path,
+) -> None:
+    """Group J (3): read-only qualification fails closed on initialized vault & bad env."""
+    t_init = _MockLiveGitHubTransport()
+    t_init.seed_initialized()
+    with pytest.raises(StorageError, match="already initialized"):
+        qualify_live_init_authorization_readonly(
+            transport=t_init,
+            credential=_cred(),
+            policy=_live_policy(allow_live_execution=False),
+            execution_context=_exec_ctx(),
+            careeros_app_sha=_APP_SHA,
+            fixed_now=_T0,
+            fixed_run_id=_FIXED_INIT_RUN_ID,
+            approved_base_head_sha=_BASE_SHA,
+        )
+    assert t_init.write_methods == []
+
+    t_ok = _MockLiveGitHubTransport()
+    plan = _prepare_plan(t_ok)
+    event_file = _write_dispatch_event(tmp_path, plan)
+    base_env = _workflow_env(plan, event_file)
+
+    for key, val, expected_code in (
+        ("PRODUCTION_PUBLISHING_ENABLED", "true", "PRODUCTION_PUBLISHING_MUST_REMAIN_DISABLED"),
+        ("PRODUCTION_SCHEDULING_ENABLED", "true", "PRODUCTION_SCHEDULING_MUST_REMAIN_DISABLED"),
+        ("APPROVED_BASE_HEAD_SHA", _CONCURRENT_SHA, "VAULT_INIT_PLAN_MISMATCH"),
+        ("TRUSTED_EXPECTED_WORKFLOW_SHA", "8" * 40, "WORKFLOW_REVISION_MISMATCH"),
+        ("GITHUB_ACTOR", "stranger", "UNAUTHORIZED_ACTOR"),
+    ):
+        env = dict(base_env)
+        env[key] = val
+        with pytest.raises(ReleaseError) as exc:
+            run_live_init_qualify_from_env(env, transport=t_ok)
+        assert exc.value.code == expected_code
     assert t_ok.write_methods == []

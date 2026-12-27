@@ -51,7 +51,7 @@ from careeros.vault.models import ALLOWED_VAULT_WRITE_PATHS, VAULT_SCHEMA_VERSIO
 from careeros.vault.store import _manifest_digest
 
 LIVE_VAULT_INIT_CONFIRMATION: Final[str] = "CONFIRM_LIVE_CAREER_VAULT_INIT_PLAN"
-_ACTIVE_RUN_STATUSES: Final[frozenset[str]] = frozenset({"queued", "in_progress"})
+_ACTIVE_RUN_STATUS: Final[str] = "in_progress"
 _MAX_GITHUB_EVENT_BYTES: Final[int] = 65_536
 
 
@@ -61,7 +61,7 @@ class LiveVaultInitPolicy(StrictBaseModel):
     expected_owner: NonEmptyStr = Field(max_length=128)
     expected_owner_account_id: StrictInt = Field(gt=0)
     expected_repo: NonEmptyStr = Field(max_length=128)
-    expected_repo_id: StrictInt | None = Field(default=None, gt=0)
+    expected_repo_id: StrictInt = Field(gt=0)
     expected_repo_node_id: NonEmptyStr = Field(max_length=128)
     expected_branch: NonEmptyStr = Field(default="main", max_length=128)
     expected_workflow_path: NonEmptyStr = Field(
@@ -137,14 +137,31 @@ class OwnerLiveInitApproval(StrictBaseModel):
     approved_plan_digest: Sha256Digest
     approved_base_head_sha: NonEmptyStr = Field(max_length=64)
     approved_careeros_app_sha: NonEmptyStr = Field(max_length=64)
-    approved_run_id: StrictInt | None = Field(default=None, gt=0)
-    approved_run_attempt: Literal[1] | None = None
-    approved_workflow_sha: NonEmptyStr | None = Field(default=None, max_length=64)
+    approved_run_id: StrictInt = Field(gt=0)
+    approved_run_attempt: Literal[1] = 1
+    approved_workflow_sha: NonEmptyStr = Field(max_length=64)
     confirmation_token: NonEmptyStr = Field(max_length=128)
     cost_recheck_verified: StrictBool = False
     issued_at: UtcDatetime
     expires_at: UtcDatetime
     evidence_classification: Literal["production", "hosted_ci", "synthetic"] = "production"
+
+
+class LiveVaultQualificationResult(StrictBaseModel):
+    """Sanitized outcome of read-only authorization & preflight qualification."""
+
+    status: Literal["qualified_uninitialized"] = "qualified_uninitialized"
+    read_only_qualified: Literal[True] = True
+    live_mutation_authorized: Literal[False] = False
+    mutated: Literal[False] = False
+    production_publishing_enabled: Literal[False] = False
+    production_scheduling_enabled: Literal[False] = False
+    canonical_bundle_revision: Literal[0] = 0
+    canonical_file_count: StrictInt = Field(ge=1)
+    plan_digest: Sha256Digest
+    unrelated_entries_digest: Sha256Digest
+    unrelated_files_count: StrictInt = Field(ge=0)
+    graphql_readonly_checked: Literal[False] = False
 
 
 class LiveVaultInitializationResult(StrictBaseModel):
@@ -500,6 +517,11 @@ def verify_live_vault_init_authorization(
             "Synthetic authorization evidence cannot authorize live vault initialization.",
             code="SYNTHETIC_AUTH_FORBIDDEN_IN_LIVE_INIT",
         )
+    if approval.evidence_classification != "production":
+        raise ReleaseError(
+            "Live vault initialization requires production-classified owner authorization.",
+            code="NON_PRODUCTION_AUTH_FORBIDDEN_IN_LIVE_INIT",
+        )
     if not approval.cost_recheck_verified:
         raise ReleaseError(
             "Fresh zero-cost billing recheck is required before live vault initialization.",
@@ -554,9 +576,9 @@ def verify_live_vault_init_authorization(
             "Live vault initialization requires manual workflow_dispatch trigger.",
             code="UNEXPECTED_TRIGGER_TYPE",
         )
-    if platform_evidence.status not in _ACTIVE_RUN_STATUSES:
+    if platform_evidence.status != _ACTIVE_RUN_STATUS:
         raise ReleaseError(
-            "Platform workflow run is not in an active queued/in_progress state.",
+            "Platform workflow run must be in_progress at the live mutation boundary.",
             code="INACTIVE_WORKFLOW_RUN",
         )
     if platform_evidence.workflow_path != policy.expected_workflow_path:
@@ -586,9 +608,7 @@ def verify_live_vault_init_authorization(
             "Repository owner, actor, or triggering actor account ID mismatch.",
             code="OWNER_ACCOUNT_ID_MISMATCH",
         )
-    if policy.expected_repo_id is not None and (
-        platform_evidence.repository_id != policy.expected_repo_id
-    ):
+    if platform_evidence.repository_id != policy.expected_repo_id:
         raise ReleaseError(
             "Repository numeric ID mismatch.",
             code="REPO_ID_MISMATCH",
@@ -606,89 +626,87 @@ def verify_live_vault_init_authorization(
             "Platform branch or HEAD contradicts reviewed initialization plan.",
             code="PLATFORM_HEAD_MISMATCH",
         )
-    if (
-        approval.approved_run_id is not None
-        and approval.approved_run_id != platform_evidence.run_id
-    ):
+    if approval.approved_run_id != platform_evidence.run_id:
         raise ReleaseError(
             "Owner approval is bound to a different workflow run ID.",
             code="APPROVAL_RUN_MISMATCH",
         )
-    if (
-        approval.approved_run_attempt is not None
-        and approval.approved_run_attempt != platform_evidence.run_attempt
-    ):
+    if approval.approved_run_attempt != platform_evidence.run_attempt:
         raise ReleaseError(
             "Owner approval is bound to a different workflow run attempt.",
             code="RERUN_NOT_ALLOWED",
         )
     if (
-        approval.approved_workflow_sha is not None
-        and approval.approved_workflow_sha != policy.expected_workflow_sha
+        not is_valid_git_oid(approval.approved_workflow_sha)
+        or approval.approved_workflow_sha != policy.expected_workflow_sha
     ):
         raise ReleaseError(
             "Owner approval workflow SHA does not match trusted workflow revision.",
             code="WORKFLOW_REVISION_MISMATCH",
         )
 
-    if execution_context is not None:
-        if execution_context.run_id != platform_evidence.run_id:
-            raise ReleaseError(
-                "Active workflow run ID does not match fetched platform evidence.",
-                code="EXECUTION_CONTEXT_RUN_MISMATCH",
-            )
-        if execution_context.repository.lower() != (
-            f"{policy.expected_owner}/{policy.expected_repo}".lower()
-        ):
-            raise ReleaseError(
-                "Active workflow repository does not match expected target.",
-                code="UNAUTHORIZED_ACTOR",
-            )
-        if (
-            execution_context.actor.lower() != policy.expected_owner.lower()
-            or execution_context.triggering_actor.lower() != policy.expected_owner.lower()
-        ):
-            raise ReleaseError(
-                "Active workflow actor does not match authorized owner.",
-                code="UNAUTHORIZED_ACTOR",
-            )
-        if (
-            execution_context.actor_id != policy.expected_owner_account_id
-            or execution_context.repository_owner_id != policy.expected_owner_account_id
-        ):
-            raise ReleaseError(
-                "Active workflow actor or owner numeric ID mismatch.",
-                code="OWNER_ACCOUNT_ID_MISMATCH",
-            )
-        if execution_context.repository_id != platform_evidence.repository_id:
-            raise ReleaseError(
-                "Active workflow repository ID does not match platform repository ID.",
-                code="REPO_ID_MISMATCH",
-            )
-        if execution_context.ref != f"refs/heads/{policy.expected_branch}":
-            raise ReleaseError(
-                "Active workflow ref does not match expected target branch.",
-                code="PLATFORM_HEAD_MISMATCH",
-            )
-        if execution_context.sha != plan.expected_head_sha:
-            raise ReleaseError(
-                "Active workflow commit SHA does not match reviewed base HEAD.",
-                code="PLATFORM_HEAD_MISMATCH",
-            )
-        ctx_wf_path = normalize_workflow_path_from_ref(
-            execution_context.workflow_ref,
-            execution_context.repository,
+    if execution_context is None:
+        raise ReleaseError(
+            "Live vault initialization requires active GitHub execution context.",
+            code="MISSING_EXECUTION_CONTEXT",
         )
-        if ctx_wf_path != policy.expected_workflow_path:
-            raise ReleaseError(
-                "Active workflow ref path does not match approved workflow path.",
-                code="WORKFLOW_PATH_MISMATCH",
-            )
-        if execution_context.workflow_sha != policy.expected_workflow_sha:
-            raise ReleaseError(
-                "Active workflow revision does not match trusted workflow SHA.",
-                code="WORKFLOW_REVISION_MISMATCH",
-            )
+    if execution_context.run_id != platform_evidence.run_id:
+        raise ReleaseError(
+            "Active workflow run ID does not match fetched platform evidence.",
+            code="EXECUTION_CONTEXT_RUN_MISMATCH",
+        )
+    if execution_context.repository.lower() != (
+        f"{policy.expected_owner}/{policy.expected_repo}".lower()
+    ):
+        raise ReleaseError(
+            "Active workflow repository does not match expected target.",
+            code="UNAUTHORIZED_ACTOR",
+        )
+    if (
+        execution_context.actor.lower() != policy.expected_owner.lower()
+        or execution_context.triggering_actor.lower() != policy.expected_owner.lower()
+    ):
+        raise ReleaseError(
+            "Active workflow actor does not match authorized owner.",
+            code="UNAUTHORIZED_ACTOR",
+        )
+    if (
+        execution_context.actor_id != policy.expected_owner_account_id
+        or execution_context.repository_owner_id != policy.expected_owner_account_id
+    ):
+        raise ReleaseError(
+            "Active workflow actor or owner numeric ID mismatch.",
+            code="OWNER_ACCOUNT_ID_MISMATCH",
+        )
+    if execution_context.repository_id != platform_evidence.repository_id:
+        raise ReleaseError(
+            "Active workflow repository ID does not match platform repository ID.",
+            code="REPO_ID_MISMATCH",
+        )
+    if execution_context.ref != f"refs/heads/{policy.expected_branch}":
+        raise ReleaseError(
+            "Active workflow ref does not match expected target branch.",
+            code="PLATFORM_HEAD_MISMATCH",
+        )
+    if execution_context.sha != plan.expected_head_sha:
+        raise ReleaseError(
+            "Active workflow commit SHA does not match reviewed base HEAD.",
+            code="PLATFORM_HEAD_MISMATCH",
+        )
+    ctx_wf_path = normalize_workflow_path_from_ref(
+        execution_context.workflow_ref,
+        execution_context.repository,
+    )
+    if ctx_wf_path != policy.expected_workflow_path:
+        raise ReleaseError(
+            "Active workflow ref path does not match approved workflow path.",
+            code="WORKFLOW_PATH_MISMATCH",
+        )
+    if execution_context.workflow_sha != policy.expected_workflow_sha:
+        raise ReleaseError(
+            "Active workflow revision does not match trusted workflow SHA.",
+            code="WORKFLOW_REVISION_MISMATCH",
+        )
 
 
 def execute_live_vault_initialization(
@@ -1135,5 +1153,250 @@ def run_live_init_execute_from_env(
         run_id=exec_ctx.run_id,
         now_fn=(lambda: datetime.now(UTC)) if now_fn is None else now_fn,
         execution_context=exec_ctx,
+        api_host=api_host,
+    )
+
+
+def qualify_live_init_authorization_readonly(
+    *,
+    transport: HttpTransport,
+    credential: GitHubTokenCredential,
+    policy: LiveVaultInitPolicy,
+    execution_context: GitHubExecutionContext,
+    careeros_app_sha: str,
+    fixed_now: datetime,
+    fixed_run_id: str,
+    approved_base_head_sha: str,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+) -> LiveVaultQualificationResult:
+    """Exercise full read-only authorization & preflight without granting write access."""
+    ro_transport = ReadOnlyGitHubTransport(transport)
+    if fixed_now.tzinfo is None or fixed_now.utcoffset() is None:
+        raise ReleaseError(
+            "Read-only qualification requires timezone-aware UTC timestamp.",
+            code="INVALID_VAULT_INIT_TIMESTAMP",
+        )
+    if not fixed_run_id.strip():
+        raise ReleaseError(
+            "Read-only qualification requires non-empty fixed_run_id.",
+            code="INVALID_VAULT_INIT_RUN_ID",
+        )
+    if (
+        not is_valid_git_oid(careeros_app_sha)
+        or careeros_app_sha != policy.expected_careeros_app_sha
+    ):
+        raise ReleaseError(
+            "Qualification careeros_app_sha must match policy OID.",
+            code="VAULT_INIT_PLAN_MISMATCH",
+        )
+    if not is_valid_git_oid(approved_base_head_sha):
+        raise ReleaseError(
+            "Qualification approved_base_head_sha must be a 40-char Git OID.",
+            code="VAULT_INIT_PLAN_MISMATCH",
+        )
+    if not is_valid_git_oid(policy.expected_workflow_sha):
+        raise ReleaseError(
+            "Qualification expected_workflow_sha must be a 40-char Git OID.",
+            code="INVALID_WORKFLOW_REVISION",
+        )
+
+    plan = prepare_vault_initialization_readonly(
+        transport=ro_transport,
+        credential=credential,
+        policy=RemoteVaultTargetPolicy(
+            expected_owner=policy.expected_owner,
+            expected_repo=policy.expected_repo,
+            expected_branch=policy.expected_branch,
+            expected_repo_node_id=policy.expected_repo_node_id,
+            require_private=True,
+            require_exact_cas=True,
+            allow_simulated_rest_mutation=False,
+            for_production=True,
+        ),
+        careeros_app_sha=careeros_app_sha,
+        now=fixed_now.astimezone(UTC),
+        run_id=fixed_run_id.strip(),
+        api_host=api_host,
+    )
+    if plan.expected_head_sha != approved_base_head_sha:
+        raise ReleaseError(
+            "Remote HEAD does not match approved_base_head_sha.",
+            code="VAULT_INIT_PLAN_MISMATCH",
+        )
+
+    platform_evidence = fetch_platform_workflow_run_evidence(
+        transport=ro_transport,
+        credential=credential,
+        owner=policy.expected_owner,
+        repo=policy.expected_repo,
+        run_id=execution_context.run_id,
+        api_host=api_host,
+    )
+    if platform_evidence.run_attempt != 1 or execution_context.run_attempt != 1:
+        raise ReleaseError(
+            "Workflow re-run attempts are forbidden for live vault qualification.",
+            code="RERUN_NOT_ALLOWED",
+        )
+    if platform_evidence.event != "workflow_dispatch":
+        raise ReleaseError(
+            "Live vault qualification requires manual workflow_dispatch trigger.",
+            code="UNEXPECTED_TRIGGER_TYPE",
+        )
+    if platform_evidence.status != _ACTIVE_RUN_STATUS:
+        raise ReleaseError(
+            "Platform workflow run must be in_progress during qualification.",
+            code="INACTIVE_WORKFLOW_RUN",
+        )
+    if platform_evidence.workflow_path != policy.expected_workflow_path:
+        raise ReleaseError(
+            "Workflow path does not match approved live initialization workflow.",
+            code="WORKFLOW_PATH_MISMATCH",
+        )
+    if platform_evidence.workflow_head_sha != policy.expected_workflow_sha:
+        raise ReleaseError(
+            "Workflow revision does not match trusted workflow SHA.",
+            code="WORKFLOW_REVISION_MISMATCH",
+        )
+    if (
+        platform_evidence.actor_login.lower() != policy.expected_owner.lower()
+        or platform_evidence.triggering_actor_login.lower() != policy.expected_owner.lower()
+        or execution_context.actor.lower() != policy.expected_owner.lower()
+        or execution_context.triggering_actor.lower() != policy.expected_owner.lower()
+    ):
+        raise ReleaseError(
+            "Workflow actor does not match authorized repository owner.",
+            code="UNAUTHORIZED_ACTOR",
+        )
+    if (
+        platform_evidence.owner_account_id != policy.expected_owner_account_id
+        or platform_evidence.actor_account_id != policy.expected_owner_account_id
+        or platform_evidence.triggering_actor_account_id != policy.expected_owner_account_id
+        or execution_context.actor_id != policy.expected_owner_account_id
+        or execution_context.repository_owner_id != policy.expected_owner_account_id
+    ):
+        raise ReleaseError(
+            "Repository owner, actor, or triggering actor account ID mismatch.",
+            code="OWNER_ACCOUNT_ID_MISMATCH",
+        )
+    if (
+        platform_evidence.repository_id != policy.expected_repo_id
+        or execution_context.repository_id != policy.expected_repo_id
+    ):
+        raise ReleaseError(
+            "Repository numeric ID mismatch.",
+            code="REPO_ID_MISMATCH",
+        )
+    if platform_evidence.repo_node_id != policy.expected_repo_node_id:
+        raise ReleaseError(
+            "Repository immutable node ID mismatch.",
+            code="REPO_NODE_ID_MISMATCH",
+        )
+    if (
+        platform_evidence.target_branch != policy.expected_branch
+        or platform_evidence.head_sha != plan.expected_head_sha
+        or execution_context.ref != f"refs/heads/{policy.expected_branch}"
+        or execution_context.sha != plan.expected_head_sha
+    ):
+        raise ReleaseError(
+            "Platform branch or HEAD contradicts reviewed initialization plan.",
+            code="PLATFORM_HEAD_MISMATCH",
+        )
+    if (
+        normalize_workflow_path_from_ref(
+            execution_context.workflow_ref,
+            execution_context.repository,
+        )
+        != policy.expected_workflow_path
+    ):
+        raise ReleaseError(
+            "Active workflow ref path does not match approved workflow path.",
+            code="WORKFLOW_PATH_MISMATCH",
+        )
+    if execution_context.workflow_sha != policy.expected_workflow_sha:
+        raise ReleaseError(
+            "Active workflow revision does not match trusted workflow SHA.",
+            code="WORKFLOW_REVISION_MISMATCH",
+        )
+
+    return LiveVaultQualificationResult(
+        canonical_file_count=len(plan.canonical_file_paths),
+        plan_digest=plan.plan_digest,
+        unrelated_entries_digest=plan.unrelated_entries_digest,
+        unrelated_files_count=plan.unrelated_files_count,
+    )
+
+
+def run_live_init_qualify_from_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    transport: HttpTransport | None = None,
+    api_host: str = DEFAULT_GITHUB_API_HOST,
+) -> LiveVaultQualificationResult:
+    """Entry point for read-only authorization qualification from workflow environment."""
+    env = os.environ if environ is None else environ
+    if env.get("PRODUCTION_PUBLISHING_ENABLED", "false").strip() != "false":
+        raise ReleaseError(
+            "Production publishing must remain disabled during qualification.",
+            code="PRODUCTION_PUBLISHING_MUST_REMAIN_DISABLED",
+        )
+    if env.get("PRODUCTION_SCHEDULING_ENABLED", "false").strip() != "false":
+        raise ReleaseError(
+            "Production scheduling must remain disabled during qualification.",
+            code="PRODUCTION_SCHEDULING_MUST_REMAIN_DISABLED",
+        )
+
+    expected_owner, repo, node_id = _parse_repo_env(env)
+    raw_owner_id = env.get("EXPECTED_VAULT_OWNER_ACCOUNT_ID", "").strip()
+    if not raw_owner_id.isdigit() or int(raw_owner_id) < 1:
+        raise ReleaseError(
+            "EXPECTED_VAULT_OWNER_ACCOUNT_ID must be a positive integer.",
+            code="OWNER_ACCOUNT_ID_MISMATCH",
+        )
+    raw_repo_id = env.get("EXPECTED_VAULT_REPO_ID", "").strip()
+    if not raw_repo_id.isdigit() or int(raw_repo_id) < 1:
+        raise ReleaseError(
+            "EXPECTED_VAULT_REPO_ID must be a positive integer.",
+            code="REPO_ID_MISMATCH",
+        )
+    exec_ctx = extract_github_execution_context(env)
+
+    app_sha = env.get("CAREEROS_APP_SHA", "").strip()
+    trusted_workflow_sha = env.get("TRUSTED_EXPECTED_WORKFLOW_SHA", "").strip()
+    workflow_path = (
+        env.get("EXPECTED_WORKFLOW_PATH", ".github/workflows/vault-live-initialize.yml").strip()
+        or ".github/workflows/vault-live-initialize.yml"
+    )
+    approved_head = env.get("APPROVED_BASE_HEAD_SHA", "").strip()
+    fixed_now = _parse_utc_iso_env(
+        env.get("FIXED_INIT_TIMESTAMP"),
+        field_name="FIXED_INIT_TIMESTAMP",
+        code="INVALID_VAULT_INIT_TIMESTAMP",
+    )
+    fixed_run_id = env.get("FIXED_INIT_RUN_ID", "").strip()
+    token = env.get("GH_TOKEN", "").strip()
+    if not token:
+        raise ReleaseError("Missing GH_TOKEN.", code="MISSING_GITHUB_TOKEN")
+
+    policy = LiveVaultInitPolicy(
+        expected_owner=expected_owner,
+        expected_owner_account_id=int(raw_owner_id),
+        expected_repo=repo,
+        expected_repo_id=int(raw_repo_id),
+        expected_repo_node_id=node_id,
+        expected_branch=env.get("EXPECTED_VAULT_BRANCH", "main").strip() or "main",
+        expected_workflow_path=workflow_path,
+        expected_workflow_sha=trusted_workflow_sha,
+        expected_careeros_app_sha=app_sha,
+        allow_live_execution=False,
+    )
+    return qualify_live_init_authorization_readonly(
+        transport=UrllibGitHubTransport() if transport is None else transport,
+        credential=GitHubTokenCredential(token=token),
+        policy=policy,
+        execution_context=exec_ctx,
+        careeros_app_sha=app_sha,
+        fixed_now=fixed_now,
+        fixed_run_id=fixed_run_id,
+        approved_base_head_sha=approved_head,
         api_host=api_host,
     )

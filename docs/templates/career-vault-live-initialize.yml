@@ -6,8 +6,9 @@
 # 2. Fresh owner-side zero-cost billing and Actions allowance recheck (`OQ-08`).
 # 3. Replacing `CAREEROS_APP_SHA` in the private copy with the CI-verified 40-hex commit SHA.
 # 4. Separate reviewed activation of the disabled mutation job (`if: false` removed,
-#    `LIVE_VAULT_INIT_ENABLED: "true"`, minimum scoped repository-content write permission
-#    ONLY on `live_initialize`, and running `prepare_plan` against post-workflow-install HEAD).
+#    `LIVE_VAULT_INIT_ENABLED: "true"`, minimum scoped repository-content write and
+#    `actions: read` permissions ONLY on `live_initialize`, and running `prepare_plan`
+#    + `qualify_authorization` against post-workflow-install HEAD).
 
 name: CareerVault One-Time Live Initialization (Template - Disabled)
 
@@ -149,10 +150,64 @@ jobs:
           )
           PYEOF
 
+  qualify_authorization:
+    name: Read-Only Authorization Qualification (Safe)
+    needs: prepare_plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    env:
+      CAREEROS_APP_SHA: "REPLACE_WITH_CI_VERIFIED_40_HEX_CAREEROS_COMMIT_SHA"
+      EXPECTED_VAULT_OWNER: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER }}
+      EXPECTED_VAULT_OWNER_ACCOUNT_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_OWNER_ACCOUNT_ID }}
+      EXPECTED_VAULT_REPO_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_REPO_ID }}
+      EXPECTED_VAULT_NODE_ID: ${{ vars.CAREEROS_VAULT_EXPECTED_NODE_ID }}
+      EXPECTED_WORKFLOW_PATH: ".github/workflows/vault-live-initialize.yml"
+      TRUSTED_EXPECTED_WORKFLOW_SHA: ${{ vars.CAREEROS_VAULT_EXPECTED_WORKFLOW_SHA }}
+      APPROVED_BASE_HEAD_SHA: ${{ inputs.approved_base_head_sha }}
+      FIXED_INIT_TIMESTAMP: ${{ inputs.fixed_init_timestamp }}
+      FIXED_INIT_RUN_ID: ${{ inputs.fixed_init_run_id }}
+      PRODUCTION_PUBLISHING_ENABLED: "false"
+      PRODUCTION_SCHEDULING_ENABLED: "false"
+    steps:
+      - name: Check out pinned CareerOS application revision (immutable SHA)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: Shubham-Chowdhury/career-os
+          ref: ${{ env.CAREEROS_APP_SHA }}
+          path: career-os
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-verified CareerOS dependencies (no cache, no private artifacts)
+        run: |
+          cd career-os
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-build.lock
+          python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements-ci.lock
+          python -m pip install --no-cache-dir --no-build-isolation --no-deps .
+
+      - name: Run read-only authorization & preflight qualification (sanitized summary)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          python - << 'PYEOF'
+          from careeros.vault.live_init import run_live_init_qualify_from_env
+
+          result = run_live_init_qualify_from_env()
+          print(result.model_dump_json())
+          PYEOF
+
   live_initialize:
     name: One-Time Live Initialization (Disabled by Default)
     if: false
-    needs: prepare_plan
+    needs: [prepare_plan, qualify_authorization]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
