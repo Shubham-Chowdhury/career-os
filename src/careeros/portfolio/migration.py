@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Literal
 
 from pydantic import Field, StrictInt, StrictStr
@@ -68,17 +69,35 @@ def build_portfolio_migration_bundle(
             "PortfolioContent schema_version mismatch.",
             code="PORTFOLIO_SCHEMA_MISMATCH",
         )
-    active_spec = spec or PortfolioMigrationSpec(
+    pdf_path = PurePosixPath(config.public_cv_path)
+    if pdf_path.suffix.lower() != ".pdf":
+        raise ReleaseError("Expected a PDF migration target.", code="UNSAFE_PORTFOLIO_PATH")
+    expected = PortfolioMigrationSpec(
         content_path=config.content_path,
         cv_pdf_path=config.public_cv_path,
+        cv_docx_path=pdf_path.with_suffix(".docx").as_posix(),
+        cv_manifest_path=pdf_path.with_name("cv-manifest.json").as_posix(),
     )
-    allowlisted = {
+    active_spec = spec or expected
+    paths = (
         active_spec.content_path,
         active_spec.cv_pdf_path,
         active_spec.cv_docx_path,
         active_spec.cv_manifest_path,
-    }
-    for rel_path in allowlisted:
+    )
+    presentation_paths = {path.casefold() for path in config.presentation_paths}
+    if (
+        active_spec != expected
+        or len({path.casefold() for path in paths}) != len(paths)
+        or PurePosixPath(active_spec.content_path).suffix.lower() != ".json"
+        or any(path.casefold() in presentation_paths for path in paths)
+    ):
+        raise ReleaseError(
+            "Migration targets must match distinct, adapter-owned structured paths.",
+            code="UNSAFE_PORTFOLIO_PATH",
+        )
+    allowlisted = set(paths)
+    for rel_path in paths:
         ok, reason = validate_safe_relative_content_path(rel_path, allowlisted_paths=allowlisted)
         if not ok:
             raise ReleaseError(
