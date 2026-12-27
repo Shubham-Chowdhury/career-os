@@ -8,6 +8,7 @@ import re
 import textwrap
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -144,6 +145,8 @@ def test_t802_portfolio_migration_bundle_and_path_safety() -> None:
         PortfolioMigrationSpec(content_path="src/App.tsx"),
         PortfolioMigrationSpec(cv_pdf_path="../escape.pdf"),
         PortfolioMigrationSpec(cv_manifest_path="package.json"),
+        PortfolioMigrationSpec(content_path="src/data/another.json"),
+        PortfolioMigrationSpec(cv_docx_path="public/cv/RESUME.pdf"),
     ):
         with pytest.raises(ReleaseError) as exc_path:
             build_portfolio_migration_bundle(
@@ -155,6 +158,23 @@ def test_t802_portfolio_migration_bundle_and_path_safety() -> None:
                 spec=bad_spec,
             )
         assert exc_path.value.code == "UNSAFE_PORTFOLIO_PATH"
+
+    for bad_config in (
+        AdapterConfig(public_cv_path="public/cv/resume.txt"),
+        AdapterConfig(content_path="public/cv/CV-MANIFEST.json"),
+        AdapterConfig(content_path="src/data/content.txt"),
+        AdapterConfig(presentation_paths=["SRC/DATA/PORTFOLIO-CONTENT.JSON"]),
+        AdapterConfig(content_path="../escape.json"),
+    ):
+        with pytest.raises(ReleaseError) as exc_config:
+            build_portfolio_migration_bundle(
+                config=bad_config,
+                content=comp.content,
+                generated_at=_T0,
+                template_id=OWNER_TEMPLATE_RESOURCE,
+                template_digest=tmpl_dig,
+            )
+        assert exc_config.value.code == "UNSAFE_PORTFOLIO_PATH"
 
 
 def test_t802_production_preview_pipeline_and_manual_publish_gate(
@@ -263,7 +283,8 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
         pdf_bytes=b"%PDF-1.4\nsynth\n",
     )
     assert isinstance(preview, ProductionPreviewResult)
-    assert preview.status == "preview_verified"
+    assert preview.status == "preview_prepared"
+    assert preview.cv_artifacts_rendered is False
     assert preview.live_production_modified is False
     assert preview.production_publishing_enabled is False
     assert preview.production_scheduling_enabled is False
@@ -326,7 +347,7 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
         vault_storage=InMemoryVaultStorage(initial_bundle=none_ckpt_bundle),
         portfolio_config=cfg,
     )
-    assert none_ckpt_res.status == "preview_verified"
+    assert none_ckpt_res.status == "preview_prepared"
     assert none_ckpt_res.next_due_at is None
 
     # Blocked portfolio composition branch (lines 246-261)
@@ -349,7 +370,9 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
     assert comp_blocked.reason_code == "missing_verified_content"
     assert comp_blocked_mig is None
 
-    # Manual publish gate refuses without explicit activation, non-preview, QA, and approval
+    # Prepared previews cannot authorize publication, even with a caller-asserted QA flag.
+    legacy_preview = preview.model_copy(update={"status": "preview_verified"})
+    # Exercise every diagnostic even if a caller fabricates a legacy verified status.
     for pol, prev, qa_ok, exp_code in (
         (
             ProductionRuntimePolicy(production_publishing_enabled=False),
@@ -371,13 +394,13 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
         ),
         (
             ProductionRuntimePolicy(production_publishing_enabled=True, preview_only=False),
-            preview,
+            legacy_preview,
             False,
             "QA_VERIFICATION_REQUIRED",
         ),
         (
             ProductionRuntimePolicy(production_publishing_enabled=True, preview_only=False),
-            preview,
+            legacy_preview,
             True,
             "MANUAL_APPROVAL_REQUIRED",
         ),
@@ -391,7 +414,7 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
             )
         assert exc_gate.value.code == exp_code
 
-    # Positive publication authorization case when all gates pass
+    # Synthetic, rejected and forged production approvals cannot authorize through this API.
     dummy_digest = f"sha256:{'0' * 64}"
     valid_approval = ReleaseApprovalSubmission(
         approval_id="appr_t802_pub01",
@@ -405,15 +428,34 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
         qa_report_digest=dummy_digest,
         approved_at=_T0,
     )
-    verify_production_publish_authorization(
-        policy=ProductionRuntimePolicy(
-            production_publishing_enabled=True,
-            preview_only=False,
-        ),
-        preview=preview,
-        approval=valid_approval,
-        qa_passed=True,
-    )
+    for approval in (
+        valid_approval,
+        valid_approval.model_copy(update={"decision": "rejected"}),
+        valid_approval.model_copy(update={"evidence_classification": "production"}),
+    ):
+        with pytest.raises(ReleaseError) as exc_approval:
+            verify_production_publish_authorization(
+                policy=ProductionRuntimePolicy(
+                    production_publishing_enabled=True,
+                    preview_only=False,
+                ),
+                preview=legacy_preview,
+                approval=approval,
+                qa_passed=True,
+            )
+        assert exc_approval.value.code == "AUTHENTICATED_RELEASE_REQUIRED"
+
+    with pytest.raises(ReleaseError) as exc_prepared:
+        verify_production_publish_authorization(
+            policy=ProductionRuntimePolicy(
+                production_publishing_enabled=True,
+                preview_only=False,
+            ),
+            preview=preview,
+            approval=valid_approval,
+            qa_passed=True,
+        )
+    assert exc_prepared.value.code == "PREVIEW_NOT_VERIFIED"
 
     # Explicit vault_storage branch in run_production_preview_from_env
     explicit_env_preview = run_production_preview_from_env(
@@ -421,7 +463,7 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
         vault_storage=storage,
         now=_T0,
     )
-    assert explicit_env_preview.status == "preview_verified"
+    assert explicit_env_preview.status == "preview_prepared"
 
     # EvaluationStatus.ERROR branch in run_production_preview_pipeline (line 204)
     def _error_eval(**_kwargs: object) -> RunResult:
@@ -464,11 +506,60 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(
         },
         now=_T0,
     )
-    assert env_preview.status == "preview_verified"
+    assert env_preview.status == "preview_prepared"
 
     with pytest.raises(ReleaseError) as exc_missing_dir:
         run_production_preview_from_env({"PRODUCTION_PUBLISHING_ENABLED": "false"})
     assert exc_missing_dir.value.code == "MISSING_VAULT_STORAGE"
+
+
+def test_t802_render_real_preview_and_fail_closed_readback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Render actual public PDF/DOCX on hosted CI; reject invalid renderer readbacks."""
+    snap = build_synthetic_cv_snapshot()
+    base = build_synthetic_initial_vault_bundle(now=_T0, run_id="run_render_preview")
+    seeded = base.model_copy(update={"knowledge": snap}).with_updated_manifest(
+        revision=base.manifest.revision, updated_at=_T0
+    )
+    preview, migration = run_production_preview_pipeline(
+        run_id="run_render_actual",
+        now=_T0,
+        vault_storage=InMemoryVaultStorage(initial_bundle=seeded),
+        portfolio_config=AdapterConfig(),
+        render_cv=True,
+    )
+    assert preview.status == "preview_prepared"
+    assert preview.cv_artifacts_rendered is True
+    assert migration is not None
+    assert migration.binary_files["public/cv/resume.pdf"].startswith(b"%PDF-")
+    assert migration.binary_files["public/cv/resume.docx"].startswith(b"PK")
+
+    def _blocked(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(status="blocked", parity_ok=False)
+
+    def _missing(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(status="rendered", parity_ok=True, artifacts=[])
+
+    def _bad_digest(*_args: object, output_dir: Path, **_kwargs: object) -> SimpleNamespace:
+        (output_dir / "test.pdf").write_bytes(b"invalid")
+        return SimpleNamespace(
+            status="rendered",
+            parity_ok=True,
+            artifacts=[SimpleNamespace(filename="test.pdf", sha256="mismatch")],
+        )
+
+    for renderer, code in (
+        (_blocked, "CV_PREVIEW_RENDER_FAILED"),
+        (_missing, "CV_PREVIEW_ARTIFACT_MISSING"),
+        (_bad_digest, "CV_PREVIEW_DIGEST_MISMATCH"),
+    ):
+        monkeypatch.setattr(production_runtime, "render_cv_documents", renderer)
+        with pytest.raises(ReleaseError) as exc_render:
+            production_runtime._render_preview_cv(
+                snap, now=_T0, template_resource=OWNER_TEMPLATE_RESOURCE
+            )
+        assert exc_render.value.code == code
 
 
 def test_t802_240h_schedule_gate_and_workflow_template() -> None:
