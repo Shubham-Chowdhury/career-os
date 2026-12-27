@@ -1125,6 +1125,7 @@ def test_gemini_structured_response_grounding_and_fallback() -> None:
     assert res_fb.metadata.used_fallback is True
     assert "INVALID_PROVIDER_JSON" in res_fb.warnings[0]
 
+
 def test_gemini_multipart_answer_and_thought_metadata() -> None:
     snap = build_synthetic_disclosable_snapshot()
     req = build_disclosable_inference_request(snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS)
