@@ -117,9 +117,7 @@ def test_group_d_gemini_zero_cost_gate_and_endpoint_validation() -> None:
 @pytest.mark.parametrize("model", ["gemini-helium", "gemini-2.5-flash-lite"])
 def test_free_tier_generation_config_by_model(model: str) -> None:
     snap = build_synthetic_disclosable_snapshot()
-    req = build_disclosable_inference_request(
-        snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS
-    )
+    req = build_disclosable_inference_request(snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS)
     prompt = render_inference_prompt(req)
     inner = {
         "output_schema_version": OUTPUT_SCHEMA_VERSION,
