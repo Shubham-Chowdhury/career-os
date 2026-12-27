@@ -259,4 +259,6 @@
 
 ## 4. Next Permitted Task
 
+- **PR #1 review corrections (2026-12-28; `6a44e23`):** Foundation CI #162 passed on the prior revision `55c9d1a` (19 steps). Review found incomplete publication authorization, unrendered preview artifacts and insufficient migration path constraints. The feature branch now fails closed at the preview-only publication boundary, requires distinct adapter-configured paths, and supports hosted public PDF/DOCX rendering with digest readback. Prepared previews are explicitly NOT verified releases. The disabled workflow template installs pinned Typst and required rendering tools. Regression tests added; the new revision is **AWAITING HOSTED CI**, independent review, live owner-template/portfolio qualification and manual CP-6/CP-7 review. No publication or schedule was activated.
+
 **Next: Hosted Foundation CI verification of `phase8-gemini-helium-qualification`, independent review & owner merge of PR #1, `CP-6`/`CP-7` interactive manual accessibility review, and explicit owner approval before any live production publication or 240-hour schedule activation.**
