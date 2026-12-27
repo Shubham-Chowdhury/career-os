@@ -42,6 +42,7 @@ from careeros.portfolio.migration import (
     build_portfolio_migration_bundle,
 )
 from careeros.portfolio.models import AdapterConfig
+from careeros.release.approval import ReleaseApprovalSubmission
 from careeros.vault.store import FileVaultStorage, InMemoryVaultStorage
 
 _T0 = datetime(2026, 12, 27, 2, 0, tzinfo=UTC)
@@ -233,7 +234,7 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(tmp_path: Path
                 last_successful_full_reconciliation=_T0 - timedelta(hours=250)
             ),
         }
-    )
+    ).with_updated_manifest(revision=base_bundle.manifest.revision, updated_at=_T0)
     storage = InMemoryVaultStorage(initial_bundle=seeded)
 
     preview, migration = run_production_preview_pipeline(
@@ -263,7 +264,7 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(tmp_path: Path
                 last_successful_full_reconciliation=_T0 - timedelta(hours=100)
             ),
         }
-    )
+    ).with_updated_manifest(revision=base_bundle.manifest.revision, updated_at=_T0)
     recent_storage = InMemoryVaultStorage(initial_bundle=recent)
     not_due, not_due_mig = run_production_preview_pipeline(
         run_id="run_t802_not_due",
@@ -284,7 +285,7 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(tmp_path: Path
                 last_successful_full_reconciliation=_T0 + timedelta(hours=10)
             ),
         }
-    )
+    ).with_updated_manifest(revision=base_bundle.manifest.revision, updated_at=_T0)
     future_res, _ = run_production_preview_pipeline(
         run_id="run_t802_future",
         now=_T0,
@@ -293,6 +294,23 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(tmp_path: Path
     )
     assert future_res.status == "blocked"
     assert future_res.reason_code == "invalid_checkpoint"
+
+    # Empty knowledge with None checkpoint covers _compute_next_due_at(None) & blocked composition
+    unapproved_bundle = base_bundle.model_copy(
+        update={
+            "checkpoint": SynchronisationCheckpoint(last_successful_full_reconciliation=None),
+        }
+    ).with_updated_manifest(revision=base_bundle.manifest.revision, updated_at=_T0)
+    comp_blocked, comp_blocked_mig = run_production_preview_pipeline(
+        run_id="run_t802_comp_blocked",
+        now=_T0,
+        vault_storage=InMemoryVaultStorage(initial_bundle=unapproved_bundle),
+        portfolio_config=cfg,
+    )
+    assert comp_blocked.status == "blocked"
+    assert comp_blocked.next_due_at is None
+    assert comp_blocked.reason_code != ""
+    assert comp_blocked_mig is None
 
     # Manual publish gate refuses without explicit activation, non-preview, QA, and approval
     for pol, prev, qa_ok, exp_code in (
@@ -335,6 +353,38 @@ def test_t802_production_preview_pipeline_and_manual_publish_gate(tmp_path: Path
                 qa_passed=qa_ok,
             )
         assert exc_gate.value.code == exp_code
+
+    # Positive publication authorization case when all gates pass
+    dummy_digest = f"sha256:{'0' * 64}"
+    valid_approval = ReleaseApprovalSubmission(
+        approval_id="appr_t802_pub01",
+        release_id="rel_t802_pub01",
+        approver="owner",
+        decision="approved",
+        input_snapshot_digest=dummy_digest,
+        expected_portfolio_revision="rev_1",
+        approved_content_digest=dummy_digest,
+        cv_pdf_digest=dummy_digest,
+        qa_report_digest=dummy_digest,
+        approved_at=_T0,
+    )
+    verify_production_publish_authorization(
+        policy=ProductionRuntimePolicy(
+            production_publishing_enabled=True,
+            preview_only=False,
+        ),
+        preview=preview,
+        approval=valid_approval,
+        qa_passed=True,
+    )
+
+    # Explicit vault_storage branch in run_production_preview_from_env
+    explicit_env_preview = run_production_preview_from_env(
+        {"PRODUCTION_PUBLISHING_ENABLED": "false"},
+        vault_storage=storage,
+        now=_T0,
+    )
+    assert explicit_env_preview.status == "preview_verified"
 
     # Workflow env entry point with FileVaultStorage
     vault_dir = tmp_path / "vault"
