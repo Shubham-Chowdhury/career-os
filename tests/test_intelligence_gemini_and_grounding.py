@@ -22,6 +22,7 @@ from careeros.intelligence.gemini import (
     GeminiFreeTierProvider,
     UrllibGeminiTransport,
     _NoRedirectHandler,
+    build_gemini_response_schema,
 )
 from careeros.intelligence.grounding import validate_grounded_response
 from careeros.intelligence.models import (
@@ -139,6 +140,7 @@ def test_free_tier_generation_config_by_model(model: str) -> None:
     response = provider.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
     config = transport.last_body["generationConfig"]
     assert config["responseMimeType"] == "application/json"
+    assert config["responseSchema"] == build_gemini_response_schema()
     assert config["maxOutputTokens"] == req.budget.max_output_tokens
     if model == "gemini-helium":
         assert "temperature" not in config
@@ -947,3 +949,178 @@ def test_group_h_gemini_error_branches_and_transport() -> None:
             p_bad_env.generate(tight_req, rendered_prompt=prompt, deadline_monotonic=200.0)
         assert exc_env.value.code == exp_code
         assert exc_env.value.requests_used == 1
+
+
+def test_gemini_structured_output_schema_matches_models() -> None:
+    schema = build_gemini_response_schema()
+    raw_json = json.dumps(schema)
+    assert "$defs" not in raw_json
+    assert "$ref" not in raw_json
+    assert "anyOf" not in raw_json
+
+    assert schema["type"] == "OBJECT"
+    assert set(schema["required"]) == {"output_schema_version", "candidates", "missing_information"}
+    item_schema = schema["properties"]["candidates"]["items"]
+    assert item_schema["type"] == "OBJECT"
+    assert set(item_schema["properties"]) == set(CandidateAssertion.model_fields)
+    assert set(item_schema["required"]) == {
+        "assertion_id",
+        "kind",
+        "fact_type",
+        "contribution_scope",
+        "text",
+        "evidence_ids",
+        "technologies",
+    }
+    for nullable_field in ("subject_id", "factual_value", "target_project_id"):
+        assert item_schema["properties"][nullable_field]["nullable"] is True
+    assert item_schema["properties"]["contribution_scope"]["enum"] == [
+        s.value for s in ContributionScope
+    ]
+
+
+def test_gemini_schema_validation_diagnostics_and_privacy() -> None:
+    snap = build_synthetic_disclosable_snapshot()
+    req = build_disclosable_inference_request(snap, task_type=IntelligenceTaskType.PROJECT_ANALYSIS)
+    prompt = render_inference_prompt(req)
+    secret_key = "AIzaSy_canary_secret_never_leak_12345"
+    private_val = "SECRET_PRIVATE_INPUT_VALUE_999"
+
+    cases: list[tuple[bytes, str, str]] = [
+        (b"{bad", "INVALID_PROVIDER_JSON", "[OUTER_JSON_INVALID]"),
+        (b'{"candidates": ["bad"]}', "INVALID_PROVIDER_JSON", "[CANDIDATE_ENVELOPE_INVALID]"),
+        (
+            json.dumps({"candidates": [{"finishReason": "STOP", "content": {"parts": []}}]}).encode(
+                "utf-8"
+            ),
+            "INVALID_PROVIDER_JSON",
+            "[CONTENT_PARTS_INVALID]",
+        ),
+        (
+            json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"parts": [{"text": '{"a":1,"a":2}'}]},
+                        }
+                    ]
+                }
+            ).encode("utf-8"),
+            "INVALID_PROVIDER_JSON",
+            "[INNER_JSON_INVALID]",
+        ),
+        (
+            _gemini_ok_bytes({"output_schema_version": OUTPUT_SCHEMA_VERSION, "candidates": "bad"}),
+            "INVALID_PROVIDER_JSON",
+            "[CANDIDATES_FIELD_INVALID]",
+        ),
+        (
+            _gemini_ok_bytes(
+                {
+                    "output_schema_version": OUTPUT_SCHEMA_VERSION,
+                    "candidates": [],
+                    "missing_information": [123],
+                }
+            ),
+            "INVALID_PROVIDER_JSON",
+            "[MISSING_INFORMATION_INVALID]",
+        ),
+        (
+            _gemini_ok_bytes(
+                {
+                    "output_schema_version": OUTPUT_SCHEMA_VERSION,
+                    "candidates": [
+                        {
+                            "kind": "invalid_kind",
+                            "fact_type": "project_summary",
+                            "contribution_scope": "bad_scope",
+                            "text": private_val,
+                            "evidence_ids": "not_a_list",
+                            "technologies": ["Python"],
+                        }
+                    ],
+                    "missing_information": [],
+                }
+            ),
+            "INVALID_PROVIDER_JSON",
+            "[CANDIDATE_MODEL_INVALID]",
+        ),
+    ]
+    for raw_b, exp_code, exp_stage in cases:
+        provider = GeminiFreeTierProvider(
+            config=_enabled_config(),
+            credential=GeminiCredential(secret_key),
+            transport=_StubGeminiTransport([(200, {}, raw_b)]),
+        )
+        with pytest.raises(InferenceError) as exc:
+            provider.generate(req, rendered_prompt=prompt, deadline_monotonic=9999999999.0)
+        assert exc.value.code == exp_code
+        assert exp_stage in exc.value.message
+        assert secret_key not in exc.value.message
+        assert private_val not in exc.value.message
+
+
+def test_gemini_structured_response_grounding_and_fallback() -> None:
+    snap = build_synthetic_disclosable_snapshot()
+    inner_mixed = {
+        "output_schema_version": OUTPUT_SCHEMA_VERSION,
+        "candidates": [
+            {
+                "assertion_id": "gem_ok",
+                "kind": "project_summary",
+                "subject_id": "proj_telemetry",
+                "fact_type": "project_summary",
+                "factual_value": None,
+                "contribution_scope": "project_implementation",
+                "text": "Built Telemetry Core with Python.",
+                "evidence_ids": ["ev_synth_01"],
+                "technologies": ["Python"],
+                "target_project_id": "proj_telemetry",
+            },
+            {
+                "assertion_id": "gem_bad",
+                "kind": "claim",
+                "subject_id": "proj_telemetry",
+                "fact_type": "general_claim",
+                "factual_value": None,
+                "contribution_scope": "project_implementation",
+                "text": "Scaled to 10M users.",
+                "evidence_ids": ["ev_fabricated_999"],
+                "technologies": [],
+                "target_project_id": "proj_telemetry",
+            },
+        ],
+        "missing_information": ["Impact metrics"],
+    }
+    p_ok = GeminiFreeTierProvider(
+        config=_enabled_config(),
+        credential=GeminiCredential("test-key"),
+        transport=_StubGeminiTransport([(200, {}, _gemini_ok_bytes(inner_mixed))]),
+    )
+    res_ok = run_grounded_intelligence(
+        snap,
+        task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
+        primary_provider=p_ok,
+    )
+    assert res_ok.metadata.provider == ProviderKind.GEMINI_FREE
+    assert res_ok.metadata.used_fallback is False
+    assert len(res_ok.validated_claims) == 1
+    assert res_ok.validated_claims[0].assertion_id == "gem_ok"
+    assert len(res_ok.rejected_claims) == 1
+    assert res_ok.rejected_claims[0].assertion.assertion_id == "gem_bad"
+
+    p_bad = GeminiFreeTierProvider(
+        config=_enabled_config(),
+        credential=GeminiCredential("test-key"),
+        transport=_StubGeminiTransport([(200, {}, b"{malformed")]),
+    )
+    res_fb = run_grounded_intelligence(
+        snap,
+        task_type=IntelligenceTaskType.PROJECT_ANALYSIS,
+        budget=InferenceBudget(max_requests=1, max_retries=0),
+        primary_provider=p_bad,
+    )
+    assert res_fb.metadata.provider == ProviderKind.DETERMINISTIC
+    assert res_fb.metadata.used_fallback is True
+    assert "INVALID_PROVIDER_JSON" in res_fb.warnings[0]
