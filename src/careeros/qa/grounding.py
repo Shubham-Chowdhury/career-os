@@ -32,6 +32,11 @@ from careeros.cv.render_pdf import load_packaged_typst_template
 from careeros.cv.render_validation import normalize_for_parity
 from careeros.cv.validation import strip_to_renderer_safe, validate_cv_document
 from careeros.errors import CVRenderingError
+from careeros.knowledge.education_dates import (
+    EducationDate,
+    education_date_iso,
+    education_portfolio_range,
+)
 from careeros.knowledge.entities import (
     ApprovalRecord,
     EvidenceRecord,
@@ -70,8 +75,8 @@ def _norm(val: str | None) -> str:
     return normalize_for_parity(val or "")
 
 
-def _fmt_iso_range(start: date, end: date | None) -> str:
-    return f"{start.isoformat()} - {end.isoformat() if end else 'Present'}"
+def _fmt_iso_range(start: EducationDate, end: EducationDate | None) -> str:
+    return f"{education_date_iso(start)} - {education_date_iso(end) if end else 'Present'}"
 
 
 def _allowed_project_repo_urls(
@@ -651,11 +656,7 @@ def _validate_portfolio_grounding(
                 "Portfolio education is missing or archived in snapshot.",
             )
             continue
-        expected_range = (
-            f"{src_edu.start_date.year}–{src_edu.end_date.year}"
-            if src_edu.end_date
-            else f"{src_edu.start_date.year}–Present"
-        )
+        expected_range = education_portfolio_range(src_edu.start_date, src_edu.end_date)
         if (
             _norm(edu.institution) != _norm(src_edu.institution)
             or _norm(edu.program) != _norm(src_edu.degree)

@@ -19,6 +19,7 @@ from careeros.cv.eligibility import (
 )
 from careeros.cv.models import CVAudience
 from careeros.cv.render_models import CVRenderResult, RenderFormat
+from careeros.knowledge.education_dates import education_portfolio_range
 from careeros.knowledge.entities import ApprovalRecord
 from careeros.knowledge.enums import (
     ContributionScope,
@@ -454,11 +455,7 @@ def compose_public_portfolio_content(
         if not _scan_public_text(edu.institution) or not _scan_public_text(edu.degree):
             excluded.append(f"unsafe_education:{edu.id}")
             continue
-        date_range = (
-            f"{edu.start_date.year}–{edu.end_date.year}"
-            if edu.end_date
-            else f"{edu.start_date.year}–Present"
-        )
+        date_range = education_portfolio_range(edu.start_date, edu.end_date)
         educations.append(
             PortfolioEducation(
                 id=edu.id,

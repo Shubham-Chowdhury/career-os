@@ -7,6 +7,7 @@ from datetime import date
 from pydantic import Field
 
 from careeros.errors import PrivacyViolationError
+from careeros.knowledge.education_dates import education_date_iso
 from careeros.knowledge.enums import (
     PrivacyClassification,
     PublicationDestination,
@@ -298,8 +299,8 @@ def project_public_knowledge(
                 id=edu.id,
                 institution=edu.institution,
                 degree=edu.degree,
-                start_date=edu.start_date.isoformat(),
-                end_date=edu.end_date.isoformat() if edu.end_date else None,
+                start_date=education_date_iso(edu.start_date),
+                end_date=education_date_iso(edu.end_date) if edu.end_date else None,
             )
         )
 

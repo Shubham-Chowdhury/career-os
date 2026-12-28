@@ -1141,6 +1141,8 @@ def test_group_e_portfolio_positive_and_negative_controls() -> None:
     assert isinstance(snap, KnowledgeSnapshot) and isinstance(rich_snap, KnowledgeSnapshot)
     assert isinstance(cert, CertificationRecord) and isinstance(ach, AchievementRecord)
     assert isinstance(edu, EducationRecord)
+    assert isinstance(edu.start_date, date)
+    assert edu.end_date is None or isinstance(edu.end_date, date)
 
     ok_port = run_claim_grounding_gate(
         rich_snap,

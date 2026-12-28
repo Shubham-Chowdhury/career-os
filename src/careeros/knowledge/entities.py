@@ -5,6 +5,7 @@ from typing import Annotated, Any
 
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
+from careeros.knowledge.education_dates import EducationDate
 from careeros.knowledge.enums import (
     ContributionScope,
     EvidenceSourceType,
@@ -128,8 +129,8 @@ class EducationRecord(CareerEntityBase):
     id: Annotated[str, Field(pattern=r"^edu_[a-zA-Z0-9_-]{3,64}$")]
     institution: NonEmptyStr
     degree: NonEmptyStr
-    start_date: date
-    end_date: date | None = None
+    start_date: EducationDate
+    end_date: EducationDate | None = None
     academic_id: StrictStr | None = None
     gpa: StrictStr | None = None
     coursework: list[NonEmptyStr] = Field(default_factory=list)

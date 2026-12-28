@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError
 
 from careeros.errors import KnowledgeValidationError
+from careeros.knowledge.education_dates import education_date_iso
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 
 
@@ -268,8 +269,8 @@ class EphemeralSQLiteIndex:
                         e.id,
                         e.institution,
                         e.degree,
-                        e.start_date.isoformat(),
-                        e.end_date.isoformat() if e.end_date else None,
+                        education_date_iso(e.start_date),
+                        education_date_iso(e.end_date) if e.end_date else None,
                         e.privacy_tier.value,
                     )
                     for e in sorted(validated.educations, key=lambda x: x.id)
