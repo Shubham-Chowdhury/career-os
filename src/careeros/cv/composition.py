@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import date
-
 from careeros.cv.eligibility import (
     evaluate_certificate_status,
     evaluate_claim_eligibility,
@@ -30,6 +28,7 @@ from careeros.intelligence.models import (
     IntelligenceTaskType,
     ProviderKind,
 )
+from careeros.knowledge.education_dates import EducationDate, education_date_iso
 from careeros.knowledge.enums import ContributionScope, PrivacyClassification
 from careeros.knowledge.snapshot import KnowledgeSnapshot
 from careeros.ranking.models import RankingResult
@@ -52,8 +51,8 @@ def _format_heading(kind: CVSectionKind, style: str) -> str:
     return base.upper() if style == "uppercase" else base
 
 
-def _format_date_range(start: date, end: date | None) -> str:
-    return f"{start.isoformat()} - {end.isoformat() if end else 'Present'}"
+def _format_date_range(start: EducationDate, end: EducationDate | None) -> str:
+    return f"{education_date_iso(start)} - {education_date_iso(end) if end else 'Present'}"
 
 
 def compose_cv_sections(
